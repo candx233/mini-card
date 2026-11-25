@@ -28,6 +28,7 @@ pub fn notify_sheet(
     debug_layout: bool,
     w: f32,
     h: f32,
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
 ) -> Result<()> {
     use minicard_cards::notify::{self, Tokens};
     use minicard_core::notify::{NotifyAccess, NotifyItem, NotifySnapshot};
@@ -123,7 +124,7 @@ pub fn notify_sheet(
     } else {
         crate::live::notify_icon_map(g, &snap)
     };
-    notify::paint(g, te, pal, &t, snap_opt, &icons, opts, &mut motion, now, None)
+    notify::paint(g, te, pal, &t, snap_opt, &icons, opts, &mut motion, now, glass)
 }
 
 /// D7 真数据冒烟：起 NotifyService 读一次 Windows 通知中心，按卡面同一套 paint 出图。
@@ -470,6 +471,7 @@ pub fn disks_sheet(
     te: &TextEngine,
     pal: &minicard_draw::color::Palette,
     debug_layout: bool,
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
 ) -> Result<()> {
     use minicard_cards::disks::{self, Disk, Tokens};
 
@@ -494,7 +496,7 @@ pub fn disks_sheet(
             t.r, t.pad_lr, t.pad_tb, t.rows_gap, t.rows_pb, t.row_gap, t.row_pt, t.badge_mt, t.dbody_gap, t.fs, t.line_h, t.bar_h
         );
     }
-    disks::paint(g, te, pal, &t, &list, None, true, false)
+    disks::paint(g, te, pal, &t, &list, glass, true, false)
 }
 
 /// 第七张测试图：时钟卡（240×120，静止态；日期取固定串以便与浏览器对比）。
@@ -546,6 +548,7 @@ pub fn net_sheet(
     te: &TextEngine,
     pal: &minicard_draw::color::Palette,
     debug_layout: bool,
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
 ) -> Result<()> {
     use minicard_cards::net::{self, NetState, Tokens};
     use std::time::Instant;
@@ -567,7 +570,7 @@ pub fn net_sheet(
             t.r, t.pad_lr, t.arrow_w, t.arrow_fs, t.arrow_lh, t.arrow_shift, t.val_fs, t.unit_fs
         );
     }
-    net::paint(g, te, pal, &t, &st, now, None)
+    net::paint(g, te, pal, &t, &st, now, glass)
 }
 
 /// 第九张测试图：番茄钟（120×120）。`run_ms > 0` 时进运行态并停在剩余 `run_ms`。
@@ -577,6 +580,7 @@ pub fn pomo_sheet(
     pal: &minicard_draw::color::Palette,
     debug_layout: bool,
     run_ms: u64,
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
 ) -> Result<()> {
     use minicard_cards::pomo::{self, Pomo, PomoMode, Tokens};
     use std::time::{Duration, Instant};
@@ -602,7 +606,7 @@ pub fn pomo_sheet(
             t.pad, t.gap_set, t.head_min_h, t.phase_fs, t.hero_gap, t.flank_w, t.num_fs, t.bar_h, t.btn_h
         );
     }
-    pomo::paint_static(g, te, pal, &t, &p, now)
+    pomo::paint(g, te, pal, &t, &p, now, glass)
 }
 
 /// 第十张测试图：待办卡（240×120），6 项 2 完成 → 显示 3 行 + 「还有 3 项」。
@@ -611,6 +615,7 @@ pub fn todo_sheet(
     te: &TextEngine,
     pal: &minicard_draw::color::Palette,
     debug_layout: bool,
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
 ) -> Result<()> {
     use minicard_cards::todo::{self, Item, Tokens};
     use std::time::Instant;
@@ -636,7 +641,7 @@ pub fn todo_sheet(
             t.pad_v, t.pad_h, t.row_h, t.row_gap, t.ck_d, t.text_fs
         );
     }
-    todo::paint(g, te, pal, &t, &items, now, None)
+    todo::paint(g, te, pal, &t, &items, now, glass)
 }
 
 /// 第十一张测试图：天气卡（默认 320×240 设计基准；`--w/--h` 可出真机档 240×180）。
@@ -650,6 +655,7 @@ pub fn weather_sheet(
     debug_layout: bool,
     w: f32,
     h: f32,
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
 ) -> Result<()> {
     use minicard_cards::weather::{Day, Tokens, Weather};
 
@@ -687,7 +693,7 @@ pub fn weather_sheet(
         let placed = minicard_draw::layout::layout(&tree, (t.w, t.h), &mut m);
         minicard_cards::weather::dump_layout(&placed, 0);
     }
-    minicard_cards::weather::paint(g, te, pal, &t, &w, None)
+    minicard_cards::weather::paint(g, te, pal, &t, &w, glass)
 }
 
 /// 第十二张测试图：音乐卡（240×120）。
@@ -696,6 +702,7 @@ pub fn music_sheet(
     te: &TextEngine,
     pal: &minicard_draw::color::Palette,
     debug_layout: bool,
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
 ) -> Result<()> {
     use minicard_cards::music::{Music, Tokens};
 
@@ -713,17 +720,21 @@ pub fn music_sheet(
         let placed = minicard_draw::layout::layout(&tree, (t.w, t.h), &mut mm);
         minicard_cards::music::dump_layout(&placed, 0);
     }
-    minicard_cards::music::paint(g, te, pal, &t, &m, None, None, None)
+    minicard_cards::music::paint(g, te, pal, &t, &m, glass, None, None)
 }
 
-/// 第十三张测试图：日历卡（240×180）。
+/// 第十三张测试图：日历卡（默认 240×180）。
 /// 默认固定 2026-10（1 号周四，31 天 → 5 行），今天是 31 号；
 /// `MC_CAL_DATE=YYYY-MM-DD` 可换日期取证（如 `MC_CAL_DATE=2026-11-09` 验寒衣节）。
+/// `w/h` = 卡片尺寸（验证 token 随根字号缩放）；`MC_CAL_HOLIDAY_DY` 可覆写节日底边补偿做 A/B。
 pub fn calendar_sheet(
     g: &Gfx,
     te: &TextEngine,
     pal: &minicard_draw::color::Palette,
     debug_layout: bool,
+    w: f32,
+    h: f32,
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
 ) -> Result<()> {
     use minicard_cards::calendar::{self, Calendar, Tokens};
 
@@ -735,7 +746,7 @@ pub fn calendar_sheet(
             (1..=12).contains(&m).then_some((y, m as u32, d as u32))
         })
         .unwrap_or((2026, 10, 31));
-    let mut t = Tokens::cal(240.0, 180.0);
+    let mut t = Tokens::cal(w, h);
     // 取证钩子（只影响 --probe 出图，live 走 Tokens 默认值）：
     //   MC_CAL_CHIP_W / MC_CAL_CHIP_H  今日块边长
     //   MC_CAL_DAY_FS                   日号字号
@@ -766,6 +777,12 @@ pub fn calendar_sheet(
             t.day_track = v;
         }
     }
+    // 节日底边补偿 A/B（只影响 --probe 出图；live 走 Tokens 默认值）
+    if let Ok(v) = std::env::var("MC_CAL_HOLIDAY_DY") {
+        if let Ok(v) = v.parse::<f32>() {
+            t.holiday_dy = v;
+        }
+    }
     let days = calendar::days_in_month_of(y, m);
     let wd1 = calendar::weekday(y, m, 1);
     let mut c = Calendar::build(y, m, wd1, days, d);
@@ -777,7 +794,7 @@ pub fn calendar_sheet(
         let placed = minicard_draw::layout::layout(&tree, (t.w, t.h), &mut m);
         minicard_cards::calendar::dump_layout(&placed, 0);
     }
-    minicard_cards::calendar::paint(g, te, pal, &t, &c, None)
+    minicard_cards::calendar::paint(g, te, pal, &t, &c, glass)
 }
 
 

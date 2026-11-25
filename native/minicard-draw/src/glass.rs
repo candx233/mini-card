@@ -183,16 +183,16 @@ fn sample_bilinear(wall: &Wall, u: f32, v: f32) -> [u8; 4] {
     out
 }
 
-/// 复刻 card.html 的 `.wall`：壁纸按「填充」cover 到本显示器 → 取卡片所在区域（含 pad）→ 模糊。
+/// 复刻 card.html 的 `.wall`：壁纸按「填充」cover 到本显示器 → 取卡片所在区域（含 pad）。
 /// 壁纸像素坐标 = (屏幕点 + offset) / k，与 CSS background-size/position 的解算等价。
+/// 返回**未模糊**的切片。
 #[allow(clippy::too_many_arguments)]
-pub fn from_wallpaper(
+pub fn sample_region(
     wall: &Wall,
     mon: (f32, f32),
     pos: (f32, f32),
     size: (u32, u32),
     pad: f32,
-    sigma: f32,
 ) -> Capture {
     let (iw, ih) = (wall.w as f32, wall.h as f32);
     let k = (mon.0 / iw).max(mon.1 / ih);
@@ -210,7 +210,43 @@ pub fn from_wallpaper(
             bgra[o..o + 4].copy_from_slice(&c);
         }
     }
-    let mut cap = Capture { bgra, w: out_w, h: out_h };
+    Capture { bgra, w: out_w, h: out_h }
+}
+
+/// 薄玻璃（0.1.5 口径）：切片 + 高斯近似模糊。**行为必须与改前逐像素一致**（回滚契约）。
+pub fn from_wallpaper(
+    wall: &Wall,
+    mon: (f32, f32),
+    pos: (f32, f32),
+    size: (u32, u32),
+    pad: f32,
+    sigma: f32,
+) -> Capture {
+    let mut cap = sample_region(wall, mon, pos, size, pad);
     blur(&mut cap, sigma);
     cap
+}
+
+/// 按材质出图：薄玻璃走原函数（逐像素不变），厚玻璃走 `material::compose`。
+pub fn render(
+    wall: &Wall,
+    mon: (f32, f32),
+    pos: (f32, f32),
+    size: (u32, u32),
+    pad: f32,
+    spec: &crate::material::Spec,
+) -> Capture {
+    let raw = sample_region(wall, mon, pos, size, pad);
+    match spec.tier {
+        // 原版通透：逐像素回滚契约，必须走原函数
+        crate::material::Tier::Glass => {
+            let mut cap = raw;
+            blur(&mut cap, spec.blur);
+            cap
+        }
+        // 液态通透 / 厚玻璃：同一套合成管线，只是 Spec 不同（前者不烘表面色）
+        crate::material::Tier::Liquid | crate::material::Tier::Frost => {
+            crate::material::compose(&raw, (size.0 as f32, size.1 as f32), pad, spec)
+        }
+    }
 }

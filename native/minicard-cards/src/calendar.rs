@@ -323,6 +323,15 @@ pub struct Tokens {
     pub title_lh: f32,
     pub holiday_fs: f32,
     pub holiday_lh: f32,
+    /// 节日相对标题的**墨迹底边补偿**（向下，DIP）：基线对齐后，雅黑 16px/600 的「月」
+    /// 比 13px/500 的「节」在基线以下多下探 0.444px（DWrite overhang 实测 2.164−1.720），
+    /// 底边就差这半像素、在 1× 输出里是个整像素台阶。下移这一档两条底边才共线
+    /// （2026-11-23 用户「节日字体底部和年月日底部没有在一条线上」）。
+    ///
+    /// 取 0.5 而不是几何值 0.444：DWrite 把文字基线按设备像素取整，ss=2 的生产路径里
+    /// 一次能挪的最小量就是 0.5 DIP（0.444 实测是空操作），挪 0.5 后底边差 0.03px。
+    /// 随 r 线性缩放；ss=2 超采样路径与生产一致（见 .engineering/cal-holiday-ink-bottom）。
+    pub holiday_dy: f32,
     pub nav_btn: f32,
     pub nav_gap: f32,
     pub nav_r: f32,
@@ -361,6 +370,9 @@ impl Tokens {
             title_lh: 1.0 * r * 1.3,
             holiday_fs: 0.8125 * r,
             holiday_lh: 0.8125 * r * 1.3,
+            // 0.03125r = 0.5px @r=16：DWrite 基线按设备像素取整，0.5 是 ss=2 下能落的最小量
+            // （几何差 0.444px 直接挪是空操作）；实测底边差 0.03px。标定见字段注释。
+            holiday_dy: 0.03125 * r,
             nav_btn: 1.25 * r,
             nav_gap: 0.125 * r,
             nav_r: 0.375 * r,
@@ -553,7 +565,7 @@ fn draw_header_text(
                 te,
                 &spec,
                 h.rect.x,
-                h.rect.y + old_dy,
+                h.rect.y + old_dy + t.holiday_dy,
                 (clip.right - h.rect.x).max(1.0),
                 pal.accent_mix,
             )?;
@@ -578,7 +590,7 @@ fn draw_header_text(
                 te,
                 spec,
                 h.rect.x,
-                h.rect.y + new_dy,
+                h.rect.y + new_dy + t.holiday_dy,
                 (clip.right - h.rect.x).max(1.0),
                 pal.accent_mix,
             )?;
@@ -1143,6 +1155,67 @@ mod holiday_tests {
     fn 星期公式() {
         assert_eq!(super::weekday(2026, 10, 31), 6); // 周六
         assert_eq!(super::weekday(2026, 10, 1), 4); // 周四
+    }
+}
+
+/// 标题/节日「墨迹底边」对齐的回归用例（2026-11-23 用户报障）。
+///
+/// 基线对齐后两种字号的字形在基线以下的下探量不同，底边会差半像素、1× 输出里是整像素台阶。
+/// `Tokens::holiday_dy` 就是补这一档；这里用与绘制同一套 TextSpec 量 DWrite overhang 钉死数值。
+#[cfg(test)]
+mod ink_bottom_tests {
+    use super::Tokens;
+    use minicard_draw::layout::TextSpec;
+    use minicard_draw::text::TextEngine;
+
+    fn spec(s: &str, size: f32, lh: f32, weight: u16) -> TextSpec {
+        let mut t = TextSpec::new(s, size, lh);
+        t.weight = weight;
+        t
+    }
+
+    /// 字体不在（精简系统/非 Windows）就跳过：这条测的是雅黑字面，不是逻辑。
+    fn engine() -> Option<TextEngine> {
+        match TextEngine::from_system("Microsoft YaHei") {
+            Ok(te) => Some(te),
+            Err(e) => {
+                eprintln!("跳过：系统没有 Microsoft YaHei（{e}）");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn 节日墨迹底边与年月标题共线() {
+        let Some(te) = engine() else { return };
+        let t = Tokens::cal(240.0, 180.0);
+        let title = te.ink_descent(&spec("2026年11月", t.title_fs, t.title_lh, 600), 400.0);
+        // 全部会出现的节日：字符不同，墨迹下探有 ±0.06px 的差；阈值与 SPEC AC2 同为 0.15px，
+        // 超了说明字体版本/字号/token 漂了，按 .engineering 里的标定流程重测（不要放宽）。
+        let all = [
+            "春节", "元宵节", "龙抬头", "端午节", "七夕节", "中元节", "中秋节", "重阳节",
+            "寒衣节", "下元节", "腊八节", "小年", "除夕", "元旦", "情人节", "妇女节",
+            "植树节", "愚人节", "劳动节", "青年节", "儿童节", "建党节", "建军节", "教师节",
+            "国庆节", "平安夜", "圣诞节", "母亲节", "父亲节", "感恩节",
+        ];
+        for h in all {
+            let desc = te.ink_descent(&spec(h, t.holiday_fs, t.holiday_lh, 500), 400.0);
+            let got = desc + t.holiday_dy;
+            assert!(
+                (title - got).abs() <= 0.15,
+                "「{h}」底边 {got:.3} 与标题「月」{title:.3} 差 {:.3}px（token {:.3}）",
+                got - title,
+                t.holiday_dy
+            );
+        }
+    }
+
+    #[test]
+    fn 节日底边补偿随卡尺寸线性缩放() {
+        let a = Tokens::cal(240.0, 180.0).holiday_dy;
+        let b = Tokens::cal(360.0, 270.0).holiday_dy;
+        assert!(a > 0.0);
+        assert!((b / a - 1.5).abs() < 1e-4, "1× {a:.4} / 1.5× {b:.4} 不是线性");
     }
 }
 

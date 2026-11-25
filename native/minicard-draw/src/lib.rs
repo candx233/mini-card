@@ -7,6 +7,7 @@ pub mod gradient;
 pub mod glass;
 pub mod image;
 pub mod layout;
+pub mod material;
 pub mod path;
 pub mod paint;
 pub mod shadow;

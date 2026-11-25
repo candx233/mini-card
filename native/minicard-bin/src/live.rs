@@ -34,6 +34,7 @@ use minicard_core::notify::{NotifyService, NotifySnapshot};
 use minicard_core::{media, weather as wx};
 use minicard_draw::color::Palette;
 use minicard_draw::glass;
+use minicard_draw::material;
 use minicard_draw::paint::{fill_round, set_color, stroke_round};
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
@@ -590,6 +591,26 @@ fn calendar_of(y: i32, m: u32, today: u32) -> calendar::Calendar {
 
 /// 壁纸：优先读系统壁纸文件（按卡位切片 + 模糊），读不到就退回「只画白纱」
 fn load_wallpaper() -> Option<glass::Wall> {
+    // 取证钩子：MC_WALL_RAW=<BGRA 原始像素路径> + MC_WALL_W/H 覆盖系统壁纸。
+    // 玻璃矩阵（白/黑/对半/彩色壁纸）靠它跑真机管线，不用改用户壁纸。
+    if let (Ok(p), Ok(w), Ok(h)) = (
+        std::env::var("MC_WALL_RAW"),
+        std::env::var("MC_WALL_W"),
+        std::env::var("MC_WALL_H"),
+    ) {
+        if let (Ok(w), Ok(h), Ok(bgra)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>(), std::fs::read(&p)) {
+            if bgra.len() == (w as usize) * (h as usize) * 4 {
+                minicard_shell::mlog!("live：壁纸覆盖 {}×{} ← {}", w, h, p);
+                return Some(glass::Wall { bgra, w, h });
+            }
+            minicard_shell::mlog!(
+                "MC_WALL_RAW 尺寸不符：{} 字节 != {}×{}×4",
+                bgra.len(),
+                w,
+                h
+            );
+        }
+    }
     use windows::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     };
@@ -613,6 +634,118 @@ fn load_wallpaper() -> Option<glass::Wall> {
     let img = minicard_draw::image::decode_file(&path).ok()?;
     minicard_shell::mlog!("live：壁纸 {}×{} ← {}", img.w, img.h, path.display());
     Some(glass::Wall { bgra: img.bgra, w: img.w, h: img.h })
+}
+
+/// 材质配置（`settings.material` 的运行时形态）：每张卡按自己的 DPI/圆角换算出 `material::Spec`。
+///
+/// 只在这里做「设置 → 像素参数」的换算，卡片 paint 侧一行不用改：
+/// - 液态通透 / 厚玻璃：把光学层烘进玻璃位图；白纱只在厚玻璃归零。
+/// - 原版通透：走 0.1.5 原切片函数，白纱照旧。
+#[derive(Clone, Copy)]
+pub(crate) struct MatCfg {
+    pub(crate) material: config::Material,
+    /// 厚玻璃表面色（sRGB 0..1）
+    pub(crate) tint: [f32; 3],
+    /// 厚玻璃壁纸透光 0..0.15
+    pub(crate) transmission: f32,
+    /// 模糊 sigma（DIP）
+    pub(crate) blur: f32,
+}
+
+impl MatCfg {
+    pub(crate) fn from_settings(s: &config::Settings) -> Self {
+        let dark = !matches!(s.theme, config::Theme::Light);
+        Self {
+            material: s.material,
+            tint: if dark {
+                [0.063, 0.086, 0.133] // #101622
+            } else {
+                [0.961, 0.969, 0.984] // #F5F7FB
+            },
+            transmission: (s.frost_tint.min(15) as f32 / 100.0).clamp(0.0, 0.15),
+            blur: s.glass_blur as f32,
+        }
+    }
+
+    /// 薄玻璃（Dock 固定这一档：背后可能是窗口，不能按壁纸算亮度）
+    fn thin(blur: f32) -> Self {
+        Self {
+            material: config::Material::Glass,
+            tint: [0.0; 3],
+            transmission: 0.0,
+            blur,
+        }
+    }
+
+    pub(crate) fn spec(&self, dpi: f32, radius_dip: f32) -> material::Spec {
+        let scale = dpi / 96.0;
+        match self.material {
+            config::Material::Glass => material::Spec::thin(self.blur * scale),
+            config::Material::Liquid => material::Spec::liquid(self.blur * scale, radius_dip, scale),
+            config::Material::Frost => material::Spec::frost(
+                self.tint,
+                self.transmission,
+                self.blur * scale,
+                radius_dip,
+                scale,
+            ),
+        }
+    }
+
+    /// 卡片的白纱档位：只有厚玻璃把表面色烘进位图 → 白纱 0；
+    /// 液态通透与原版通透都沿用 `glass_alpha`（白纱是它们可读性的一部分）。
+    pub(crate) fn veil_alpha(&self, glass_alpha: u8) -> f32 {
+        match self.material {
+            config::Material::Liquid | config::Material::Glass => glass_alpha as f32,
+            config::Material::Frost => 0.0,
+        }
+    }
+}
+
+/// 探针入口：按 CLI 参数造材质（不读 config），供 `--probe` 的玻璃截图/像素矩阵用。
+pub(crate) fn probe_mat(material: &str, frost_tint: u8, theme_light: bool, blur: f32) -> MatCfg {
+    let dark = !theme_light;
+    match material {
+        "frost" => MatCfg {
+            material: config::Material::Frost,
+            tint: if dark { [0.063, 0.086, 0.133] } else { [0.961, 0.969, 0.984] },
+            transmission: (frost_tint.min(15) as f32 / 100.0).clamp(0.0, 0.15),
+            blur,
+        },
+        "liquid" => MatCfg {
+            material: config::Material::Liquid,
+            tint: [0.0; 3],
+            transmission: 0.0,
+            blur,
+        },
+        // glass / 未知值一律走原版通透（回滚档）
+        _ => MatCfg::thin(blur),
+    }
+}
+
+/// 设置 → 调色板（薄玻璃与 0.1.5 完全同口径；厚玻璃额外压一档次级文字）
+fn palette_for(s: &config::Settings) -> Palette {
+    let dark = !matches!(s.theme, config::Theme::Light);
+    let m = MatCfg::from_settings(s);
+    let pal = Palette::new(m.veil_alpha(s.glass_alpha), false)
+        .with_theme(dark)
+        .with_accent(s.accent, dark);
+    if m.material == config::Material::Frost {
+        pal.frosted(dark)
+    } else {
+        pal
+    }
+}
+
+/// 系统表面（Dock / 右键菜单）的调色板：**永远按薄玻璃算**，不跟内容卡的材质走。
+///
+/// Dock 是 `ZOrder::Top`，背后可能是窗口而不是壁纸 → 不能拿「厚玻璃那张近不透明表面」去糊它，
+/// 否则切换内容卡材质会把 Dock 一起改观感（0.1.6 的边界）。
+fn palette_thin(s: &config::Settings) -> Palette {
+    let dark = !matches!(s.theme, config::Theme::Light);
+    Palette::new(s.glass_alpha as f32, false)
+        .with_theme(dark)
+        .with_accent(s.accent, dark)
 }
 
 /// 卡片自己的圆角半径 —— **必须**从对应卡的 `Tokens` 取。
@@ -825,7 +958,7 @@ fn set_card_height(
     win: &mut CardWin,
     new_h: f32,
     wall: &Option<glass::Wall>,
-    blur: f32,
+    mat: MatCfg,
 ) -> Result<()> {
     let old_h = win.h;
     let w_px = (win.w * win.dpi / 96.0).round().max(1.0) as i32;
@@ -887,7 +1020,7 @@ fn set_card_height(
         }
     }
     // 玻璃是按窗口像素切的：高度变了必须重切，否则磨砂层错位
-    reslice(win, wall, blur);
+    reslice(win, wall, mat);
     win.next_draw = Instant::now();
     Ok(())
 }
@@ -921,13 +1054,15 @@ pub fn run(
     mut cfg: Config,
     te: Arc<TextEngine>,
     pal_in: Palette,
-    blur_in: f32,
+    mat_in: MatCfg,
     topmost: bool,
     exit_after: Option<u64>,
 ) -> Result<()> {
     // 热载用：强调色/主题/玻璃厚度改完不必重启绘制进程
     let mut pal = pal_in;
-    let mut blur = blur_in;
+    let mut mat = mat_in;
+    // 系统表面（Dock / 右键菜单）仍走薄玻璃：单独一套调色板，不受内容卡材质影响
+    let mut pal_dock = palette_thin(&cfg.settings);
     // 通知卡总开关：关着时即使 config 里有通知卡，也不启动轮询
     set_notify_enabled(notify_wanted(&cfg));
     // 层级以 config 的 z_order 为准；`--live-topmost` 只是取证覆盖
@@ -1099,20 +1234,21 @@ pub fn run(
             let mut gfx = Gfx::new_scaled(hwnd, w_px, h_px, dpi, radius, ss_factor())?;
             gfx.text_dx = 0.0;
 
-            // 玻璃：按卡位从壁纸切一块（含 pad）再模糊，与 card.html 的 .wall 同一口径
-            let pad_px = ((blur * 3.0).max(60.0) * dpi / 96.0).round() as i32;
+            // 玻璃：按卡位从壁纸切一块（含 pad）再按材质合成，与 card.html 的 .wall 同一口径
+            let pad_px = ((mat.blur * 3.0).max(60.0) * dpi / 96.0).round() as i32;
             // 每张卡按**它自己那块屏**切（副屏、负坐标屏都要对）
             let mon = monitor_of(card.pos[0] as i32, card.pos[1] as i32);
             let pos_rel = (card.pos[0] - mon.0, card.pos[1] - mon.1);
             let glass_pair = match &wall {
                 Some(w) => {
-                    let cap = glass::from_wallpaper(
+                    let spec = mat.spec(dpi, radius);
+                    let cap = glass::render(
                         w,
                         (mon.2, mon.3),
                         pos_rel,
                         (w_px, h_px),
                         pad_px as f32,
-                        blur * dpi / 96.0,
+                        &spec,
                     );
                     match gfx.bitmap_from_bgra(&cap.bgra, cap.w, cap.h) {
                         Ok(b) => {
@@ -1290,18 +1426,19 @@ pub fn run(
                             });
                         icons.push(bmp);
                     }
-                    // 玻璃：与卡片同口径（按所在屏切壁纸 + pad + 高斯模糊）
-                    let pad_px = ((blur * 3.0).max(60.0) * dpi / 96.0).round() as i32;
+                    // 玻璃：与卡片同口径；Dock 固定薄玻璃（背后可能是窗口，不按壁纸算亮度）
+                    let pad_px = ((mat.blur * 3.0).max(60.0) * dpi / 96.0).round() as i32;
                     let mon = monitor_of(x, y);
                     let glass_pair = match &wall {
                         Some(w) => {
-                            let cap = glass::from_wallpaper(
+                            let spec = MatCfg::thin(mat.blur).spec(dpi, minicard_cards::dock::RADIUS);
+                            let cap = glass::render(
                                 w,
                                 (mon.2, mon.3),
                                 (x as f32 - mon.0, y as f32 - mon.1),
                                 (w_px as u32, h_px as u32),
                                 pad_px as f32,
-                                blur * dpi / 96.0,
+                                &spec,
                             );
                             match gfx.bitmap_from_bgra(&cap.bgra, cap.w, cap.h) {
                                 Ok(b) => {
@@ -1424,7 +1561,7 @@ pub fn run(
                 match ev {
                     UiEvent::DisplayChanged => {
                         // 屏/DPI 变了：按当前窗口 DPI 重采样 + 重切玻璃 + 夹回工作区
-                        handle_display_changed(&mut wins, dock_win.as_mut(), &cfg, &wall, blur);
+                        handle_display_changed(&mut wins, dock_win.as_mut(), &cfg, &wall, mat);
                     }
                     UiEvent::Click { hwnd, x, y } => {
                         click(&mut wins, &mut cfg, &te, &pal, HWND(hwnd as *mut _), x, y);
@@ -1582,10 +1719,10 @@ pub fn run(
                                         anchor,
                                         &rows,
                                         &te,
-                                        &pal,
+                                        &pal_dock,
                                         hwnd,
                                         wall.as_ref(),
-                                        blur,
+                                        mat.blur,
                                         monitor_of(sx, sy),
                                     );
                                     minicard_shell::mlog!("dock 右键选择：{pick:?}");
@@ -1631,10 +1768,10 @@ pub fn run(
                                         anchor,
                                         &rows,
                                         &te,
-                                        &pal,
+                                        &pal_dock,
                                         hwnd,
                                         wall.as_ref(),
-                                        blur,
+                                        mat.blur,
                                         monitor_of(sx, sy),
                                     );
                                     minicard_shell::mlog!("dock 空白区菜单选择：{pick:?}");
@@ -1667,7 +1804,7 @@ pub fn run(
                         }
                     }
                     UiEvent::DragEnd { hwnd } => {
-                        drag_end(&mut wins, &mut cfg, &wall, blur, HWND(hwnd as *mut _));
+                        drag_end(&mut wins, &mut cfg, &wall, mat, HWND(hwnd as *mut _));
                     }
                 }
             }
@@ -1749,7 +1886,7 @@ pub fn run(
             }
             if dock_need_rebuild {
                 if let Some(dw) = dock_win.as_mut() {
-                    if let Err(e) = dock_rebuild(dw, &cfg, &wall, blur) {
+                    if let Err(e) = dock_rebuild(dw, &cfg, &wall, mat) {
                         minicard_shell::mlog!("dock 重建失败：{e:?}");
                     }
                 }
@@ -1833,7 +1970,7 @@ pub fn run(
                     else {
                         continue;
                     };
-                    match set_card_height(win, want, &wall, blur) {
+                    match set_card_height(win, want, &wall, mat) {
                         Ok(()) => minicard_shell::mlog!(
                             "磁盘卡高度：{disk_n} 盘 → {want:.0}px（窗口 {:.0}×{:.0}）",
                             win.w,
@@ -1897,10 +2034,16 @@ pub fn run(
                             (r.left - win.slice_origin.0) as f32 * k,
                             (r.top - win.slice_origin.1) as f32 * k,
                         );
-                        if off.0.abs() > DRAG_MARGIN * 0.55 || off.1.abs() > DRAG_MARGIN * 0.55 {
-                            reslice(win, &wall, blur);
+                        // 厚玻璃：一次重切 ~83ms（9 卡 743ms/9），拖动中每 88px 切一次会掉帧。
+                        // 8% 透光下背景滞后看不出来，拖动中只平移旧切片，松手在 drag_end 里补切。
+                        let frost = mat.material == config::Material::Frost;
+                        if !frost
+                            && (off.0.abs() > DRAG_MARGIN * 0.55 || off.1.abs() > DRAG_MARGIN * 0.55)
+                        {
+                            reslice(win, &wall, mat);
                         } else {
-                            win.glass_off = off;
+                            let lim = DRAG_MARGIN * 0.95;
+                            win.glass_off = (off.0.clamp(-lim, lim), off.1.clamp(-lim, lim));
                         }
                         win.next_draw = now;
                     }
@@ -1921,28 +2064,36 @@ pub fn run(
                         nc.settings.card_gap.round() as i32,
                         std::sync::atomic::Ordering::Relaxed,
                     );
-                    // 强调色 / 主题 / 玻璃厚度 → 重建调色板
+                    // 强调色 / 主题 / 玻璃厚度 / 材质 → 重建调色板
+                    // 主题也进 mat：厚玻璃的表面色是深/浅两套，切主题不重切会「深表面 + 深墨」
+                    let mat_changed = nc.settings.material != cfg.settings.material
+                        || nc.settings.frost_tint != cfg.settings.frost_tint
+                        || !matches_theme(nc.settings.theme, cfg.settings.theme);
+                    let blur_changed = nc.settings.glass_blur != cfg.settings.glass_blur;
                     let pal_changed = nc.settings.accent != cfg.settings.accent
                         || nc.settings.glass_alpha != cfg.settings.glass_alpha
+                        || mat_changed
                         || !matches_theme(nc.settings.theme, cfg.settings.theme);
+                    if mat_changed || blur_changed {
+                        mat = MatCfg::from_settings(&nc.settings);
+                    }
+                    pal_dock = palette_thin(&nc.settings);
                     if pal_changed {
-                        let dark = !matches!(nc.settings.theme, minicard_core::config::Theme::Light);
-                        pal = Palette::new(nc.settings.glass_alpha as f32, false)
-                            .with_theme(dark)
-                            .with_accent(nc.settings.accent, dark);
+                        pal = palette_for(&nc.settings);
                         minicard_shell::mlog!(
-                            "config 热载：强调色 rgb{:?} / 玻璃 {}/100 / 主题 {:?}",
+                            "config 热载：强调色 rgb{:?} / 材质 {:?} 透光 {}% / 玻璃 {}/100 / 主题 {:?}",
                             nc.settings.accent,
+                            nc.settings.material,
+                            nc.settings.frost_tint,
                             nc.settings.glass_alpha,
                             nc.settings.theme
                         );
                     }
-                    // 模糊强度 → 重切所有玻璃
-                    let blur_changed = nc.settings.glass_blur != cfg.settings.glass_blur;
                     if blur_changed {
-                        blur = nc.settings.glass_blur as f32;
-                        minicard_shell::mlog!("config 热载：模糊 {}px（重切玻璃）", blur);
+                        minicard_shell::mlog!("config 热载：模糊 {}px（重切玻璃）", mat.blur);
                     }
+                    // 质地变了（材质/透光/模糊）都要重切位图：厚玻璃是把材质烘进切片里的
+                    let reslice_all = blur_changed || mat_changed;
                     // 层级档改了：就地重摆（以前要重启绘制进程）
                     if !matches_theme_str(nc.settings.z_order, cfg.settings.z_order) && !topmost {
                         for win in wins.iter() {
@@ -1952,8 +2103,8 @@ pub fn run(
                     }
                     let dragging_now = DRAG.lock().unwrap().is_some();
                     for win in wins.iter_mut() {
-                        if blur_changed {
-                            reslice(win, &wall, blur);
+                        if reslice_all {
+                            reslice(win, &wall, mat);
                         }
                         if let Some(card) = nc.cards.get(win.cfg_idx) {
                             win.refresh =
@@ -1983,7 +2134,7 @@ pub fn run(
                                             0,
                                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                                         );
-                                        reslice(win, &wall, blur);
+                                        reslice(win, &wall, mat);
                                         // 位置热载可能把卡搬到另一块屏：刷新率跟着重探
                                         retime_card(win);
                                     }
@@ -2021,7 +2172,7 @@ pub fn run(
                     if dock_geom_changed {
                         if cfg.dock.enabled {
                             if let Some(dw) = dock_win.as_mut() {
-                                match dock_rebuild(dw, &cfg, &wall, blur) {
+                                match dock_rebuild(dw, &cfg, &wall, mat) {
                                     Ok(()) => minicard_shell::mlog!("config 热载：Dock 重建"),
                                     Err(e) => minicard_shell::mlog!("config 热载：Dock 重建失败 {e:?}"),
                                 }
@@ -2030,7 +2181,7 @@ pub fn run(
                     } else if blur_changed {
                         // 模糊变了但几何没变：Dock 的玻璃也得重切
                         if let Some(dw) = dock_win.as_mut() {
-                            if let Err(e) = dock_rebuild(dw, &cfg, &wall, blur) {
+                            if let Err(e) = dock_rebuild(dw, &cfg, &wall, mat) {
                                 minicard_shell::mlog!("Dock 玻璃重切失败：{e:?}");
                             }
                         }
@@ -2304,7 +2455,7 @@ pub fn run(
                     *DOCK_SNAP.lock().unwrap() = Some((*tk, geo.clone()));
                     let Some(gfx) = gfx.as_ref() else { continue };
                     let r = minicard_cards::dock::paint(
-                        gfx, &te, &pal, tk, &cfg.dock, &geo, &refs, &running, gg,
+                        gfx, &te, &pal_dock, tk, &cfg.dock, &geo, &refs, &running, gg,
                         bubble.as_ref(), drag_draw.as_ref(),
                     );
                     let _ = r;
@@ -3123,7 +3274,7 @@ fn click(
 }
 
 /// 拖完：写回 config 的位置，并按新位置重切玻璃
-fn drag_end(wins: &mut [CardWin], cfg: &mut Config, wall: &Option<glass::Wall>, blur: f32, hwnd: HWND) {
+fn drag_end(wins: &mut [CardWin], cfg: &mut Config, wall: &Option<glass::Wall>, mat: MatCfg, hwnd: HWND) {
     let Some(win) = wins.iter_mut().find(|w| w.hwnd == hwnd) else {
         return;
     };
@@ -3138,7 +3289,7 @@ fn drag_end(wins: &mut [CardWin], cfg: &mut Config, wall: &Option<glass::Wall>, 
             save_cfg(cfg);
         }
     }
-    reslice(win, wall, blur);
+    reslice(win, wall, mat);
     // 拖到另一块屏：动画节拍跟着那块屏的刷新率走
     retime_card(win);
     win.next_draw = Instant::now();
@@ -3148,18 +3299,20 @@ fn drag_end(wins: &mut [CardWin], cfg: &mut Config, wall: &Option<glass::Wall>, 
 const DRAG_MARGIN: f32 = 160.0;
 
 /// 按窗口当前屏幕位置重切玻璃位图
-fn reslice(win: &mut CardWin, wall: &Option<glass::Wall>, blur: f32) {
+fn reslice(win: &mut CardWin, wall: &Option<glass::Wall>, mat: MatCfg) {
     let Some(w) = wall else { return };
     let mut r = RECT::default();
     if unsafe { GetWindowRect(win.hwnd, &mut r) }.is_err() {
         return;
     }
     let k = win.dpi / 96.0;
+    let blur = mat.blur;
     let pad_px = ((blur * 3.0).max(60.0) * k).round() as f32;
     let margin_px = (DRAG_MARGIN * k).round() as f32;
     let mon = monitor_of(r.left, r.top);
     // 四周多切一圈：拖动时靠平移复用，不用每帧重切重模糊
-    let cap = glass::from_wallpaper(
+    let spec = mat.spec(win.dpi, radius_of(win.kind, win.w, win.h));
+    let cap = glass::render(
         w,
         (mon.2, mon.3),
         ((r.left as f32 - mon.0), (r.top as f32 - mon.1)),
@@ -3168,7 +3321,7 @@ fn reslice(win: &mut CardWin, wall: &Option<glass::Wall>, blur: f32) {
             (win.h * k).round() as u32,
         ),
         pad_px + margin_px,
-        blur * k,
+        &spec,
     );
     let Some(gfx) = win.gfx.as_ref() else { return };
     match gfx.bitmap_from_bgra(&cap.bgra, cap.w, cap.h) {
@@ -3205,7 +3358,7 @@ fn handle_display_changed(
     dock_win: Option<&mut DockWin>,
     cfg: &Config,
     wall: &Option<glass::Wall>,
-    blur: f32,
+    mat: MatCfg,
 ) {
     // 每个窗口都会收到一次 WM_DPICHANGED / WM_DISPLAYCHANGE → 合并成一次处理
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -3274,7 +3427,7 @@ fn handle_display_changed(
                 }
             }
         }
-        reslice(win, wall, blur);
+        reslice(win, wall, mat);
         // 显示器增删/改刷新率/跨屏之后，这张卡的节拍要按新屏重探
         retime_card(win);
         win.next_draw = Instant::now();
@@ -3284,7 +3437,7 @@ fn handle_display_changed(
         if new_dpi > 0.0 {
             dw.dpi = new_dpi;
         }
-        if let Err(e) = dock_rebuild(dw, cfg, wall, blur) {
+        if let Err(e) = dock_rebuild(dw, cfg, wall, mat) {
             minicard_shell::mlog!("显示器变化后 Dock 重建失败: {e:?}");
         }
     }
@@ -3338,7 +3491,7 @@ fn dock_rebuild(
     dw: &mut DockWin,
     cfg: &Config,
     wall: &Option<glass::Wall>,
-    blur: f32,
+    mat: MatCfg,
 ) -> Result<()> {
     use minicard_core::config::Dock;
     let d = cfg.dock.clone();
@@ -3373,18 +3526,20 @@ fn dock_rebuild(
         minicard_cards::dock::RADIUS,
         ss_factor(),
     )?);
-    // 玻璃：与建窗时同一口径
+    // 玻璃：与建窗时同一口径；Dock 固定薄玻璃
+    let blur = mat.blur;
     let pad_px = ((blur * 3.0).max(60.0) * dw.dpi / 96.0).round() as i32;
     let mon = monitor_of(x, y);
     dw.glass = match wall {
         Some(w) => {
-            let cap = glass::from_wallpaper(
+            let spec = MatCfg::thin(blur).spec(dw.dpi, minicard_cards::dock::RADIUS);
+            let cap = glass::render(
                 w,
                 (mon.2, mon.3),
                 (x as f32 - mon.0, y as f32 - mon.1),
                 (w_px as u32, h_px as u32),
                 pad_px as f32,
-                blur * dw.dpi / 96.0,
+                &spec,
             );
             match dw.gfx.as_ref().unwrap().bitmap_from_bgra(&cap.bgra, cap.w, cap.h) {
                 Ok(b) => {
@@ -3930,15 +4085,20 @@ pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Optio
     // 系统字体集（雅黑）：自带系统回退、无缺字豆腐块（.engineering/font-swap-ms-default）
     let te = Arc::new(TextEngine::from_system("Microsoft YaHei")?);
     // 强调色/压在强调色上的字色按 config（口径同 card.html:paintOnAccent）
-    let dark_theme = !matches!(cfg.settings.theme, minicard_core::config::Theme::Light);
-    let pal = Palette::new(cfg.settings.glass_alpha as f32, false)
-        .with_theme(dark_theme)
-        .with_accent(cfg.settings.accent, dark_theme);
+    let pal = palette_for(&cfg.settings);
+    // 起窗时的模糊以参数为准（spawn 传的就是 config 里的值），之后热载跟 config
+    let mut mat = MatCfg::from_settings(&cfg.settings);
+    mat.blur = blur;
     minicard_shell::mlog!(
-        "live：强调色 rgb{:?} / 玻璃 {}/100 / 模糊 {}px / 主题 {:?}",
-        cfg.settings.accent, cfg.settings.glass_alpha, cfg.settings.glass_blur, cfg.settings.theme
+        "live：强调色 rgb{:?} / 材质 {:?} 透光 {}% / 玻璃 {}/100 / 模糊 {}px / 主题 {:?}",
+        cfg.settings.accent,
+        cfg.settings.material,
+        cfg.settings.frost_tint,
+        cfg.settings.glass_alpha,
+        cfg.settings.glass_blur,
+        cfg.settings.theme
     );
-    run(cfg, te, pal, blur, topmost, exit_after)
+    run(cfg, te, pal, mat, topmost, exit_after)
 }
 
 #[cfg(test)]
@@ -4323,7 +4483,7 @@ mod gfx_tests {
             let target = disk_height_for(win.kind, win.h, n, DataHealth::Fresh, false)
                 .unwrap_or_else(|| panic!("{n} 盘应该换高度"));
             assert_eq!(target, want, "{n} 盘的目标高度");
-            set_card_height(&mut win, target, &None, 30.0).expect("换高度");
+            set_card_height(&mut win, target, &None, MatCfg::thin(30.0)).expect("换高度");
             let mut r = RECT::default();
             unsafe { GetWindowRect(hwnd, &mut r) }.expect("GetWindowRect");
             let got = (r.bottom - r.top) as f32 * 96.0 / win.dpi;

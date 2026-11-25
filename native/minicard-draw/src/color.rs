@@ -100,6 +100,20 @@ impl Palette {
         }
     }
 
+    /// 厚玻璃（Frost）专用：次级文字在「近不透明浅表面」上要比薄玻璃更暗一档。
+    ///
+    /// 原因：薄玻璃的浅主题底下是「深色 veil + 深墨字」，次级字 0.47 够用；
+    /// 厚玻璃的表面是近白（透光 8–15%），最坏壁纸（纯黑）下 0.47 的次级字
+    /// 只有 ≈4.5:1 边缘值，拉到 15% 透光就跌破（见 `material::tests::worst_case_contrast_interior`）。
+    /// 暗主题的次级字（0.85）在近黑表面上余量充足，不动。
+    pub fn frosted(mut self, dark: bool) -> Self {
+        if dark {
+            return self;
+        }
+        self.muted = oklch(0.44, 0.02, 261.0, 1.0);
+        self
+    }
+
     /// 浅色主题（主界面「深色字」）：照 card.html::__setTheme(false) 的四个 token
     /// 换 fg/muted/border，其余由 fg 派生的色一并重算。
     pub fn with_theme(mut self, dark: bool) -> Self {

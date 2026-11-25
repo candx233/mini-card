@@ -89,6 +89,45 @@
     pointer-events: none;
   }
   .card:hover .veil { border-color: color-mix(in oklch, var(--fg) 30%, transparent); }
+  /* ─── 厚玻璃（frost）：近不透明表面 + 边缘倒角 ───
+     与 native/minicard-draw/src/material.rs 同一套口径：表面色 + 壁纸透光 + 饱和度 + 镜面高光。
+     折射（lensing）在静态 CSS 里没有等价物，只在原生渲染；预览以「色调/圆角/描边/高光」对齐。 */
+  .card--frost .veil {
+    background: var(--frost-surface, rgba(16, 22, 34, 0.92));
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.22),      /* 顶沿镜面高光（光从左上） */
+      inset 1px 0 0 rgba(255, 255, 255, 0.10),      /* 左沿 */
+      inset 0 -1px 0 rgba(0, 0, 0, 0.22),           /* 底沿暗边（厚度感） */
+      inset 0 0 26px rgba(255, 255, 255, 0.035);    /* 内侧微雾 */
+  }
+  .card--frost .veil::after {                       /* 噪点：消 banding，和原生的 grain 同量级 */
+    content: ''; position: absolute; inset: 0; border-radius: inherit;
+    background-image: var(--frost-noise, none); background-size: 64px 64px;
+    opacity: 0.5; pointer-events: none;
+  }
+  /* ─── 液态通透（liquid，默认）：看得见壁纸，但玻璃有「厚度」 ───
+     薄玻璃（无 class）只有一层白纱 + 1px 描边；液态档在同一张 .veil 上叠三层信息：
+     ① inset 阴影模拟倒角——顶/左内侧亮高光（光从左上），底/右内侧暗边；
+     ② inset 大范围柔光模拟内侧微雾；③ background-image 给整卡上亮下暗的轻微渐变。
+     .veil 是绝对定位覆盖层，已有圆角/border，inset 阴影天然沿圆角走；不改 --surface，
+     白纱厚度仍由 setGlass() 写入（液态档用记住的 THIN_GLASS）。 */
+  .card--liquid .veil {
+    background-image:
+      radial-gradient(120% 90% at 8% 0%, rgba(255, 255, 255, 0.11), transparent 56%),
+      linear-gradient(180deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.02) 42%,
+                      rgba(0, 0, 0, 0) 62%, rgba(6, 12, 22, 0.13) 100%);
+    border-color: color-mix(in oklch, var(--fg) 20%, transparent);
+    box-shadow:
+      inset 0 2px 0 rgba(255, 255, 255, 0.52),      /* 顶内侧亮高光 */
+      inset 2px 0 0 rgba(255, 255, 255, 0.28),      /* 左内侧亮高光 */
+      inset 0 -2px 0 rgba(0, 0, 0, 0.34),            /* 底内侧暗边（厚度） */
+      inset -2px 0 0 rgba(0, 0, 0, 0.22),            /* 右内侧暗边 */
+      inset 0 0 0 1px rgba(255, 255, 255, 0.09),     /* 内圈：玻璃厚度的折射线 */
+      inset 0 9px 20px rgba(255, 255, 255, 0.10),    /* 上内侧微雾 */
+      inset 0 -10px 22px rgba(6, 12, 22, 0.16),      /* 下内侧微雾 */
+      inset 0 0 30px rgba(255, 255, 255, 0.045);     /* 整卡微雾 */
+  }
+  .card--liquid:hover .veil { border-color: color-mix(in oklch, var(--fg) 38%, transparent); }
   /* 子元素不参与命中：mousedown 目标恒为 .card 自身，data-tauri-drag-region 才能全卡生效 */
   .card * { pointer-events: none; }
   .card-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -504,6 +543,13 @@
     font-size: 0.8125rem; font-weight: 500; line-height: 1.3;
     /* 和 --fg 混一档：深色主题偏亮、浅色主题偏暗，两边都够读（纯 accent 在浅底上会糊） */
     color: color-mix(in oklch, var(--accent) 66%, var(--fg));
+    /* 2026-11-23 用户「节日字体底部和年月日底部没有在一条线上」：基线对齐后，
+       16px/600 标题的「月」比 13px/500 节日的「节」在基线下多下探约半像素
+       （Chromium canvas actualBoundingBoxDescent 2 vs 1；DSF=4 实测墨迹差 0.38px），
+       1× 输出里表现为 1 个整像素台阶。下移 0.5px（0.03125rem，跟根字号缩放）：
+       1× 下栅格吸附成整像素、底边与标题齐平（实测差 0.00px），DSF=4 下差 0.12px。
+       只动绘制，不动行盒/裁切带。 */
+    position: relative; top: 0.03125rem;
   }
   .cal-nav { display: flex; gap: 0.125rem; }
   .cal-navbtn {
@@ -670,8 +716,16 @@
   window.__onResize = function () { applyScale(); drawWall(); if (kind === 'Calendar') syncCalChip(); };
   // 玻璃厚度：设置页滑块 0-100 → surface 白色 alpha 0~0.30（30 ≈ 设计稿的 0.08）。
   // 以前这个值只喂给 SetWindowCompositionAttribute，那条路在 Win11 22H2+ 已失效 → 现在直接落到 CSS 上。
-  function setGlass(v) {
-    var a = Math.max(0, Math.min(100, Number(v) || 0)) / 100 * 0.30;
+  var THIN_GLASS = 30;                  // 液态/原版通透的白纱档（换材质来回切也要记住）
+  var MATERIAL = 'liquid', FROST_TINT = 8, BLUR_PX = 30;   // 默认液态通透；URL mat=liquid|frost|glass
+  // remember=false：这次调用只是「厚玻璃把白纱压到 0」，不能把记住的白纱值覆盖掉。
+  // 液态通透和原版通透都用 THIN_GLASS —— 记住逻辑对 liquid 同样生效。
+  function setGlass(v, remember) {
+    var val = Math.max(0, Math.min(100, Number(v) || 0));
+    var frosted = (MATERIAL === 'frost');
+    if (!frosted && remember !== false) THIN_GLASS = val;
+    // 厚玻璃的表面色已经烘在 --frost-surface 里，白纱必须归零，否则等于又盖一层白
+    var a = frosted ? 0 : val / 100 * 0.30;
     document.documentElement.style.setProperty('--surface', 'oklch(0.966 0.005 258.3 / ' + a.toFixed(3) + ')');
   }
   window.__setGlass = setGlass;
@@ -739,6 +793,7 @@
     s.setProperty('--border', r ? r.border : 'oklch(1 0 0 / 0.10)');
     DARK_THEME = !!dark;
     paintOnAccent();              // 浅色主题：实色块统一换深字
+    if (window.__applyMaterial) window.__applyMaterial();
   };
   window.__flash = function () {
     cardEl.classList.remove('flash');
@@ -768,7 +823,11 @@
     var r = Math.max(0, Math.min(100, Number(v) || 0));
     wallPad = Math.max(60, r * 3);          // inset 至少 3× 半径，模糊软边才落在卡外
     wallEl.style.inset = (-wallPad) + 'px';
-    wallEl.style.filter = 'blur(' + r + 'px)';
+    // 壁纸饱和度按档：厚玻璃 1.2、液态 1.15、原版通透不加 saturate
+    var sat = MATERIAL === 'frost' ? 'saturate(1.2) '
+            : MATERIAL === 'liquid' ? 'saturate(1.15) ' : '';
+    wallEl.style.filter = sat + 'blur(' + r + 'px)';
+    BLUR_PX = r;
     drawWall();
   }
   function setWall(p) {
@@ -800,19 +859,60 @@
   };
   var noWall = previewMode && params.get('wall') === '0';   // 库预览：不拉壁纸（6 个 iframe 各存一份太重）
   if (noWall) {
-    if (wallEl) wallEl.style.display = 'none';
-  } else {
-    setBlur(params.get('blur') || 30);      // 首帧先按 URL 的值糊上，get_glass 回来后再精确定位
-    if (window.__TAURI__) {
-      // 逐卡取数：payload 里的 mon/pos 都是「本卡所在显示器」口径（多屏下每张卡不同）
-      window.__TAURI__.core.invoke('get_glass', { id: cardId }).then(setWall).catch(function () {});
-      // 拖动/移动：后端推 wpos = 显示器内相对位置（换屏时 Rust 直接推全量，见 push_glass_pos）
-      window.__TAURI__.event.listen('glass_pos', function (e) {
-        var d = e.payload || {};
-        if (d.id === cardId && d.wpos) { wallPos = d.wpos; drawWall(); }
-      }).catch(function () {});
-    }
+    if (wallEl) wallEl.style.display = 'none';               // 没壁纸切片：磨砂层隐藏，材质照常生效
+  } else if (window.__TAURI__) {
+    // 逐卡取数：payload 里的 mon/pos 都是「本卡所在显示器」口径（多屏下每张卡不同）
+    window.__TAURI__.core.invoke('get_glass', { id: cardId }).then(setWall).catch(function () {});
+    // 拖动/移动：后端推 wpos = 显示器内相对位置（换屏时 Rust 直接推全量，见 push_glass_pos）
+    window.__TAURI__.event.listen('glass_pos', function (e) {
+      var d = e.payload || {};
+      if (d.id === cardId && d.wpos) { wallPos = d.wpos; drawWall(); }
+    }).catch(function () {});
   }
+
+  // ─── 材质：liquid（液态通透，默认）/ frost（厚玻璃）/ glass（原版通透，0.1.5 观感）───
+  // 与 native/minicard-draw/src/material.rs 同口径：深色 #101622 / 浅色 #F5F7FB，透光 0–15%。
+  // 注意：材质不能依赖壁纸切片 —— 卡片库/桌面页的预览是 wall=0，没有 .wall 也必须上了表面处理。
+  function frostSurface() {
+    var a = Math.max(0, Math.min(15, Number(FROST_TINT) || 0)) / 100;
+    var rgb = DARK_THEME ? '16,22,34' : '245,247,251';
+    return 'rgba(' + rgb + ',' + (1 - a).toFixed(3) + ')';
+  }
+  window.__applyMaterial = function () {
+    cardEl.classList.toggle('card--liquid', MATERIAL === 'liquid');
+    cardEl.classList.toggle('card--frost', MATERIAL === 'frost');
+    // glass 档不挂 class：回到原版薄玻璃
+    document.documentElement.style.setProperty('--frost-surface', frostSurface());
+    if (wallEl) setBlur(BLUR_PX);          // 重刷 filter（saturate 按档加）
+  };
+  window.__setMaterial = function (mat, tint) {
+    MATERIAL = (mat === 'frost' || mat === 'liquid') ? mat : 'glass';
+    if (tint != null) FROST_TINT = Math.max(0, Math.min(15, Number(tint) || 0));
+    window.__applyMaterial();
+    // 厚玻璃：把白纱压到 0 但**不要**覆盖记住的白纱值（remember=false）；
+    // 液态 / 原版通透都用记住的 THIN_GLASS。
+    setGlass(MATERIAL === 'frost' ? 0 : THIN_GLASS, MATERIAL !== 'frost');
+  };
+  // 噪点贴图（64×64，alpha 很低）：与 native 的 grain(±2/255) 同量级
+  (function makeNoise() {
+    try {
+      var c = document.createElement('canvas'); c.width = c.height = 64;
+      var ctx = c.getContext('2d'), img = ctx.createImageData(64, 64);
+      for (var i = 0; i < img.data.length; i += 4) {
+        var v = 128 + (Math.random() * 2 - 1) * 12;
+        img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
+        img.data[i + 3] = 16;
+      }
+      ctx.putImageData(img, 0, 0);
+      document.documentElement.style.setProperty('--frost-noise', 'url(' + c.toDataURL() + ')');
+    } catch (e) { /* 无 canvas 就不加噪点，不影响可读性 */ }
+  })();
+  // 首帧：默认 liquid；URL 明确带 mat=liquid|frost|glass 时按它切
+  var matParam = params.get('mat');
+  if (matParam === 'frost' || matParam === 'glass' || matParam === 'liquid') {
+    window.__setMaterial(matParam, params.get('ftint'));
+  }
+  setBlur(params.get('blur') || 30);      // 首帧先按 URL 的值糊上，get_glass 回来后再精确定位
 
   var snap = null, lastAt = 0, lastRenderAt = 0, pendingTimer = null;
   var wsnap = null, wAt = 0;   // 天气自成一路：30 分钟一刷，与 1s 快照无关

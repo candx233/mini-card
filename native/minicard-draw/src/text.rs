@@ -758,6 +758,28 @@ impl TextEngine {
         }
     }
 
+    /// 文字**墨迹底边相对基线**的距离（DIP，正 = 墨迹在基线下方）。
+    ///
+    /// 用途：基线对齐只能保证两段文字的 baseline 相同；字号/字面不同时，字形在基线以下
+    /// 的下探量不同（雅黑 16px/600 的「月」下探 2.164，13px/500 的「节」1.720），肉眼看到
+    /// 的就是「底边没在一条线上」。按本函数量出两者差值、把小的那段下移即可共线。
+    ///
+    /// 口径与 [`Self::ink_center_bias_2d`] 一致：布局盒高取 `line_h + 6`，overhang.bottom
+    /// 相对盒底（盒内为负），再减首行基线的偏移。调用方必须用与绘制相同的 `TextSpec`
+    /// （字号/行高/字重/字距），否则量的不是同一枚字形。
+    pub fn ink_descent(&self, t: &crate::layout::TextSpec, width: f32) -> f32 {
+        let h = t.line_h + 6.0;
+        match self.layout_spec(t, width, h, Mode::Clip) {
+            Ok(l) => unsafe {
+                match l.GetOverhangMetrics() {
+                    Ok(o) => h + o.bottom - self.ascent_of(t),
+                    Err(_) => 0.0,
+                }
+            },
+            Err(_) => 0.0,
+        }
+    }
+
     /// 字体字面框（ascent, descent）的 em 比例 —— 行内元素（如单位 `<i>`）的盒子
     /// 高度是字面框而不是行高，卡片算度量时需要。
     pub fn font_box(&self) -> (f32, f32) {
