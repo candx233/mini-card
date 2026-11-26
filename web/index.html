@@ -1165,14 +1165,9 @@
 
   function toast(m) { if (window.__mcMotion) window.__mcMotion.toast(m); }
   function save() { return invoke('save_config', { cfg: CFG }).catch(function (e) { console.error('[bridge] save', e); }); }
-  // 滑条去抖：厚玻璃一次重切 9 张卡约 0.7s，拖动中每步都落盘会卡成幻灯片。
-  // input → 180ms 后落盘；change（松手）→ 立即落盘。
+  // 滑条去抖：拖动中每步都落盘会卡，input → 180ms 后落盘；change（松手）→ 立即落盘。
   var saveTimer = null;
   function saveSoon() { if (saveTimer) clearTimeout(saveTimer); saveTimer = setTimeout(function () { saveTimer = null; save(); }, 180); }
-
-  /* 材质两套写法：config 存 PascalCase（Liquid / Frost / Glass），预览 URL 用小写 mat=liquid|frost|glass。
-     缺省和不认识的值都按 Liquid，与 Rust 侧 Material::default() 对齐。 */
-  function matUrl(m) { return (m === 'Frost' || m === 'Glass') ? m.toLowerCase() : 'liquid'; }
 
   // 尺寸（2026-10-02 定死）：每张卡**只有一个尺寸**，都是 60px 基准方格的整数倍 ——
   // 性能 4×2 / 磁盘 4×3 / 时钟 4×2 / 天气 4×3 / 网络 2×2 / 番茄 2×2 格。
@@ -1225,15 +1220,13 @@
        · 只是开关 / 参数 / 主题变了 → 一个文档都不重载，走卡片页自己的钩子就地改；
        · 增删卡片 → 只建/拆变化的那一张；
        · 换类型（手改 config）→ 只重建那一张。
-     URL 参数仍是**首帧初值**（preview/deck/wall/glass/blur/accent/dark/mat/ftint/rate/gpu/warn）；
+     URL 参数仍是**首帧初值**（preview/deck/wall/glass/blur/accent/dark/rate/gpu/warn）；
      文档已加载时用钩子补，加载完成时再按 node.__mcWant 对齐一次，两边不打架。 */
   function deskSkin() {
     var st = (CFG && CFG.settings) || {};
     return {
       glass: (st.glass_alpha == null ? 30 : st.glass_alpha),
       blur: (st.glass_blur == null ? 30 : st.glass_blur),
-      material: matUrl(st.material),          // PascalCase 配置 → 小写 URL 值（liquid/frost/glass）
-      ftint: (st.frost_tint == null ? 8 : st.frost_tint),
       accent: (st.accent || [76, 154, 255]).join(','),
       dark: (st.theme === 'Light') ? 0 : 1
     };
@@ -1241,7 +1234,6 @@
   function deckWant(c, skin) {
     return {
       glass: skin.glass, blur: skin.blur, accent: skin.accent, dark: skin.dark,
-      material: skin.material, ftint: skin.ftint,   // skin.material 已是小写，钩子也按小写传
       rate: c.refresh_ms || 0,
       gpu: c.show_gpu !== false, warn: c.warn90 !== false,
       // 待办条目不是 URL 参数：内容变了让子文档自己重拉一次（__todoRefresh，不重载文档）。
@@ -1255,7 +1247,6 @@
     return 'card.html?kind=' + encodeURIComponent(c.kind) + '&id=' + encodeURIComponent(c.id) +
       '&preview=1&deck=1&wall=0&glass=' + skin.glass + '&blur=' + skin.blur +
       '&accent=' + skin.accent + '&dark=' + skin.dark +
-      '&mat=' + skin.material + '&ftint=' + skin.ftint +
       '&rate=' + (c.refresh_ms || 0) +
       '&gpu=' + (c.show_gpu === false ? 0 : 1) +
       '&warn=' + (c.warn90 === false ? 0 : 1);
@@ -1270,9 +1261,6 @@
       if (force || prev.dark !== want.dark) w.__setTheme(want.dark === 1);
       if (force || prev.accent !== want.accent) w.__setAccent && w.__setAccent(want.accent.split(',').map(Number));
       if (force || prev.glass !== want.glass) w.__setGlass && w.__setGlass(want.glass);
-      if (force || prev.material !== want.material || prev.ftint !== want.ftint) {
-        w.__setMaterial && w.__setMaterial(want.material, want.ftint);
-      }
       if (force || prev.blur !== want.blur) w.__setBlur && w.__setBlur(want.blur);
       if (force || prev.rate !== want.rate) w.__setRate && w.__setRate(want.rate);
       if (want.todo != null && (force || prev.todo !== want.todo)) w.__todoRefresh && w.__todoRefresh();
@@ -1828,8 +1816,6 @@
     var dark = (CFG.settings && CFG.settings.theme === 'Light') ? 0 : 1;
     var glass = (CFG.settings && CFG.settings.glass_alpha == null) ? 30 : (CFG.settings ? CFG.settings.glass_alpha : 30);
     var blur = (CFG.settings && CFG.settings.glass_blur == null) ? 30 : CFG.settings.glass_blur;
-    var mat = matUrl(CFG.settings && CFG.settings.material);   // 小写 mat=liquid|frost|glass
-    var ftint = (CFG.settings && CFG.settings.frost_tint == null) ? 8 : CFG.settings.frost_tint;
     $$('.tpl').forEach(function (t) {
       var kind = TPL_KIND[t.id];
       var stage = t.querySelector('.tpl-prev');
@@ -1857,7 +1843,7 @@
       f.style.transformOrigin = '0 0';
       f.src = 'card.html?kind=' + kind + '&id=preview-' + t.id + '&preview=1&wall=0' +
               '&glass=' + glass + '&accent=' + glow.join(',') + '&dark=' + dark +
-              '&mat=' + mat + '&ftint=' + ftint + '&blur=' + blur;
+              '&blur=' + blur;
       // 建的时候这一页可能不是当前页：load 后按「卡片库是否在前台」决定要不要开始轮询
       f.addEventListener('load', function () {
         var lib = document.getElementById('page-lib');

@@ -99,10 +99,6 @@ struct Args {
     emb_a: f32,
     text_dx: f32,
     text_dy: f32,
-    /// 探针玻璃材质：`glass`（默认，0.1.5 口径）/ `liquid`（液态通透）/ `frost`（厚玻璃）
-    material: String,
-    /// 厚玻璃透光（%）
-    frost_tint: u8,
 }
 
 impl Args {
@@ -152,8 +148,6 @@ impl Args {
             emb_a: 0.0,
             text_dx: 0.0,
             text_dy: 0.0,
-            material: "glass".into(),
-            frost_tint: 8,
             // (duplicate gamma/contrast removed)
         };
         let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -222,8 +216,6 @@ impl Args {
                 "--embolden-a" => a.emb_a = next(&mut i).parse().unwrap_or(0.0),
                 "--text-dx" => a.text_dx = next(&mut i).parse().unwrap_or(0.0),
                 "--text-dy" => a.text_dy = next(&mut i).parse().unwrap_or(0.0),
-                "--material" => a.material = next(&mut i),
-                "--frost-tint" => a.frost_tint = next(&mut i).parse().unwrap_or(a.frost_tint),
                 "--viewer" => {
                     let s = next(&mut i);
                     let mut it = s.split([',', 'x']).filter_map(|v| v.parse::<i32>().ok());
@@ -377,15 +369,8 @@ impl App {
                         self.debug_layout,
                         self.tokens.w,
                         self.tokens.h,
-                        self.glass_bmp.as_ref().map(|b| (b, self.glass_rect)),
                     ),
-                    "music" => probe::music_sheet(
-                        &self.gfx,
-                        &self.te,
-                        &self.pal,
-                        self.debug_layout,
-                        self.glass_bmp.as_ref().map(|b| (b, self.glass_rect)),
-                    ),
+                    "music" => probe::music_sheet(&self.gfx, &self.te, &self.pal, self.debug_layout),
                     "music-flip" => probe::music_flip(&self.gfx, &self.te, &self.pal, self.roll_ms),
                     "dock" => probe::dock_sheet(&self.gfx, &self.te, &self.pal),
                     "menu" => probe::menu_sheet(&self.gfx, &self.te, &self.pal, None),
@@ -398,30 +383,10 @@ impl App {
                         self.debug_layout,
                         self.tokens.w,
                         self.tokens.h,
-                        self.glass_bmp.as_ref().map(|b| (b, self.glass_rect)),
                     ),
-                    "todo" => probe::todo_sheet(
-                        &self.gfx,
-                        &self.te,
-                        &self.pal,
-                        self.debug_layout,
-                        self.glass_bmp.as_ref().map(|b| (b, self.glass_rect)),
-                    ),
-                    "pomo" => probe::pomo_sheet(
-                        &self.gfx,
-                        &self.te,
-                        &self.pal,
-                        self.debug_layout,
-                        self.pomo_remain,
-                        self.glass_bmp.as_ref().map(|b| (b, self.glass_rect)),
-                    ),
-                    "net" => probe::net_sheet(
-                        &self.gfx,
-                        &self.te,
-                        &self.pal,
-                        self.debug_layout,
-                        self.glass_bmp.as_ref().map(|b| (b, self.glass_rect)),
-                    ),
+                    "todo" => probe::todo_sheet(&self.gfx, &self.te, &self.pal, self.debug_layout),
+                    "pomo" => probe::pomo_sheet(&self.gfx, &self.te, &self.pal, self.debug_layout, self.pomo_remain),
+                    "net" => probe::net_sheet(&self.gfx, &self.te, &self.pal, self.debug_layout),
                     "clock-roll" => probe::clock_roll(&self.gfx, &self.te, &self.pal, self.roll_ms),
                     "clock" => probe::clock_sheet(
                         &self.gfx,
@@ -435,7 +400,6 @@ impl App {
                         &self.te,
                         &self.pal,
                         self.debug_layout,
-                        self.glass_bmp.as_ref().map(|b| (b, self.glass_rect)),
                     ),
                     "notify" => probe::notify_sheet(
                         &self.gfx,
@@ -444,7 +408,6 @@ impl App {
                         self.debug_layout,
                         self.tokens.w,
                         self.tokens.h,
-                        self.glass_bmp.as_ref().map(|b| (b, self.glass_rect)),
                     ),
                     "notify-live" => probe::notify_live_sheet(
                         &self.gfx,
@@ -812,35 +775,24 @@ fn main() -> Result<()> {
         let mut glass_rect = D2D_RECT_F::default();
         if !args.no_glass {
             let pad_px = ((args.blur * 3.0).max(60.0) * dpi / 96.0).round() as i32;
-            // 取证钩子给了就必须读得到：静默回落到截屏会让矩阵量到「用户真实桌面」而日志照常，
-            // 这种假证据比报错更贵（独立复审 V10 踩过）。
-            let from_wall = args.wall_raw.as_ref().map(|p| {
-                let bgra = std::fs::read(p).unwrap_or_else(|e| {
-                    mlog!("--wall-raw 读取失败（{e}）：{}", p.display());
-                    std::process::exit(2);
-                });
+            let from_wall = args.wall_raw.as_ref().and_then(|p| {
+                let bgra = std::fs::read(p).ok()?;
                 if args.wall_w == 0 || args.wall_h == 0 {
                     mlog!("--wall-raw 需要同时给 --wall-w/--wall-h");
-                    std::process::exit(2);
+                    return None;
                 }
-                if bgra.len() != (args.wall_w as usize) * (args.wall_h as usize) * 4 {
-                    mlog!("--wall-raw 尺寸不符：{} 字节 != {}×{}×4", bgra.len(), args.wall_w, args.wall_h);
-                    std::process::exit(2);
-                }
-                Wall { bgra, w: args.wall_w, h: args.wall_h }
+                Some(Wall { bgra, w: args.wall_w, h: args.wall_h })
             });
-            let probe_mat = live::probe_mat(&args.material, args.frost_tint, args.theme_light, args.blur);
-            let probe_spec = probe_mat.spec(dpi, clip_radius);
             let captured = match from_wall {
                 Some(wall) => {
                     let t = Instant::now();
-                    let cap = glass::render(
+                    let cap = glass::from_wallpaper(
                         &wall,
                         args.mon,
                         (args.x as f32, args.y as f32),
                         (args.w as u32, args.h as u32),
                         pad_px as f32,
-                        &probe_spec,
+                        args.blur * dpi / 96.0,
                     );
                     mlog!(
                         "壁纸切片 {}×{}（{}×{} → cover，显示器 {:?}，卡位 {},{})，含模糊 {:.1} ms",
@@ -863,7 +815,6 @@ fn main() -> Result<()> {
                 )
                 .map(|mut cap| {
                     let t = Instant::now();
-                    // 截屏兜底：薄玻璃就只糊；厚玻璃把那块屏也当「壁纸」合成一遍
                     glass::blur(&mut cap, args.blur * dpi / 96.0);
                     mlog!(
                         "截屏 {}×{}，模糊 {:.1} ms",
@@ -902,20 +853,8 @@ fn main() -> Result<()> {
         let mut app = Box::new(App {
             gfx,
             te,
-            pal: {
-                let dark = !args.theme_light;
-                let p = Palette::new(
-                    live::probe_mat(&args.material, args.frost_tint, args.theme_light, args.blur)
-                        .veil_alpha(args.glass.clamp(0.0, 100.0) as u8),
-                    args.debug_alpha,
-                )
-                .with_theme(dark);
-                if args.material == "frost" {
-                    p.frosted(dark)
-                } else {
-                    p
-                }
-            },
+            pal: Palette::new(args.glass, args.debug_alpha)
+                .with_theme(!args.theme_light),
             tokens,
             glass_bmp,
             glass_rect,

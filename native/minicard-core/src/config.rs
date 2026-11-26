@@ -490,26 +490,6 @@ pub enum Theme {
     Dark,
 }
 
-/// 卡片材质（0.1.6 玻璃收口）。
-///
-/// - `Liquid`：液态通透 —— 壁纸真实可见 + 边缘折射/倒角/高光/体积渐变。内容卡默认。
-/// - `Frost`：厚玻璃 —— 近不透明 tonal surface，任意壁纸下文字都读得清（可选）。
-/// - `Glass`：原版通透 —— 0.1.5 的「壁纸切片 + 白纱」，逐像素回滚档；Dock 固定用。
-///
-/// 与 `Theme` 同口径按 PascalCase 存盘（`material = "Liquid"`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum Material {
-    #[default]
-    Liquid,
-    Glass,
-    Frost,
-}
-
-/// 厚玻璃的壁纸透光默认值（%）
-fn default_frost_tint() -> u8 {
-    8
-}
-
 fn yes() -> bool {
     true
 }
@@ -536,14 +516,6 @@ pub struct Settings {
     /// 毛玻璃模糊强度 0-100（px）。卡片用「壁纸切片 + CSS blur」自绘磨砂层，
     /// 系统那条 WCA/backdrop-filter 路在 Win11 22H2+ 已失效，只能自己画。
     pub glass_blur: u8,
-    /// 卡片材质：液态通透（默认）/ 原版通透 / 厚玻璃。
-    /// 旧配置没有这个键 → 按默认液态通透迁移（用户要的是「看得见壁纸」）。
-    #[serde(default)]
-    pub material: Material,
-    /// 厚玻璃的壁纸透光（%）：0 = 完全不透（颜色只来自表面色）。
-    /// 上限 15（由「纯白壁纸 + 白字 4.5:1」反推，见 `minicard_draw::material`）。
-    #[serde(default = "default_frost_tint")]
-    pub frost_tint: u8,
     pub theme: Theme,
     pub accent: [u8; 3],
     /// 设置页「软件更新 → 自动检查」：启动后自动查一次 GitHub Release
@@ -597,8 +569,6 @@ impl Default for Settings {
             glass_alpha: 30,
             glass_mode: "off".to_owned(),
             glass_blur: 30,
-            material: Material::Liquid,
-            frost_tint: default_frost_tint(),
             theme: Theme::Dark,
             accent: [76, 154, 255],
             update_auto: true,
@@ -1326,49 +1296,5 @@ main_window = [520.0, 250.0, 992.0, 672.0]
             assert!(!it.id.is_empty());
             assert!(uniq.insert(it.id.clone()), "同 path 也不能撞 id：{:?}", cfg.dock.items);
         }
-    }
-
-    /// 旧配置（0.1.5 时代没有 `material`/`frost_tint`）加载后：液态通透 + 8% 透光预留，
-    /// `glass_alpha` / `theme` 等老字段一个都不能丢（迁移契约）。
-    #[test]
-    fn 旧配置缺材质字段按液态通透迁移() {
-        let old = r#"
-[settings]
-glass_alpha = 45
-glass_blur = 30
-theme = "Light"
-accent = [1, 2, 3]
-z_order = "Desktop"
-
-[dock]
-enabled = false
-native = true
-"#;
-        let cfg: Config = toml::from_str(old).expect("旧配置应能解析");
-        assert_eq!(cfg.settings.material, Material::Liquid, "缺省应迁到液态通透");
-        assert_eq!(cfg.settings.frost_tint, 8, "厚玻璃透光默认 8%");
-        assert_eq!(cfg.settings.glass_alpha, 45, "老字段不能丢");
-        assert_eq!(cfg.settings.theme, Theme::Light);
-        assert_eq!(cfg.settings.accent, [1, 2, 3]);
-    }
-
-    /// 材质字段往返：写盘 `Frost`/`Glass` 后能原样读回（WebView 走 JSON，TOML 走设置页落盘）。
-    #[test]
-    fn 材质字段往返() {
-        let mut s = Settings::default();
-        s.material = Material::Glass;
-        s.frost_tint = 15;
-        let text = toml::to_string_pretty(&s).expect("序列化");
-        assert!(text.contains("material = \"Glass\""), "实际：{text}");
-        assert!(text.contains("frost_tint = 15"));
-        let back: Settings = toml::from_str(&text).expect("反序列化");
-        assert_eq!(back.material, Material::Glass);
-        assert_eq!(back.frost_tint, 15);
-        // JSON（WebView 的 save_config）也要能走
-        let js = serde_json::to_string(&back).unwrap();
-        assert!(js.contains("\"material\":\"Glass\"") || js.contains("\"Material\":\"Glass\""),
-                "JSON 实际：{js}");
-        let back2: Settings = serde_json::from_str(&js).unwrap();
-        assert_eq!(back2.material, Material::Glass);
     }
 }
