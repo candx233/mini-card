@@ -20,6 +20,7 @@ use minicard_shell::gfx::Gfx;
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS;
 
 /// 圆角（比卡片 16 更圆）
 pub const RADIUS: f32 = 20.0;
@@ -33,6 +34,10 @@ pub const FALLBACK_TEXT_K: f32 = 0.42;
 pub const EMPTY_MIN_W: f32 = 240.0;
 /// 空态提示文案（0 条目时画在条心，见 `paint`）
 pub const EMPTY_HINT: &str = "把程序拖到这里";
+/// 到达提醒（ticker）宽（逻辑 px）；高按三行文字算，见 `ticker_rect`
+pub const TICKER_W: f32 = 340.0;
+/// 通知面板与条顶的间距（逻辑 px，给底部指向铃铛的小尖角留空间）
+pub const PANEL_GAP: f32 = 12.0;
 
 #[derive(Clone, Copy)]
 pub struct Tokens {
@@ -40,9 +45,9 @@ pub struct Tokens {
     pub w: f32,
     /// 窗口高 = 条高 + 顶部预留
     pub h: f32,
-    /// 常态条宽
+    /// 常态条宽（含铃铛槽）
     pub bar_w0: f32,
-    /// 悬停态条宽（扫出来的最大行宽 + 2×PAD）
+    /// 悬停态条宽（扫出来的最大行宽 + 2×PAD + 铃铛槽）
     pub bar_w_max: f32,
     pub bar_h: f32,
     pub size: f32,
@@ -51,6 +56,10 @@ pub struct Tokens {
     pub side: f32,
     /// 条顶在窗内的 y（= 顶部预留）
     pub top: f32,
+    /// 右端是否常驻通知铃铛（`dock.notify`）
+    pub bell: bool,
+    /// 铃铛槽的额外占宽（0 = 无铃铛）
+    pub bell_extra: f32,
 }
 
 impl Tokens {
@@ -58,30 +67,42 @@ impl Tokens {
         let side = d.side_reserve();
         // 空态：`Dock::bar_width()` 在 0 条目时只有 24（PAD 兜底）→ 撑到能放下提示文案的宽度。
         // 窗口尺寸也走这里（`live.rs` 用 `t.w/t.h` 建窗），所以条宽与窗口一起变宽。
-        let bar_w0 = if d.items.is_empty() {
+        let base_bar = if d.items.is_empty() {
             d.bar_width().max(EMPTY_MIN_W)
         } else {
             d.bar_width()
         };
-        let bar_h = d.bar_height();
+        let bell_extra = if d.notify { d.bell_extra() } else { 0.0 };
+        let bar_w0 = base_bar + bell_extra;
         let w = bar_w0 + 2.0 * side;
+        // 悬停最大宽：图标行的最大宽 + 铃铛槽。传 `w - bell_extra` 让 `bar_width_max` 内部的
+        // 侧向偏移仍等于 `side`（它按「窗口 − 基础条宽」反推 left padding）。
+        let base_max = d.bar_width_max((w - bell_extra).max(base_bar));
+        let bar_w_max = (base_max + bell_extra).max(bar_w0);
+        let bar_h = d.bar_height();
         Self {
             w,
             h: bar_h + Dock::TOP_RESERVE,
             bar_w0,
-            // 0 条目时 `bar_width_max()` 返回 24 → 取 max 免得进场时条反而缩窄
-            bar_w_max: d.bar_width_max(w).max(bar_w0),
+            bar_w_max,
             bar_h,
             size: d.size as f32,
             radius: RADIUS,
             side,
             top: Dock::TOP_RESERVE,
+            bell: d.notify,
+            bell_extra,
         }
     }
 
     /// 图标底边在窗内的 y（不随放大变：放大以底边中心为原点）
     pub fn icon_bottom(&self) -> f32 {
         self.h - BOTTOM_PAD
+    }
+
+    /// 铃铛槽的中心 x（窗内，静止/放大后由 `Geo` 再给）
+    pub fn bell_cx(&self, geo: &Geo) -> f32 {
+        geo.bell_cx
     }
 }
 
@@ -95,6 +116,10 @@ pub struct Geo {
     pub bar: D2D_RECT_F,
     /// 进场进度（0..1）
     pub ease: f32,
+    /// 铃铛槽中心 x（`bell == false` 时无意义）
+    pub bell_cx: f32,
+    /// 铃铛槽（图标视觉框，与图标同高同底边）
+    pub bell_rect: D2D_RECT_F,
 }
 
 impl Tokens {
@@ -107,9 +132,21 @@ impl Tokens {
             Some(x) => d.scales_at(self.side, x, ease),
             None => vec![1.0; n],
         };
-        let cx = d.row_centers(self.w, &ks);
         let bw = self.bar_w0 + (self.bar_w_max - self.bar_w0) * ease;
         let bx = (self.w - bw) / 2.0;
+        // 图标在「条去掉铃铛槽」的那块里居中；铃铛固定贴右端
+        let area_w = (bw - self.bell_extra).max(0.0);
+        let mut cx = d.row_centers(area_w, &ks);
+        for c in cx.iter_mut() {
+            *c += bx;
+        }
+        let bell_cx = bx + bw - Dock::PAD - self.size / 2.0;
+        let bell_rect = D2D_RECT_F {
+            left: bell_cx - self.size / 2.0,
+            top: self.icon_bottom() - self.size,
+            right: bell_cx + self.size / 2.0,
+            bottom: self.icon_bottom(),
+        };
         Geo {
             ks,
             cx,
@@ -120,6 +157,8 @@ impl Tokens {
                 bottom: self.h,
             },
             ease,
+            bell_cx,
+            bell_rect,
         }
     }
 }
@@ -132,6 +171,67 @@ pub struct Bubble<'a> {
     /// 进场进度 0..1（`translateY(2px)` → 0，透明度同步）
     pub alpha: f32,
 }
+
+/// Dock 通知融合要画的东西（`None` = 本次不画：WebView 回退 / `dock.notify=false`）。
+pub struct NotifyDraw<'a> {
+    /// 每个 Dock 条目的未读数（长度可短于 items，短的当 0）
+    pub badges: &'a [usize],
+    /// 铃铛上的总未读数（0 = 不画角标）
+    pub unread: usize,
+    /// 指针是否在铃铛上（hover 提亮）
+    pub bell_hover: bool,
+    /// 通知面板是否由这枚铃铛打开（强调色描边）
+    pub bell_active: bool,
+    /// 到达提醒；`None` = 当前没在提醒
+    pub ticker: Option<Ticker<'a>>,
+}
+
+/// 到达提醒：新通知在对应图标上方短暂探头（4s，hover 暂停由 live 侧计时）。
+pub struct Ticker<'a> {
+    /// 第一行：应用名（「微信 · 刚刚」）
+    pub meta: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    /// 应用图标（取不到就画首字母色块）
+    pub icon: Option<&'a ID2D1Bitmap1>,
+    /// 指向的图标中心（窗内 x）
+    pub cx: f32,
+    /// 进场/退场进度 0..1
+    pub alpha: f32,
+}
+
+/// 到达提醒的高度（逻辑 px）：上 12 内边距 + 三行（14 + 18 + 16）+ 下 12
+pub const TICKER_H: f32 = 74.0;
+
+/// 到达提醒的目标矩形（`alpha` 只影响那 8px 上滑和透明度）
+pub fn ticker_rect(t: &Tokens, cx: f32, alpha: f32) -> D2D_RECT_F {
+    let w = TICKER_W.min(t.w - 16.0).max(160.0);
+    let x = (cx - w / 2.0).clamp(6.0, (t.w - w - 6.0).max(6.0));
+    let a = alpha.clamp(0.0, 1.0);
+    let bottom = t.top - PANEL_GAP + 8.0 * (1.0 - a);
+    D2D_RECT_F {
+        left: x,
+        top: bottom - TICKER_H,
+        right: x + w,
+        bottom,
+    }
+}
+
+/// 铃铛槽命中（比视觉框上下左右各多认 3px，和图标命中同一宽容度）
+pub fn hit_bell(t: &Tokens, geo: &Geo, x: f32, y: f32) -> bool {
+    if !t.bell {
+        return false;
+    }
+    let r = geo.bell_rect;
+    x >= r.left - 3.0 && x <= r.right + 3.0 && y >= r.top - 3.0 && y <= r.bottom + 3.0
+}
+
+/// 到达提醒命中（点 ticker = 打开通知面板 / 激活应用，由 live 决定）
+pub fn hit_ticker(t: &Tokens, cx: f32, alpha: f32, x: f32, y: f32) -> bool {
+    let r = ticker_rect(t, cx, alpha);
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
 
 /// 气泡的目标矩形（`alpha` 只影响那 2px 位移）
 pub fn bubble_rect(t: &Tokens, text_w: f32, cx: f32, alpha: f32) -> D2D_RECT_F {
@@ -326,6 +426,233 @@ unsafe fn fallback_tile(
     Ok(())
 }
 
+fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { a: c.a * a.clamp(0.0, 1.0), ..c }
+}
+
+/// 单行文字（裁切，不换行）。Dock 里的角标/ticker 都用它，字号行高由调用方定。
+#[allow(clippy::too_many_arguments)]
+fn text_line(
+    g: &Gfx,
+    te: &TextEngine,
+    s: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    line_h: f32,
+    weight: u16,
+    color: D2D1_COLOR_F,
+    max_w: f32,
+    align: u8,
+) -> Result<()> {
+    if s.is_empty() || max_w < 4.0 {
+        return Ok(());
+    }
+    let spec = TextSpec {
+        s: s.to_string(),
+        size,
+        line_h,
+        weight,
+        wrap: false,
+        align,
+        tabular: false,
+        spacing_em: 0.0,
+    };
+    let lay = te.layout_spec(&spec, max_w, line_h, Mode::Clip)?;
+    set_color(g, color)?;
+    unsafe {
+        g.d2d.DrawTextLayout(
+            windows_numerics::Vector2 { X: x, Y: y },
+            &lay,
+            &g.brush,
+            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+        );
+    }
+    Ok(())
+}
+
+/// 未读角标：强调色药丸 + 反色数字（>9 显示 9+）。`(cx, cy)` = 药丸中心。
+fn count_badge(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &Palette,
+    cx: f32,
+    cy: f32,
+    count: usize,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let text = if count > 9 { "9+".to_string() } else { count.to_string() };
+    let spec = TextSpec {
+        s: text,
+        size: 10.0,
+        line_h: 13.0,
+        weight: 600,
+        wrap: false,
+        align: 2,
+        tabular: true,
+        spacing_em: 0.0,
+    };
+    let probe = te.layout_spec(&spec, 40.0, 13.0, Mode::Clip)?;
+    let mut m = DWRITE_TEXT_METRICS::default();
+    unsafe {
+        let _ = probe.GetMetrics(&mut m);
+    }
+    let w = (m.widthIncludingTrailingWhitespace + 9.0).max(17.0);
+    let h = 17.0;
+    let r = D2D_RECT_F {
+        left: cx - w / 2.0,
+        top: cy - h / 2.0,
+        right: cx + w / 2.0,
+        bottom: cy + h / 2.0,
+    };
+    set_color(g, pal.accent)?;
+    fill_round(g, r, h / 2.0)?;
+    // 数字居中：按最终药丸宽再排一次（左右各留 2px 防贴边）
+    let mut centered = spec.clone();
+    centered.align = 2;
+    let lay = te.layout_spec(&centered, w - 4.0, 13.0, Mode::Clip)?;
+    set_color(g, pal.on_accent)?;
+    unsafe {
+        g.d2d.DrawTextLayout(
+            windows_numerics::Vector2 { X: r.left + 2.0, Y: cy - 6.5 },
+            &lay,
+            &g.brush,
+            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+        );
+    }
+    Ok(())
+}
+
+/// 右端常驻铃铛：36×36 圆角面 + 线性铃铛图标（Lucide 路径）+ 未读角标。
+fn paint_bell(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &Palette,
+    t: &Tokens,
+    geo: &Geo,
+    nd: &NotifyDraw,
+) -> Result<()> {
+    if !t.bell {
+        return Ok(());
+    }
+    let slot = geo.bell_rect;
+    let cx = geo.bell_cx;
+    let cy = (slot.top + slot.bottom) / 2.0;
+    let face = 36.0;
+    let face_r = D2D_RECT_F {
+        left: cx - face / 2.0,
+        top: cy - face / 2.0,
+        right: cx + face / 2.0,
+        bottom: cy + face / 2.0,
+    };
+    let bg = if nd.bell_active {
+        with_alpha(pal.accent, 0.16)
+    } else if nd.bell_hover {
+        with_alpha(pal.fg, 0.13)
+    } else {
+        pal.badge_bg
+    };
+    set_color(g, bg)?;
+    fill_round(g, face_r, 12.0)?;
+    if nd.bell_active {
+        set_color(g, with_alpha(pal.accent, 0.45))?;
+        stroke_round(g, face_r, 12.0, 1.0)?;
+    }
+
+    // 铃铛轮廓：只用 `Path` 支持的 M/L/A 命令（Lucide 原路径带 C/S，解析器不认）。
+    // 24×24 画布 → 缩到 19px：钟顶圆弧 + 两侧收口 + 底沿 + 钟舌。
+    let s = 19.0 / 24.0;
+    let ox = cx - 12.0 * s;
+    let oy = cy - 12.0 * s;
+    let ink = if nd.bell_active {
+        pal.accent
+    } else if nd.bell_hover {
+        pal.fg
+    } else {
+        with_alpha(pal.fg, 0.88)
+    };
+    set_color(g, ink)?;
+    let body = Path::polyline(&[(5.0, 17.0), (7.0, 16.0), (7.0, 10.0)])
+        .arc(12.0, 10.0, 5.0, 180.0, 180.0)
+        .line_to(17.0, 16.0)
+        .line_to(19.0, 17.0)
+        .close()
+        .scale(ox, oy, s);
+    let clapper = Path::new()
+        .move_to(10.0, 20.0)
+        .arc(12.0, 20.0, 2.0, 180.0, -180.0)
+        .scale(ox, oy, s);
+    stroke_path(g, &body, 1.8, true)?;
+    stroke_path(g, &clapper, 1.8, true)?;
+
+    // 角标贴槽的右上角（和图标角标同一相对位置）
+    count_badge(g, te, pal, slot.right - 6.0, slot.top + 6.0, nd.unread)?;
+    Ok(())
+}
+
+/// 到达提醒：图标上方一张 340×74 的玻璃窄条（应用名/标题/正文三行）。
+fn paint_ticker(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &Palette,
+    t: &Tokens,
+    tk: &Ticker,
+) -> Result<()> {
+    let a = tk.alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return Ok(());
+    }
+    let r = ticker_rect(t, tk.cx, a);
+    set_color(g, with_alpha(pal.bubble_bg, a * 0.96))?;
+    fill_round(g, r, 16.0)?;
+    set_color(g, with_alpha(pal.border, a))?;
+    stroke_round(g, r, 16.0, 1.0)?;
+
+    // 应用图标 30×30（取不到真图标 → 首字母色块，与 Dock 图标同一兜底）
+    let icon = 30.0;
+    let ix = r.left + 12.0;
+    let iy = r.top + 12.0;
+    match tk.icon {
+        Some(bmp) => {
+            let (iw, ih) = unsafe {
+                let p = bmp.GetPixelSize();
+                (p.width as f32, p.height as f32)
+            };
+            let k = (icon / iw).min(icon / ih);
+            let (dw, dh) = (iw * k, ih * k);
+            let src = D2D_RECT_F { left: 0.0, top: 0.0, right: iw, bottom: ih };
+            let dst = D2D_RECT_F {
+                left: ix + (icon - dw) / 2.0,
+                top: iy + (icon - dh) / 2.0,
+                right: ix + (icon + dw) / 2.0,
+                bottom: iy + (icon + dh) / 2.0,
+            };
+            minicard_draw::image::draw_linear(g, bmp, src, dst)?;
+        }
+        None => unsafe {
+            fallback_tile(g, te, pal.badge_bg, ix + icon / 2.0, iy + icon / 2.0, icon, 8.0, tk.meta)?;
+        },
+    }
+
+    let tx = ix + icon + 10.0;
+    let max_w = (r.right - 12.0 - tx).max(20.0);
+    text_line(
+        g, te, tk.meta, tx, r.top + 10.0, 10.5, 14.0, 400,
+        with_alpha(pal.fg, a * 0.55), max_w, 0,
+    )?;
+    text_line(
+        g, te, tk.title, tx, r.top + 24.0, 12.5, 17.0, 600,
+        with_alpha(pal.fg, a), max_w, 0,
+    )?;
+    text_line(
+        g, te, tk.body, tx, r.top + 42.0, 11.5, 16.0, 400,
+        with_alpha(pal.fg, a * 0.62), max_w, 0,
+    )?;
+    Ok(())
+}
+
 /// 画整条 Dock。`icons[i]` 为空 = 该条目没图标（画首字母色块兜底）。
 #[allow(clippy::too_many_arguments)]
 pub fn paint(
@@ -340,6 +667,7 @@ pub fn paint(
     glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
     bubble: Option<&Bubble>,
     drag: Option<&DragDraw>,
+    notify: Option<&NotifyDraw>,
 ) -> Result<()> {
     let n = d.items.len().min(geo.cx.len());
     let bar = geo.bar;
@@ -438,6 +766,26 @@ pub fn paint(
             }
         }
 
+        // 通知融合：图标未读角标（被拖起来的那个不画，免得角标悬空）
+        if let Some(nd) = notify {
+            for i in 0..n {
+                let count = nd.badges.get(i).copied().unwrap_or(0);
+                if count == 0 || drag.map(|dg| dg.from == i).unwrap_or(false) {
+                    continue;
+                }
+                let k = geo.ks.get(i).copied().unwrap_or(1.0);
+                let s = t.size * k;
+                count_badge(
+                    g,
+                    te,
+                    pal,
+                    geo.cx[i] + s / 2.0 - 6.0,
+                    t.icon_bottom() - s + 6.0,
+                    count,
+                )?;
+            }
+        }
+
         // 落点竖线（强调色 2px）+ 浮起的被拖图标
         if let Some(dg) = drag {
             // `from` 越界 = 外部拖进来（Dock 里没有「被拖的条目」）：
@@ -524,6 +872,18 @@ pub fn paint(
             let line = Path::polyline(&[(x, sep_y1), (x, sep_y2)]);
             stroke_path(g, &line, 1.0, false)?;
         }
+        // 铃铛与最后一个图标之间的分组线（与上面分组线同一口径）
+        if let Some(nd) = notify {
+            if t.bell && n > 0 {
+                let last_k = geo.ks.get(n - 1).copied().unwrap_or(1.0);
+                let last_r = geo.cx[n - 1] + t.size * last_k / 2.0;
+                let x = (last_r + geo.bell_rect.left) / 2.0 - 0.5;
+                set_color(g, with_alpha(pal.fg, 0.26))?;
+                let line = Path::polyline(&[(x, sep_y1), (x, sep_y2)]);
+                stroke_path(g, &line, 1.0, false)?;
+            }
+            paint_bell(g, te, pal, t, geo, nd)?;
+        }
 
         // 运行中指示点：恒 4px、恒在图标视觉底边下 5px（`--ki = 1/k` 抵掉放大）
         for i in 0..n {
@@ -595,6 +955,13 @@ pub fn paint(
             }
         }
 
+        // 到达提醒画在最上层（盖住名字气泡；live 侧同一时刻只给一个）
+        if let Some(nd) = notify {
+            if let Some(tk) = &nd.ticker {
+                paint_ticker(g, te, pal, t, tk)?;
+            }
+        }
+
         // 描边：1px 落整像素，跟着条一起宽
         set_color(g, pal.border)?;
         stroke_round(
@@ -638,6 +1005,8 @@ mod tests {
         let mut d = Dock::default();
         d.size = 48;
         d.mag = 50;
+        // 浏览器真值基线与 Dock 通知无关：这些用例固定不带铃铛，铃铛几何单独测
+        d.notify = false;
         d.items = (0..n)
             .map(|i| DockItem {
                 name: format!("应用{i}"),
@@ -647,6 +1016,58 @@ mod tests {
             })
             .collect();
         d
+    }
+
+    fn dock_bell() -> Dock {
+        let mut d = dock_of(16, &[0, 5, 10]);
+        d.notify = true;
+        d
+    }
+
+    /// 常驻铃铛：条宽 = 图标区 1000 + 铃铛槽 68；图标行位置与浏览器基线**逐项不变**，
+    /// 铃铛贴条右端（右内边距 18）。
+    #[test]
+    fn 铃铛加宽条但不移动图标() {
+        let d = dock_bell();
+        let t = Tokens::dock(&d);
+        assert_eq!(t.bell_extra, 68.0);
+        assert_eq!(t.bar_w0, 1068.0);
+        assert_eq!(t.w, 1136.0);
+        assert!(t.bar_w_max > t.bar_w0);
+        let g = t.geo(&d, None, 0.0);
+        // 图标仍是浏览器基线（条左 34 + item_center_x）
+        for i in 0..16 {
+            assert!((g.cx[i] - (34.0 + d.item_center_x(i))).abs() < 0.01, "cx[{i}]");
+        }
+        // 铃铛：条右缘 − PAD − 半图标
+        assert!((g.bell_cx - (34.0 + 1068.0 - 18.0 - 24.0)).abs() < 0.01);
+        assert!((g.bell_rect.right - (g.bar.right - 18.0)).abs() < 0.01);
+    }
+
+    /// 铃铛槽命中：图标位置上不误判，铃铛框内（含 3px 宽容）命中
+    #[test]
+    fn 铃铛命中与图标互不干扰() {
+        let d = dock_bell();
+        let t = Tokens::dock(&d);
+        let g = t.geo(&d, None, 0.0);
+        let cx = g.bell_cx;
+        let cy = (g.bell_rect.top + g.bell_rect.bottom) / 2.0;
+        assert!(hit_bell(&t, &g, cx, cy));
+        assert!(hit_bell(&t, &g, g.bell_rect.left - 2.0, cy));
+        assert!(!hit_bell(&t, &g, g.bell_rect.left - 8.0, cy));
+        assert!(hit(&t, &g, g.cx[15], t.icon_bottom() - 24.0).is_some());
+        assert!(hit(&t, &g, cx, t.icon_bottom() - 24.0).is_none(), "铃铛位置不该命成第 16 个图标");
+    }
+
+    /// 铃铛关上 = 老几何（回退开关真的能回到浏览器基线）
+    #[test]
+    fn 关掉铃铛回到旧几何() {
+        let mut d = dock_bell();
+        d.notify = false;
+        let t = Tokens::dock(&d);
+        assert_eq!(t.bar_w0, 1000.0);
+        assert_eq!(t.w, 1068.0);
+        assert_eq!(t.bell_extra, 0.0);
     }
 
     /// 静止态：图标中心 = `side + Dock::item_center_x`，条 = 窗心居中、宽 = bar_w0

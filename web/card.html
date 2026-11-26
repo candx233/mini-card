@@ -251,10 +251,23 @@
      city/day 行高 1.3/1.35→1.15、temp 行高 1→0.92）。活卡实测（DSF=4 墨迹）：
      上·下留白 12.75/13.25 → 11.75/12.00（含下条的居中补偿），温度→三日空隙 26.0→20.0、
      三日→底行 22.0→18.0，各行墨迹高 +12~28%，无溢出（末行墨迹距卡沿 13px）。 */
+  /* 2026-11-26 二改（用户「三天预报标志可以调大一点 / 底部的字体也可以再大一点」）：
+     三日图标 25→30 设计 px（活卡 18.75→22.5，+20%）、底行字号 17→19（活卡 12.75→14.25，+12%）。
+     卡尺寸固定 240×180（4×3 格），多出来的内容高只能从留白里换：`.w-3` 上下 padding 8→6 +
+     上边距 7→6、三日列 gap 5.5→5、底行上边距 7→5，合计让出 8 设计 px，正好抵掉
+     图标 +5 与底行行盒 +3.1（行盒继承 1.55：字号 +2 设计 px → 行盒 +3.1）。
+     离屏实测（240×180 活卡档 · DSF=2 · 墨迹阈值 90）：顶/底墨迹留白 9.5/10.0 → 9.5/10.0、
+     底行墨迹高 13.0→14.5px、底行墨迹离卡下沿 10.0→10.0，两条分隔线与三日行位置不动，无裁切。
+     native 侧同一组值在 `native/minicard-cards/src/weather.rs`（day_ic / air_fs / air_lh /
+     d3_pv / d3_mt / day_gap / air_mt），改一处必须同步另一处。 */
   .card-weather { padding: 0.625rem 1rem; }   /* 上下 14→10（与性能卡同档） */
   .card-weather .w-stack:not(.dim) { padding-top: 0.1667rem; }   /* 行盒留白上 11 / 下 13 → 内容下移 1px 归平 */
   .w-stack { flex: 1; display: flex; flex-direction: column; justify-content: center; min-height: 0; }
-  .w-top { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+  /* 2026-11-26 布局整理：大图标由 align-items:center 改成 flex-end（底对齐大温度行盒）。
+     原来图标盒中心对「城市 + 温度」左列中心，但左列上半是城市行，图标墨迹中心比大温度
+     墨迹中心高 9px（活卡），看着悬在温度上沿；底对齐后图标墨迹中心落在大温度墨迹中心
+     （实测 50.8 vs 51.0），同时图标不再参与撑高顶栏。 */
+  .w-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 0.75rem; }
   .w-city { font-size: 1.25rem; line-height: 1.15; letter-spacing: 0.02em; color: var(--muted); margin-bottom: 0.25rem; }
   .w-temp { font-size: 4.25rem; font-weight: 500; line-height: 0.92; color: var(--fg); }
   .w-sun { width: 4.125rem; height: 4.125rem; flex: 0 0 4.125rem; stroke: var(--fg); stroke-width: 1.5; fill: none; opacity: 0.9; }
@@ -264,22 +277,33 @@
   /* 2026-10-01 用户「元素之间空隙调小一点 / 方块确定居中」：padding 14→12、底行上边距 14→10，
      让方块上下两条空隙相等（实测 7.5 / 7.5，差 0）。2026-10-06 随内容放大再收一档：padding 12→9、
      上边距 10→7（留白总量没变的前提下把空间让给字号）。 */
-  .w-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.5rem; margin-top: 0.4375rem; padding: 0.5625rem 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
-  .w-day { display: flex; flex-direction: column; align-items: center; gap: 0.34375rem; font-size: 1.0625rem; line-height: 1.15; color: var(--muted); }
+  .w-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.5rem; margin-top: 0.375rem; padding: 0.375rem 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+    /* 2026-11-26 二改：padding 8→6 + 上边距 7→6，给放大后的三日图标让高度（见天气卡总注）。 */
+  .w-day { display: flex; flex-direction: column; align-items: center; gap: 0.3125rem; font-size: 1.0625rem; line-height: 1.15; color: var(--muted); }
     /* 2026-11-10 用户「今天明天后天字太小了」：0.84375 → 1.0625rem（13.5→17 设计 px，活卡 240×180 = 12.75px）。
        行盒同比放大（line-height 1.15 不动）让三日块长高 3.9 设计 px，整栈居中后上下各让 1.5 活卡 px；
        底行「空气质量 / 湿度」离下沿 8.15→6.7px，没有裁切、也不压圆角。 */
+    /* 2026-11-26 二改：gap 5.5→5（图标上下两处等距不动，各收 0.5 设计 px 给图标让高度）。 */
   /* 2026-10-06 图标在日期/温度之间视觉不居中：两处 gap 本来就相等（0.4375rem），
      是字形盒留白不等：CJK「今天」字形下缘离行盒底还有空白，数字「25°」字形上缘几乎贴着行盒顶。
      用对称正负 margin 把图标上提，列高不变、两行文字不动。补偿值随字号/行高变动重标定：
      2026-10-06 内容放大（day 行高 1.35→1.15）后由 0.04rem 降到 0.02rem
      （240×180 卡 = 0.24px；设计基准 320×240 = 0.32px；活卡墨迹实测上下空隙差 ≤0.5px）。 */
-  .w-day svg { width: 1.5625rem; height: 1.5625rem; stroke: currentColor; stroke-width: 1.6; fill: none;
+  .w-day svg { width: 1.875rem; height: 1.875rem; stroke: currentColor; stroke-width: 1.6; fill: none;
     margin: -0.02rem 0 0.02rem; }
-  .w-day .t { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 0.90625rem; line-height: 1; }
+    /* 2026-11-26 二改（用户「三天预报标志可以调大一点 / 底部的字体也可以再大一点」）：
+       1.5625 → 1.875rem（25→30 设计 px，活卡 18.75→22.5，+20%）。图标盒已不参与撑高——
+       列高由「日期行 + 图标 + 高低温行」决定，放大的 5 设计 px 从 `.w-3` padding（8→6）与
+       三日列 gap（5.5→5）里让出；墨迹中心仍落在两行文字正中（对称 margin 不动）。 */
+  .w-day .t { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 1.0625rem; line-height: 1; }
+    /* 2026-11-26 布局整理：0.90625 → 1.0625rem（14.5→17 设计 px，活卡 10.875→12.75），与「今天/明天/后天」
+       同档 —— 高低温是三日块里真正的读数，原来比日期还小一档，10.875px 时笔画发虚、像脚注。
+       行盒仍按 line-height:1 = 字号；三日块上下留白从 0.5625rem 收到 0.5rem 抵消行盒增高。 */
   .w-day .t .hi { color: var(--fg); }
   .w-day .t .sep, .w-day .t .lo { color: var(--muted); }
-  .w-air { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; margin-top: 0.4375rem; font-size: 1.0625rem; color: var(--muted); }
+  .w-air { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; margin-top: 0.3125rem; font-size: 1.1875rem; color: var(--muted); }
+    /* 2026-11-26 二改：17→19 设计 px（活卡 12.75→14.25）；行盒按继承的 1.55 走 26.35→29.45 设计 px，
+       上边距 7→5 抵消行盒增高，底行墨迹离卡下沿保持 10px（见天气卡总注）。 */
 
   /* ─── 网络速率卡（OD 卡片稿 卡 5：方形窗 190×190 · 只有上下行两行数值） ─── */
   /* 2026-09-30：网络卡中档从 180×180（3×3 格）改成 120×120（2×2 格，与番茄钟同一方块），
@@ -455,7 +479,9 @@
   .mc-meta { display: flex; flex-direction: column; gap: 0.3125rem; min-width: 0; margin-bottom: 0.4375rem; }
     /* 2026-10-09 用户「歌手的显示位置要在上下两个元素的居中」：上距 2→5、下距 8→7（含半行距后上下墨迹间距≈等距） */
   .mc-title { font-size: 1rem; font-weight: 600; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .mc-artist { font-size: 0.8125rem; line-height: 1.25; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mc-artist { font-size: 0.875rem; line-height: 1.25; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    /* 2026-11-26 用户「歌手两个字可以稍微大一点，笔画不是很清晰」：0.8125 → 0.875rem（13→14 活卡 px）。
+       行盒同比 16.25→17.5；歌名块 41.25→42.5，右列三块 96.25→97.5 < 100，仍居中不溢出。 */
   /* 长歌名/歌手：溢出时来回滚动 v2（JS 驱动 translate3d；.mc-slide = 内层滑块） */
   .mc-title .mc-slide, .mc-artist .mc-slide { display: inline-block; white-space: nowrap; will-change: transform; }
   .mc-prog { display: flex; align-items: center; gap: 0.375rem; margin-bottom: 0.5rem; }
@@ -501,16 +527,13 @@
   .cal-title { font-size: 1rem; font-weight: 600; letter-spacing: 0.01em; line-height: 1.3; white-space: nowrap; }
   .cal-holiday {
     min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    font-size: 0.8125rem; font-weight: 500; line-height: 1.3;
+    /* 2026-11-26 用户「节日显示放在跟年月日同一行 字体也一样大小」：
+       0.8125 → 1rem、行盒与标题同档（1.3 = 20.8px），节日不再是标题旁的小注脚。
+       同字号后「节」与「月」的墨迹下探一致（Chromium actualBoundingBoxDescent 同为 2），
+       2026-11-23 给 13px 补的那 0.5px 下移随之撤掉，底边仍共线。 */
+    font-size: 1rem; font-weight: 500; line-height: 1.3;
     /* 和 --fg 混一档：深色主题偏亮、浅色主题偏暗，两边都够读（纯 accent 在浅底上会糊） */
     color: color-mix(in oklch, var(--accent) 66%, var(--fg));
-    /* 2026-11-23 用户「节日字体底部和年月日底部没有在一条线上」：基线对齐后，
-       16px/600 标题的「月」比 13px/500 节日的「节」在基线下多下探约半像素
-       （Chromium canvas actualBoundingBoxDescent 2 vs 1；DSF=4 实测墨迹差 0.38px），
-       1× 输出里表现为 1 个整像素台阶。下移 0.5px（0.03125rem，跟根字号缩放）：
-       1× 下栅格吸附成整像素、底边与标题齐平（实测差 0.00px），DSF=4 下差 0.12px。
-       只动绘制，不动行盒/裁切带。 */
-    position: relative; top: 0.03125rem;
   }
   .cal-nav { display: flex; gap: 0.125rem; }
   .cal-navbtn {

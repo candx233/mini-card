@@ -194,6 +194,11 @@ pub struct Dock {
     /// 0.1.3 起默认 true；手改 false 仍可回退 WebView 版（一次性迁移见 `dock_native_version`）。
     #[serde(default = "default_true")]
     pub native: bool,
+    /// 通知融合进 Dock（2026-11-26）：右端常驻铃铛 + 应用未读角标 + 到达提醒，
+    /// 点铃铛在 Dock 上方弹出通知面板；开启时不再单独创建通知卡窗口。
+    /// 关掉则退回独立通知卡（老行为）。
+    #[serde(default = "default_true")]
+    pub notify: bool,
     /// 边缘自动隐藏（P6，先只留字段，行为不实现）
     pub auto_hide: bool,
     pub items: Vec<DockItem>,
@@ -211,6 +216,7 @@ impl Default for Dock {
             z: ZOrder::Top,
             hide_desktop_icons: false,
             native: true,
+            notify: true,
             auto_hide: false,
             items: Vec::new(),
         }
@@ -405,6 +411,22 @@ impl Dock {
     /// 玻璃条高 = 图标 + 上下留白各 8（48 档 → 64）
     pub fn bar_height(&self) -> f32 {
         self.size as f32 + 16.0
+    }
+
+    /// 铃铛槽额外占宽（`dock.notify` 开启时）：与最后一条图标之间按「一条分组线」的间隔
+    /// （GAP 12 + DIVIDER_EXTRA 8），再占一个图标宽。48 档 = 68。
+    pub fn bell_extra(&self) -> f32 {
+        if self.notify {
+            self.size as f32 + Self::GAP + Self::DIVIDER_EXTRA
+        } else {
+            0.0
+        }
+    }
+
+    /// 铃铛槽中心相对**条左缘**的 x（静止态；不含侧向预留）。
+    /// 条右缘 − PAD − 半个图标，和 `bar_width()` 那把尺子同一口径。
+    pub fn bell_center_x(&self) -> f32 {
+        self.bar_width() + Self::GAP + Self::DIVIDER_EXTRA + self.size as f32 / 2.0 - Self::PAD
     }
 
     /// 窗口尺寸：高 = 玻璃条 + 28px 放大余量（48 档 → 92）
@@ -622,6 +644,9 @@ pub struct Config {
     /// 通知卡双行骨架尺寸迁移（< NOTIFY_SIZE_VERSION 时把旧的 240×180 升到 240×240，只做一次）。
     #[serde(default = "notify_size_version_legacy")]
     pub notify_size_version: u32,
+    /// 通知融合进 Dock 迁移（< NOTIFY_DOCK_VERSION 时把桌面通知卡关掉，交给 Dock 铃铛/面板，只做一次）。
+    #[serde(default = "notify_dock_version_legacy")]
+    pub notify_dock_version: u32,
     /// Dock 条目 id 唯一化迁移版本（< DOCK_ITEM_IDS_VERSION 时把空 id / 重复 id 补成确定性唯一 id，只做一次）。
     /// 与别的版本位同理必须字段级 default：结构体级 #[serde(default)] 会拿 Default 的值补缺字段，迁移永不触发。
     #[serde(default = "dock_item_ids_version_legacy")]
@@ -648,6 +673,11 @@ fn notify_size_version_legacy() -> u32 {
     0
 }
 
+/// 老 config 缺 `notify_dock_version` 时按 0 处理（= 需要迁移一次）
+fn notify_dock_version_legacy() -> u32 {
+    0
+}
+
 /// 老 config 缺 `dock_item_ids_version` 时按 0 处理（= 需要迁移一次）
 fn dock_item_ids_version_legacy() -> u32 {
     0
@@ -669,6 +699,8 @@ pub const SIZE_VERSION: u32 = 4;
 pub const DOCK_NATIVE_VERSION: u32 = 1;
 /// 通知卡双行骨架尺寸迁移版本（0.1.3：旧 240×180/240×240 → 240×300，只做一次）
 pub const NOTIFY_SIZE_VERSION: u32 = 2;
+/// 通知融合进 Dock（2026-11-26）：桌面通知卡让位给 Dock 铃铛 + 面板。
+pub const NOTIFY_DOCK_VERSION: u32 = 1;
 /// Dock 条目 id 唯一化迁移版本（空/重复 id → 确定性唯一 id，只做一次）
 pub const DOCK_ITEM_IDS_VERSION: u32 = 1;
 
@@ -723,6 +755,7 @@ impl Default for Config {
             ui_version: UI_VERSION,
             dock_native_version: DOCK_NATIVE_VERSION,
             notify_size_version: NOTIFY_SIZE_VERSION,
+            notify_dock_version: NOTIFY_DOCK_VERSION,
             dock_item_ids_version: DOCK_ITEM_IDS_VERSION,
         }
     }
@@ -864,6 +897,19 @@ impl Config {
                 }
             }
             cfg.notify_size_version = NOTIFY_SIZE_VERSION;
+            let _ = cfg.save();
+        }
+        // 通知融合进 Dock（0.1.6）：开了原生 Dock + 通知融合后，桌面通知卡让位给
+        // Dock 铃铛/面板。卡条目保留（只置 enabled=false），关掉融合后还能手动开回来。
+        if cfg.notify_dock_version < NOTIFY_DOCK_VERSION {
+            if cfg.dock.enabled && cfg.dock.native && cfg.dock.notify {
+                for card in cfg.cards.iter_mut() {
+                    if card.kind == CardKind::Notify {
+                        card.enabled = false;
+                    }
+                }
+            }
+            cfg.notify_dock_version = NOTIFY_DOCK_VERSION;
             let _ = cfg.save();
         }
         cfg

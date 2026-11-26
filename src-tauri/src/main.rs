@@ -979,8 +979,8 @@ fn toggle_native_card_windows(hide: bool) {
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, SW_HIDE,
-        SW_SHOWNOACTIVATE,
+        EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
     };
 
     struct Ctx {
@@ -1001,9 +1001,21 @@ fn toggle_native_card_windows(hide: bool) {
             return 1;
         }
         let visible = IsWindowVisible(hwnd) != 0;
-        if ctx.hide && visible {
-            ShowWindow(hwnd, SW_HIDE);
-        } else if !ctx.hide && !visible {
+        // Dock 通知面板是「按需弹出」的浮层，不属于卡片显隐组：热键显示全部卡片时
+        // 绝不能把它一起放出来；隐藏时跟着一起收掉（避免孤儿面板浮在桌面上）。
+        let mut tbuf = [0u16; 128];
+        let tn = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
+        let is_panel = tn > 0
+            && String::from_utf16_lossy(&tbuf[..tn as usize]).contains("DockNotifyPanel");
+        if ctx.hide {
+            if visible {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        } else if is_panel {
+            if visible {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        } else if !visible {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         1

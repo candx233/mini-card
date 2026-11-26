@@ -15,7 +15,7 @@ use windows_numerics::Vector2;
 
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, Rect, TextSpec};
-use minicard_draw::paint::{fill_round, set_color, stroke_round};
+use minicard_draw::paint::{fill_progress_pill, fill_round, set_color, stroke_round};
 use minicard_draw::text::{Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
@@ -413,14 +413,14 @@ fn paint_tree(
         // 128..135 / 161..168，逐根 = round(top)..round(bottom)（floor/ceil 会让 61.55 那根
         // 多出一行，反而多差 190 px）。
         let bar = snap_bar_rect(p.rect);
-        let r = bar.h / 2.0;
-        set_color(g, pal.track12)?;
-        fill_round(g, to_d2d(bar), r)?;
-        if pct > 0.0 {
-            let w = bar.w * (pct / 100.0);
-            set_color(g, if warn { pal.warn } else { pal.fill })?;
-            fill_round(g, to_d2d(Rect { w, ..bar }), r)?;
-        }
+        // 轨道 + 填充：填充裁进轨道药丸（低占用时 D2D 圆角退化会戳出框，见 `fill_progress_pill`）
+        fill_progress_pill(
+            g,
+            to_d2d(bar),
+            pct,
+            pal.track12,
+            if warn { pal.warn } else { pal.fill },
+        )?;
     }
     for c in &p.children {
         paint_tree(g, te, pal, t, disks, c, p.rect, warn90)?;

@@ -204,6 +204,8 @@ pub struct Options {
     pub per_app: usize,
     /// 抬头「清除」已点过一次，等待 3 秒内再点确认
     pub clear_armed: bool,
+    /// 额外深色压底（0 = 不画）。Dock 通知面板浮在壁纸上，比桌面通知卡需要更稳的对比度。
+    pub scrim: f32,
 }
 
 impl Default for Options {
@@ -212,6 +214,7 @@ impl Default for Options {
             show_body: true,
             per_app: 2,
             clear_armed: false,
+            scrim: 0.0,
         }
     }
 }
@@ -1541,6 +1544,18 @@ pub fn paint(
         };
         set_color(g, pal.veil)?;
         fill_round(g, full, t.radius)?;
+        if opts.scrim > 0.001 {
+            set_color(
+                g,
+                D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: opts.scrim.clamp(0.0, 0.6),
+                },
+            )?;
+            fill_round(g, full, t.radius)?;
+        }
         set_color(
             g,
             if g.hover.is_some() {

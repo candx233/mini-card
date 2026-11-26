@@ -58,6 +58,46 @@ pub fn fill_rect(g: &Gfx, rect: D2D_RECT_F) -> Result<()> {
     Ok(())
 }
 
+/// 画一根「轨道 + 填充」的药丸进度条（性能 / 磁盘卡共用）。
+///
+/// 关键：填充**必须裁在轨道形状里**。填充宽度小于条高时，Direct2D 会把圆角压成竖着的
+/// 椭圆，从轨道左圆头里戳出去 —— 用户 2026-11-26 报的「占用接近 0 时填充条变成细长
+/// 小条、超出框」就是它（轨道本身没变，是填充的圆角退化了）。宽度够时填充天然在轨道
+/// 内，不建遮罩层（PushLayer 有成本，别每帧每条都开）。
+/// 等价于 `card.html` 里 `.bar { overflow:hidden; border-radius:999px }` 对 SVG 填充的裁剪。
+pub fn fill_progress_pill(
+    g: &Gfx,
+    rect: D2D_RECT_F,
+    pct: f32,
+    track: D2D1_COLOR_F,
+    fill: D2D1_COLOR_F,
+) -> Result<()> {
+    let h = rect.bottom - rect.top;
+    let radius = (h / 2.0).max(0.0);
+    set_color(g, track)?;
+    fill_round(g, rect, radius)?;
+
+    let w = (rect.right - rect.left) * (pct.clamp(0.0, 100.0) / 100.0);
+    if !w.is_finite() || w <= 0.0 {
+        return Ok(());
+    }
+    set_color(g, fill)?;
+    let fill_rect = D2D_RECT_F {
+        left: rect.left,
+        top: rect.top,
+        right: rect.left + w,
+        bottom: rect.bottom,
+    };
+    if w >= h {
+        return fill_round(g, fill_rect, radius);
+    }
+    // 窄填充：拿轨道药丸当几何遮罩，把退化圆角溢出圆头的部分裁掉
+    g.push_clip_round(rect, radius)?;
+    let out = fill_round(g, fill_rect, radius);
+    g.pop_clip_round();
+    out
+}
+
 /// `Path` → D2D 路径几何。每个 `Move` 起一个图元，`Close` 收成闭合图元。
 pub fn geometry(g: &Gfx, p: &Path) -> Result<ID2D1PathGeometry1> {
     unsafe {

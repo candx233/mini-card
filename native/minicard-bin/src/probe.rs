@@ -667,6 +667,18 @@ pub fn weather_sheet(
     if let Some(m) = mul("MC_WX_SUN") {
         t.sun_sz *= m;
     }
+    // 三日高低温字号（2026-11-26 布局整理时用来 A/B「只下移图标 / 再放大高低温」两档）
+    if let Some(m) = mul("MC_WX_T") {
+        t.t_fs *= m;
+    }
+    // 2026-11-26 二改：三日图标边长与底行字号（A/B 挑图用，产品路径不读）
+    if let Some(m) = mul("MC_WX_ICON") {
+        t.day_ic *= m;
+    }
+    if let Some(m) = mul("MC_WX_AIR") {
+        t.air_fs *= m;
+        t.air_lh *= m;
+    }
     let w = Weather {
         city: "杭州".into(),
         temp: Some(24.4),
@@ -882,6 +894,35 @@ pub fn dock_sheet(
     let refs: Vec<Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>> =
         bitmaps.iter().map(|o| o.as_ref()).collect();
     let geo = t.geo(&d, None, 0.0);
+    // 通知融合取证：`MC_DOCK_NOTIFY_DEMO=1|hover|active` 画铃铛角标 + 到达提醒
+    let demo = std::env::var("MC_DOCK_NOTIFY_DEMO").ok();
+    let mut badges = vec![0usize; d.items.len()];
+    if demo.is_some() {
+        for (i, c) in [(11usize, 2usize), (12, 1), (0, 1)] {
+            if let Some(b) = badges.get_mut(i) {
+                *b = c;
+            }
+        }
+    }
+    let unread: usize = if demo.is_some() { 5 } else { 0 };
+    let demo_ticker = demo.as_ref().map(|_| {
+        use minicard_cards::dock::Ticker;
+        Ticker {
+            meta: "微信 · 刚刚",
+            title: "文件传输助手",
+            body: "周报.pdf 已收到，共 2 个文件",
+            icon: bitmaps.get(11).and_then(|o| o.as_ref()),
+            cx: geo.cx.get(11).copied().unwrap_or(t.w / 2.0),
+            alpha: 1.0,
+        }
+    });
+    let notify_draw = minicard_cards::dock::NotifyDraw {
+        badges: &badges,
+        unread,
+        bell_hover: demo.as_deref() == Some("hover"),
+        bell_active: demo.as_deref() == Some("active"),
+        ticker: demo_ticker,
+    };
     // MC_DOCK_INSERT=<i>：画一条外部拖放的落点线（验 OLE 拖入的落点效果，不用真鼠标）
     let drag = std::env::var("MC_DOCK_INSERT")
         .ok()
@@ -903,6 +944,7 @@ pub fn dock_sheet(
         None,
         None,
         drag.as_ref(),
+        demo.as_ref().map(|_| &notify_draw),
     )
 }
 

@@ -615,7 +615,7 @@
         <div class="top">
           <div>
             <h1>卡片库</h1>
-            <div class="sub">十种卡片，点一下加到桌面</div>
+            <div class="sub" id="lib-sub">十种卡片，点一下加到桌面</div>
           </div>
           <input class="input" id="lib-search" type="search" placeholder="搜索卡片…" aria-label="搜索卡片" style="width:190px" />
         </div>
@@ -662,6 +662,11 @@
             <div class="tpl-body"><div><h3>通知</h3><p>系统通知按应用分组</p></div><button class="add-btn">添加</button></div>
           </article>
         </div>
+        <div id="lib-merged" style="display:none;margin-top:12px">
+          <div class="panel"><div class="prow" style="border-bottom:0">
+            <div><div class="lb">通知已并入 Dock</div><div class="hint">铃铛常驻 Dock 右端，新通知在条上方短暂提示；要恢复独立通知卡，请在 Dock 页关掉「通知融合」。</div></div>
+          </div></div>
+        </div>
         <div id="lib-empty">没有匹配的卡片</div>
       </section>
 
@@ -700,9 +705,13 @@
                 <button class="opt" data-val="desktop">桌面层</button>
               </div>
             </div>
-            <div class="prow" style="border-bottom:0">
+            <div class="prow">
               <div><div class="lb">隐藏系统桌面图标</div><div class="hint">让 Dock 代替桌面那堆快捷方式</div></div>
               <button class="switch" role="switch" aria-checked="false" aria-label="隐藏系统桌面图标" id="dock-hide-icons"></button>
+            </div>
+            <div class="prow" style="border-bottom:0">
+              <div><div class="lb">通知融合</div><div class="hint">右端常驻铃铛；新通知在 Dock 上方提示，点铃铛查看</div></div>
+              <button class="switch" role="switch" aria-checked="true" aria-label="通知融合进 Dock" id="dock-notify"></button>
             </div>
           </div>
 
@@ -829,8 +838,8 @@
 
         <div class="panel">
           <div class="sitem">
-            <div><h3>通知卡</h3><span class="meta">读取 Windows 通知中心，按应用分组显示在桌面；默认关闭</span></div>
-            <div class="sctl"><button class="switch" id="set-notify" role="switch" aria-checked="false" aria-label="启用通知卡"></button></div>
+            <div><h3>通知</h3><span class="meta">读取 Windows 通知中心；Dock 融合时用于铃铛角标与通知面板，关闭后面板显示未启用</span></div>
+            <div class="sctl"><button class="switch" id="set-notify" role="switch" aria-checked="false" aria-label="启用通知"></button></div>
           </div>
           <div class="sitem">
             <div><h3>显示正文</h3><span class="meta">关闭后每条只留标题</span></div>
@@ -918,19 +927,20 @@
     <div class="modal-scroll">
       <div class="modal-head">
         <div>
-          <h3 id="np-title">开启通知卡</h3>
+          <h3 id="np-title">开启通知</h3>
           <span class="meta">读取 Windows 通知中心</span>
         </div>
         <button class="icon-btn" id="np-close" aria-label="关闭隐私说明"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
       <div class="pm-row" style="border-top:0;padding-top:6px">
         <p class="snote" style="line-height:1.75;font-size:12.5px">
-          通知卡会读取 Windows 通知中心里<strong>所有应用</strong>的通知，用来在桌面按应用分组显示。
+          通知会读取 Windows 通知中心里<strong>所有应用</strong>的通知，用来在 Dock 铃铛上显示未读角标、
+          在 Dock 上方短暂提示，并在点开铃铛时按应用分组显示。
         </p>
         <ul style="margin:8px 0 0;padding-left:18px;line-height:1.85;font-size:12.5px;color:var(--muted)">
           <li>读取范围：应用名、标题、正文、时间与发送方（含微信 / QQ / 邮件等）</li>
           <li>保存方式：只在内存中展示，<strong>不落盘、不上传、不写日志</strong></li>
-          <li>随时关闭：设置 → 通知卡；关闭后立即停止读取</li>
+          <li>随时关闭：设置 → 通知；关闭后立即停止读取</li>
           <li>系统兼容：Windows 10 未实测；系统不允许时会显示「暂不可用」</li>
         </ul>
       </div>
@@ -1138,6 +1148,8 @@
     $$('.tpl').forEach(function (card) {
       var hay = (card.dataset.name + ' ' + card.textContent).toLowerCase();
       var hit = !toks.length || toks.every(function (t) { return hay.indexOf(t) > -1; });
+      // 通知已融合进 Dock 时模板常隐，搜索也不能把它放出来
+      if (card.id === 'tpl-notify' && dockNotifyIntegrated()) hit = false;
       card.style.display = hit ? '' : 'none';
       if (hit) n++;
     });
@@ -1165,9 +1177,17 @@
 
   function toast(m) { if (window.__mcMotion) window.__mcMotion.toast(m); }
   function save() { return invoke('save_config', { cfg: CFG }).catch(function (e) { console.error('[bridge] save', e); }); }
-  // 滑条去抖：拖动中每步都落盘会卡，input → 180ms 后落盘；change（松手）→ 立即落盘。
-  var saveTimer = null;
-  function saveSoon() { if (saveTimer) clearTimeout(saveTimer); saveTimer = setTimeout(function () { saveTimer = null; save(); }, 180); }
+  // 滑条落盘：以前是 180ms「尾部去抖」——拖动时一路不写盘，停手 180ms 后才一次跳到终点，
+  // 桌面卡因此「停住 → 一帧突变」。改成 50ms 节流：拖动中以 ~20Hz 流式写盘，绘制进程
+  // 才能一路跟着补间；待写的那一拍直接用最新 CFG（对象原地改），不会丢值。change 仍立即落盘。
+  var saveTimer = null, lastSaveAt = 0;
+  function saveSoon() {
+    if (saveTimer) return;
+    var wait = Math.max(0, 50 - (Date.now() - lastSaveAt));
+    saveTimer = setTimeout(function () {
+      saveTimer = null; lastSaveAt = Date.now(); save();
+    }, wait);
+  }
 
   // 尺寸（2026-10-02 定死）：每张卡**只有一个尺寸**，都是 60px 基准方格的整数倍 ——
   // 性能 4×2 / 磁盘 4×3 / 时钟 4×2 / 天气 4×3 / 网络 2×2 / 番茄 2×2 格。
@@ -1210,7 +1230,14 @@
     Notify: '每 0.5 秒读一次通知中心'
   };
 
-  function deckCards() { return (CFG && CFG.cards) || []; }
+  function deckCards() {
+    var all = (CFG && CFG.cards) || [];
+    // 通知融合进 Dock 后，通知卡不再占桌面卡堆（config 里那条保留，关融合可恢复）
+    if (dockNotifyIntegrated()) {
+      return all.filter(function (c) { return c.kind !== 'Notify'; });
+    }
+    return all;
+  }
 
   /* ─── 卡堆的增量渲染（0.1.2 发布前修）───
      每个 .slide 里是一个真的 card.html 文档（最多 9 个）。以前 renderDesk() 直接
@@ -2116,7 +2143,10 @@
     if (rng && val) {
       rng.value = (CFG.settings.glass_alpha == null ? 30 : CFG.settings.glass_alpha);
       val.textContent = rng.value; paint(rng);
-      rng.addEventListener('input', function () { CFG.settings.glass_alpha = +rng.value; saveSoon(); });
+      rng.addEventListener('input', function () {
+        CFG.settings.glass_alpha = +rng.value; saveSoon();
+        renderDesk(); syncDockPreviewSkin();   // 设置页预览跟着手指走（只推参数，不重载 iframe）
+      });
       rng.addEventListener('change', function () { save(); renderDesk(); buildPreviews(); syncDockPreviewSkin(); });   // 松手后才重建预览 iframe
     }
     // 毛玻璃模糊强度：以前是「系统锁定」（系统那条路已失效），现在由卡片自己按壁纸切片 + blur 画
@@ -2126,6 +2156,7 @@
       valB.textContent = rngB.value; paint(rngB);
       rngB.addEventListener('input', function () {
         CFG.settings.glass_blur = +rngB.value; valB.textContent = rngB.value; paint(rngB); saveSoon();
+        renderDesk(); syncDockPreviewSkin();   // 同上：预览实时跟随，不等松手
       });
       rngB.addEventListener('change', function () { save(); renderDesk(); syncDockPreviewSkin(); });
     }
@@ -2284,7 +2315,7 @@
       save();
       paint();
       close();
-      toast('通知卡已开启');
+      toast('通知已开启');
       if (cb) cb();
     }
     function enable(cb) {
@@ -2293,7 +2324,7 @@
         CFG.settings.notify_card = true;
         save();
         paint();
-        toast('通知卡已开启');
+        toast('通知已开启');
         if (cb) cb();
       } else {
         openPrivacy(cb);
@@ -2306,7 +2337,7 @@
           CFG.settings.notify_card = false;
           save();
           paint();
-          toast('通知卡已关闭，卡片会显示未启用');
+          toast('通知已关闭，Dock 面板会显示未启用');
         } else {
           enable(null);
         }
@@ -2596,6 +2627,27 @@
   }
   function dockItems() { return (DOCK_PAYLOAD && DOCK_PAYLOAD.items) || []; }
   function dockCfg() { return (CFG && CFG.dock) || {}; }
+
+  /* 通知是否由 Dock 承接：Dock 开着 + 走原生绘制 + 「通知融合」开关（默认开）。
+     CFG 里没有该字段时视为 true（老配置 / 首次启动）。 */
+  function dockNotifyIntegrated() {
+    var d = dockCfg();
+    return !!(d.enabled && d.native !== false && d.notify !== false);
+  }
+
+  /* 通知卡在卡片库/桌面卡堆里让位给 Dock：隐藏模板 + 显示「已并入」说明。 */
+  function syncNotifyMergedUI() {
+    var merged = dockNotifyIntegrated();
+    var tpl = $('#tpl-notify');
+    if (tpl) tpl.style.display = merged ? 'none' : '';
+    var note = $('#lib-merged');
+    if (note) note.style.display = merged ? '' : 'none';
+    var sub = $('#lib-sub');
+    if (sub) sub.textContent = merged ? '九种桌面卡片 + Dock 通知' : '十种卡片，点一下加到桌面';
+    var sw = $('#dock-notify');
+    if (sw) setSwitch(sw, dockCfg().notify !== false);
+  }
+
   function dockZVal() { return dockCfg().z === 'Desktop' ? 'desktop' : 'top'; }
   /* 条宽/窗高公式与 Rust `config::Dock` 一致：n*(size+12)+24、高 = size+16+28 */
   function dockWinSize() {
@@ -2806,6 +2858,7 @@
     rm.value = mag; $('#val-dock-mag').textContent = mag; paint(rm);
     renderDockList();
     applyDockPreview();
+    syncNotifyMergedUI();
   }
 
   function dockUpdate(patch) {
@@ -2819,6 +2872,7 @@
       // 必带 native：Rust 的 Dock 是 struct-level serde(default)，缺字段会取
       // Dock::default().native=false，把原生 Dock 打回 WebView（还会多建一条）。
       native: !!d.native,
+      notify: d.notify !== false,
       hide_desktop_icons: !!d.hide_desktop_icons, auto_hide: !!d.auto_hide, items: []
     };
     Object.keys(patch).forEach(function (k) { next[k] = patch[k]; });
@@ -2886,6 +2940,15 @@
       invoke('dock_set_desktop_icons', { on: on })
         .then(function (p) { return afterDockChange(p).then(function () { toast(on ? '已隐藏系统桌面图标' : '已恢复系统桌面图标'); }); })
         .catch(function (e) { setSwitch($('#dock-hide-icons'), !on); toast('切换失败：' + e); });
+    });
+    var notifySw = $('#dock-notify');
+    if (notifySw) notifySw.addEventListener('click', function () {
+      var on = !notifySw.classList.contains('on');
+      setSwitch(notifySw, on);
+      dockUpdate({ notify: on }).then(function () {
+        if (typeof renderDesk === 'function') renderDesk();
+        toast(on ? '通知已融合到 Dock（重启后完全生效）' : '通知改回独立卡片（重启后生效）');
+      }).catch(function (e) { setSwitch(notifySw, !on); toast('切换失败：' + e); });
     });
     $$('.opt', $('[data-group="dock-z"]')).forEach(function (o) {
       o.addEventListener('click', function () { dockUpdate({ z: o.dataset.val === 'desktop' ? 'Desktop' : 'Top' }); });

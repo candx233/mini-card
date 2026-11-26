@@ -17,7 +17,7 @@ use windows_numerics::Vector2;
 
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Dim, Dir, Justify, Node, Placed, Rect, TextSpec};
-use minicard_draw::paint::{fill_round, set_color, stroke_round};
+use minicard_draw::paint::{fill_progress_pill, fill_round, set_color, stroke_round};
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
 
@@ -247,16 +247,10 @@ fn paint_tree(
         }
     } else if p.id >= 1000 {
         let i = (p.id - 1000) as usize;
-        let r = p.rect.h / 2.0;
-        set_color(g, pal.track)?;
-        fill_round(g, to_d2d(p.rect), r)?;
-        if let Some(pct) = rows.get(i).and_then(|row| row.pct) {
-            let w = p.rect.w * (pct.clamp(0.0, 100.0) / 100.0);
-            if w > 0.0 {
-                set_color(g, pal.fill)?;
-                fill_round(g, to_d2d(Rect { w, ..p.rect }), r)?;
-            }
-        }
+        let pct = rows.get(i).and_then(|row| row.pct).unwrap_or(0.0);
+        // 轨道 + 填充一起画：填充会被裁进轨道药丸里（低占用时 D2D 圆角会退化成竖椭圆
+        // 戳出框，见 `fill_progress_pill` 的说明）
+        fill_progress_pill(g, to_d2d(p.rect), pct, pal.track, pal.fill)?;
     }
     for c in &p.children {
         paint_tree(g, te, pal, rows, c, p.rect, snap_text)?;

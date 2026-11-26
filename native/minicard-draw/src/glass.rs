@@ -214,3 +214,71 @@ pub fn from_wallpaper(
     blur(&mut cap, sigma);
     cap
 }
+
+/// 盒式降采样：每 `s×s` 块取平均，缩成 1/s 尺寸。
+/// 模糊滑条逐帧用：只在窗口/壁纸变化时算一次，之后每帧只糊这张小图。
+pub fn downsample(c: &Capture, s: usize) -> Capture {
+    let s = s.max(1);
+    let sw = (c.w as usize + s - 1) / s;
+    let sh = (c.h as usize + s - 1) / s;
+    let mut sums = vec![0u32; sw * sh * 4];
+    let mut cnts = vec![0u32; sw * sh];
+    for y in 0..c.h as usize {
+        let dy = y / s;
+        for x in 0..c.w as usize {
+            let idx = dy * sw + x / s;
+            let si = (y * c.w as usize + x) * 4;
+            let di = idx * 4;
+            sums[di] += c.bgra[si] as u32;
+            sums[di + 1] += c.bgra[si + 1] as u32;
+            sums[di + 2] += c.bgra[si + 2] as u32;
+            sums[di + 3] += c.bgra[si + 3] as u32;
+            cnts[idx] += 1;
+        }
+    }
+    let mut bgra = vec![0u8; sw * sh * 4];
+    for i in 0..sw * sh {
+        let n = cnts[i].max(1);
+        let di = i * 4;
+        bgra[di] = (sums[di] / n) as u8;
+        bgra[di + 1] = (sums[di + 1] / n) as u8;
+        bgra[di + 2] = (sums[di + 2] / n) as u8;
+        bgra[di + 3] = (sums[di + 3] / n) as u8;
+    }
+    Capture { bgra, w: sw as u32, h: sh as u32 }
+}
+
+/// 在 1/s 的小图上该用多大的 σ，才能等效满分辨率的 `sigma`。
+/// 降采样本身带 σ_down ≈ 0.41·s（满分辨率口径），两者按方差相加：
+/// σ_full ≈ √((σ_low·s)² + (0.41·s)²) → σ_low = √(σ² − (0.41·s)²)/s。
+pub fn low_sigma(sigma: f32, s: usize) -> f32 {
+    if sigma <= 0.5 {
+        return 0.0;
+    }
+    let sd = 0.41 * s as f32;
+    ((sigma * sigma - sd * sd).max(0.0)).sqrt() / s as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_sigma_equals_full_at_target() {
+        for s in [6usize, 8] {
+            for sigma in [8f32, 30.0, 60.0, 100.0] {
+                let low = low_sigma(sigma, s);
+                let full = ((low * s as f32).powi(2) + (0.41 * s as f32).powi(2)).sqrt();
+                assert!((full - sigma).abs() < 0.01, "s={s} σ={sigma} 还原成 {full}");
+            }
+        }
+    }
+
+    #[test]
+    fn downsample_averages_blocks() {
+        let c = Capture { bgra: vec![0, 0, 0, 255, 100, 100, 100, 255, 0, 0, 0, 255, 100, 100, 100, 255], w: 2, h: 2 };
+        let small = downsample(&c, 2);
+        assert_eq!((small.w, small.h), (1, 1));
+        assert_eq!(small.bgra, vec![50, 50, 50, 255]);
+    }
+}

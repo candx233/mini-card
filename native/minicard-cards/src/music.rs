@@ -225,8 +225,11 @@ impl Tokens {
             meta_mb: 0.4375 * r,
             title_fs: 1.0 * r,
             title_lh: 1.0 * r * 1.25,
-            artist_fs: 0.8125 * r,
-            artist_lh: 0.8125 * r * 1.25,
+            // 2026-11-26 用户「歌手两个字可以稍微大一点，笔画不是很清晰」：
+            // 0.8125 → 0.875（13→14 活卡 px）。行盒同比 ×1.25（16.25→17.5），
+            // 歌名块高 41.25→42.5，右列三块合计 96.25→97.5 < 100，仍居中不溢出。
+            artist_fs: 0.875 * r,
+            artist_lh: 0.875 * r * 1.25,
             prog_gap: 0.375 * r,
             prog_mb: 0.5 * r,
             bar_h: 0.3125 * r, // `.mc-prog .bar` 把通条覆写成 0.3125rem（5px）
@@ -1140,6 +1143,27 @@ pub enum Hit {
     Prev,
     Play,
     Next,
+}
+
+#[cfg(test)]
+mod layout_budget_tests {
+    use super::*;
+
+    /// 2026-11-26 用户「歌手两个字可以稍微大一点，笔画不是很清晰」：13→14 活卡 px。
+    /// 行盒同比 ×1.25（16.25→17.5）后，右列「歌名块 + 下边距 + 进度行 + 下边距 + 按钮行」
+    /// 仍要小于内容区 100px，否则整列会被 justify-center 推出去、底按钮贴角。
+    #[test]
+    fn 歌手字号放大后右列仍装得下() {
+        let t = Tokens::music(240.0, 120.0);
+        assert!((t.artist_fs - 14.0).abs() < 0.01, "artist_fs = {:.2}", t.artist_fs);
+        assert!((t.artist_lh - 17.5).abs() < 0.01, "artist_lh = {:.2}", t.artist_lh);
+        let meta = t.title_lh + t.meta_gap + t.artist_lh;
+        let prog = t.time_lh.max(t.bar_h);
+        let total = meta + t.meta_mb + prog + t.prog_mb + t.btn_h;
+        assert!(total <= 100.0, "右列三块合计 {total:.2} 超出内容区 100");
+        // 与歌名仍差一档（14 < 16），歌手不能压过主标题
+        assert!(t.artist_fs < t.title_fs - 1.0);
+    }
 }
 
 pub fn hit(te: &TextEngine, t: &Tokens, m_: &Music, x: f32, y: f32) -> Option<Hit> {

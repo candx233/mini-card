@@ -323,14 +323,12 @@ pub struct Tokens {
     pub title_lh: f32,
     pub holiday_fs: f32,
     pub holiday_lh: f32,
-    /// 节日相对标题的**墨迹底边补偿**（向下，DIP）：基线对齐后，雅黑 16px/600 的「月」
-    /// 比 13px/500 的「节」在基线以下多下探 0.444px（DWrite overhang 实测 2.164−1.720），
-    /// 底边就差这半像素、在 1× 输出里是个整像素台阶。下移这一档两条底边才共线
-    /// （2026-11-23 用户「节日字体底部和年月日底部没有在一条线上」）。
+    /// 节日相对标题的**墨迹底边补偿**（向下，DIP）。
     ///
-    /// 取 0.5 而不是几何值 0.444：DWrite 把文字基线按设备像素取整，ss=2 的生产路径里
-    /// 一次能挪的最小量就是 0.5 DIP（0.444 实测是空操作），挪 0.5 后底边差 0.03px。
-    /// 随 r 线性缩放；ss=2 超采样路径与生产一致（见 .engineering/cal-holiday-ink-bottom）。
+    /// 2026-11-23 时为「13px/500 的节日底边比 16px/600 的标题浅约 0.5px」补过 0.03125r；
+    /// 2026-11-26 用户要求节日「跟年月日同一行、字体也一样大小」→ `holiday_fs` 提到与标题
+    /// 同档（1.0r），两个字号下探量一致（DWrite overhang 实测差 <0.1px），补偿归零。
+    /// 保留字段（不再改绘制几何）只为探针 `MC_CAL_HOLIDAY_DY` A/B 与回归记录可追溯。
     pub holiday_dy: f32,
     pub nav_btn: f32,
     pub nav_gap: f32,
@@ -368,11 +366,12 @@ impl Tokens {
             lead_gap: 0.4375 * r,
             title_fs: 1.0 * r,
             title_lh: 1.0 * r * 1.3,
-            holiday_fs: 0.8125 * r,
-            holiday_lh: 0.8125 * r * 1.3,
-            // 0.03125r = 0.5px @r=16：DWrite 基线按设备像素取整，0.5 是 ss=2 下能落的最小量
-            // （几何差 0.444px 直接挪是空操作）；实测底边差 0.03px。标定见字段注释。
-            holiday_dy: 0.03125 * r,
+            // 2026-11-26 用户：「节日显示放在跟年月日同一行 字体也一样大小」。
+            // 节日与标题同档（1.0r / 行盒 1.3r），不再是小一号的注脚；
+            // 同字号后两者墨迹底边自然共线，holiday_dy 归零（见字段注释）。
+            holiday_fs: 1.0 * r,
+            holiday_lh: 1.0 * r * 1.3,
+            holiday_dy: 0.0,
             nav_btn: 1.25 * r,
             nav_gap: 0.125 * r,
             nav_r: 0.375 * r,
@@ -1158,15 +1157,25 @@ mod holiday_tests {
     }
 }
 
-/// 标题/节日「墨迹底边」对齐的回归用例（2026-11-23 用户报障）。
+/// 标题/节日「同档」的回归用例。
 ///
-/// 基线对齐后两种字号的字形在基线以下的下探量不同，底边会差半像素、1× 输出里是整像素台阶。
-/// `Tokens::holiday_dy` 就是补这一档；这里用与绘制同一套 TextSpec 量 DWrite overhang 钉死数值。
+/// 2026-11-23 用户报「节日字体底部和年月日底部没有在一条线上」——当时节日小一号（13 vs 16），
+/// 基线对齐后墨迹底边差半像素，靠 `holiday_dy` 补。2026-11-26 用户要求节日「跟年月日同一行、
+/// 字体也一样大小」→ 节日字号提到与标题同档，补偿归零；这里用与绘制同一套 TextSpec 量
+/// DWrite overhang 钉死「同字号后底边自然共线」这一结论。
 #[cfg(test)]
 mod ink_bottom_tests {
     use super::Tokens;
     use minicard_draw::layout::TextSpec;
     use minicard_draw::text::TextEngine;
+
+    /// 全部会出现的节日（最长 3 字；顺序无关，只用于宽度/墨迹遍历）
+    const ALL: [&str; 30] = [
+        "春节", "元宵节", "龙抬头", "端午节", "七夕节", "中元节", "中秋节", "重阳节", "寒衣节",
+        "下元节", "腊八节", "小年", "除夕", "元旦", "情人节", "妇女节", "植树节", "愚人节",
+        "劳动节", "青年节", "儿童节", "建党节", "建军节", "教师节", "国庆节", "平安夜",
+        "圣诞节", "母亲节", "父亲节", "感恩节",
+    ];
 
     fn spec(s: &str, size: f32, lh: f32, weight: u16) -> TextSpec {
         let mut t = TextSpec::new(s, size, lh);
@@ -1186,19 +1195,24 @@ mod ink_bottom_tests {
     }
 
     #[test]
+    fn 节日字号行盒与年月标题同档() {
+        for (w, h) in [(240.0, 180.0), (360.0, 270.0)] {
+            let t = Tokens::cal(w, h);
+            assert_eq!(t.holiday_fs, t.title_fs, "{w}×{h} 节日字号没跟上标题");
+            assert_eq!(t.holiday_lh, t.title_lh, "{w}×{h} 节日行盒没跟上标题");
+            // 同字号后不再需要墨迹补偿
+            assert_eq!(t.holiday_dy, 0.0, "{w}×{h} 节日底边补偿应归零");
+        }
+    }
+
+    #[test]
     fn 节日墨迹底边与年月标题共线() {
         let Some(te) = engine() else { return };
         let t = Tokens::cal(240.0, 180.0);
         let title = te.ink_descent(&spec("2026年11月", t.title_fs, t.title_lh, 600), 400.0);
-        // 全部会出现的节日：字符不同，墨迹下探有 ±0.06px 的差；阈值与 SPEC AC2 同为 0.15px，
-        // 超了说明字体版本/字号/token 漂了，按 .engineering 里的标定流程重测（不要放宽）。
-        let all = [
-            "春节", "元宵节", "龙抬头", "端午节", "七夕节", "中元节", "中秋节", "重阳节",
-            "寒衣节", "下元节", "腊八节", "小年", "除夕", "元旦", "情人节", "妇女节",
-            "植树节", "愚人节", "劳动节", "青年节", "儿童节", "建党节", "建军节", "教师节",
-            "国庆节", "平安夜", "圣诞节", "母亲节", "父亲节", "感恩节",
-        ];
-        for h in all {
+        // 同字号后只剩字重（600 vs 500）带来的 ±0.15px 级差；阈值沿用 SPEC AC2 的 0.15px，
+        // 超了说明字号/字重/token 漂了（不要放宽）。
+        for h in ALL {
             let desc = te.ink_descent(&spec(h, t.holiday_fs, t.holiday_lh, 500), 400.0);
             let got = desc + t.holiday_dy;
             assert!(
@@ -1210,12 +1224,27 @@ mod ink_bottom_tests {
         }
     }
 
+    /// 节日放大到与标题同档后，头部一行仍要塞得下「标题 + 间隔 + 最长节日」，
+    /// 不能把 ‹ › 挤出去（240×180 是 UI 唯一可达尺寸；4:3 最大档顺带覆盖）。
     #[test]
-    fn 节日底边补偿随卡尺寸线性缩放() {
-        let a = Tokens::cal(240.0, 180.0).holiday_dy;
-        let b = Tokens::cal(360.0, 270.0).holiday_dy;
-        assert!(a > 0.0);
-        assert!((b / a - 1.5).abs() < 1e-4, "1× {a:.4} / 1.5× {b:.4} 不是线性");
+    fn 节日同档后标题行仍塞得下() {
+        let Some(te) = engine() else { return };
+        for (w, h) in [(240.0, 180.0), (360.0, 270.0)] {
+            let t = Tokens::cal(w, h);
+            let nav = t.nav_btn * 2.0 + t.nav_gap;
+            let avail = w - t.pad_h * 2.0 - nav - t.head_gap;
+            let title = te.measure(&spec("2026年12月", t.title_fs, t.title_lh, 600), 400.0).0;
+            let holiday = ALL
+                .iter()
+                .map(|s| te.measure(&spec(s, t.holiday_fs, t.holiday_lh, 500), 400.0).0)
+                .fold(0.0f32, f32::max);
+            let need = title + t.lead_gap + holiday;
+            assert!(
+                need <= avail,
+                "{w}×{h} 头部放不下：标题 {title:.2} + 节日 {holiday:.2} + 间隔 {:.2} = {need:.2} > 可用 {avail:.2}",
+                t.lead_gap
+            );
+        }
     }
 }
 
