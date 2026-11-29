@@ -176,8 +176,16 @@ pub struct Bubble<'a> {
 pub struct NotifyDraw<'a> {
     /// 每个 Dock 条目的未读数（长度可短于 items，短的当 0）
     pub badges: &'a [usize],
+    /// 每个条目的角标缩放（缺省 1.0；新消息到达时从 0 弹到 1，长度可短于 items）
+    pub badge_k: &'a [f32],
     /// 铃铛上的总未读数（0 = 不画角标）
     pub unread: usize,
+    /// 铃铛缩放（1 = 静止；hover 1.07、按下 0.90 由 live 侧弹簧补间）
+    pub bell_k: f32,
+    /// 铃铛摆动的角度（度，新消息到达时阻尼摆动；不摆角标）
+    pub bell_rot: f32,
+    /// 铃铛角标缩放（弹出/鼓一下，同 `badge_k` 一套曲线）
+    pub bell_badge_k: f32,
     /// 指针是否在铃铛上（hover 提亮）
     pub bell_hover: bool,
     /// 通知面板是否由这枚铃铛打开（强调色描边）
@@ -292,13 +300,55 @@ fn divider_x(t: &Tokens, d: &Dock, geo: &Geo, i: usize) -> Option<f32> {
 
 /// 在 `on(ease)` 进度的基础上跑临界阻尼阶跃（`dock.html` 同一套：τ=50ms、无过冲）。
 /// 返回新的 `(ease, 速度)`；调用方按帧 `dt` 推进。
+///
+/// ⚠️ 用**解析解**而不是显式/半隐式欧拉（2026-11-27 修「图标一帧变大」）：
+/// `x'' + 2w·x' + w²·(x − target) = 0` 的通解是 `x(t) = target + (a + b·t)·e^{−wt}`
+/// （`a = x₀ − target`、`b = v₀ + w·a`）。欧拉步长一大就不稳：τ=50ms 时 `dt=50ms` 的
+/// 显式欧拉正好把 0→1 一步走完（`v=w²·dt=20`、`x=v·dt=1.0`）—— 掉一帧或调用方误把
+/// 「没画帧的那段空转」当步长，画面就是「一帧变大」而不是长上去。解析解对任意 `dt`
+/// 都精确、且天然不过冲。
 pub fn step_ease(ease: f32, vel: f32, target: f32, dt: f32, tau: f32) -> (f32, f32) {
-    // x'' = (target − x − 2τx') / τ² 的解析步进（半隐式更稳）
     let w = 1.0 / tau.max(1e-4);
-    let acc = w * w * (target - ease) - 2.0 * w * vel;
-    let v = vel + acc * dt;
-    let x = ease + v * dt;
+    let dt = dt.max(0.0);
+    let a = ease - target;
+    let b = vel + w * a;
+    let decay = (-w * dt).exp();
+    let x = target + (a + b * dt) * decay;
+    let v = (b - w * (a + b * dt)) * decay;
     (x.clamp(-0.05, 1.05), v)
+}
+
+/// 角标弹出时长（秒）：0→N 时「从无到有」长出来（easeOutBack，过冲约 +10%）
+pub const BADGE_POP_S: f32 = 0.24;
+/// 铃铛摆动时长（秒）：新消息到达时摆一下，阻尼衰减到 0
+pub const BELL_RING_S: f32 = 0.42;
+/// 铃铛摆动的最大角度（度）
+pub const BELL_RING_DEG: f32 = 9.0;
+
+/// 角标「新出现」曲线：0..1 进度 → 缩放（0 → 1，末帧正好 1.0，中途过冲）。
+/// 锚点是药丸中心，所以 0 就是缩没；`count_badge` 会跳过过渡值 ≈0 的帧。
+pub fn badge_pop_scale(p: f32) -> f32 {
+    let u = p.clamp(0.0, 1.0);
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    let d = u - 1.0;
+    (1.0 + C3 * d * d * d + C1 * d * d).clamp(0.0, 1.2)
+}
+
+/// 角标「数量变化」的轻鼓：1.12 → 1.00（与弹出共用一条时间基，不起眼但能感到「加了」）。
+pub fn badge_bump_scale(p: f32) -> f32 {
+    let u = 1.0 - p.clamp(0.0, 1.0);
+    1.0 + 0.12 * u * u
+}
+
+/// 铃铛摆动角度（度）：阻尼正弦 `9° · sin(2π·2.5u) · (1−u)²`，`BELL_RING_S` 后归零。
+pub fn bell_ring_deg(age_s: f32) -> f32 {
+    let u = age_s / BELL_RING_S;
+    if !(0.0..1.0).contains(&u) {
+        return 0.0;
+    }
+    let env = (1.0 - u) * (1.0 - u);
+    BELL_RING_DEG * (u * std::f32::consts::TAU * 2.5).sin() * env
 }
 
 /// 名称哈希：FNV-1a 32 + murmur3 的 `fmix32` 收尾（雪崩）。
@@ -472,6 +522,7 @@ fn text_line(
 }
 
 /// 未读角标：强调色药丸 + 反色数字（>9 显示 9+）。`(cx, cy)` = 药丸中心。
+/// `k` = 弹出缩放（锚点 = 药丸中心；1 = 静止，0 = 缩没）。
 fn count_badge(
     g: &Gfx,
     te: &TextEngine,
@@ -479,8 +530,13 @@ fn count_badge(
     cx: f32,
     cy: f32,
     count: usize,
+    k: f32,
 ) -> Result<()> {
     if count == 0 {
+        return Ok(());
+    }
+    let km = k.clamp(0.0, 1.6);
+    if km <= 0.02 {
         return Ok(());
     }
     let text = if count > 9 { "9+".to_string() } else { count.to_string() };
@@ -507,6 +563,11 @@ fn count_badge(
         right: cx + w / 2.0,
         bottom: cy + h / 2.0,
     };
+    // 弹出：药丸与数字一起绕中心缩放（k=1 时也不设变换，静止帧与旧路径一致）
+    let pop = (km - 1.0).abs() > 0.001;
+    if pop {
+        g.set_anim_transform((cx, cy), km, 0.0, (0.0, 0.0));
+    }
     set_color(g, pal.accent)?;
     fill_round(g, r, h / 2.0)?;
     // 数字居中：按最终药丸宽再排一次（左右各留 2px 防贴边）
@@ -521,6 +582,9 @@ fn count_badge(
             &g.brush,
             windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
         );
+    }
+    if pop {
+        g.reset_transform();
     }
     Ok(())
 }
@@ -547,6 +611,11 @@ fn paint_bell(
         right: cx + face / 2.0,
         bottom: cy + face / 2.0,
     };
+    // hover/按下/到达脉冲：面与字形一起绕槽心缩放（弹簧值由 live 侧补间）。
+    // k=1 且不摆时不设变换，静止帧与旧路径逐位一致。
+    let k = nd.bell_k.clamp(0.6, 1.35);
+    let scaled = (k - 1.0).abs() > 0.001;
+    let wobble = nd.bell_rot.abs() > 0.01;
     let bg = if nd.bell_active {
         with_alpha(pal.accent, 0.16)
     } else if nd.bell_hover {
@@ -554,11 +623,17 @@ fn paint_bell(
     } else {
         pal.badge_bg
     };
+    if scaled {
+        g.set_anim_transform((cx, cy), k, 0.0, (0.0, 0.0));
+    }
     set_color(g, bg)?;
     fill_round(g, face_r, 12.0)?;
     if nd.bell_active {
         set_color(g, with_alpha(pal.accent, 0.45))?;
         stroke_round(g, face_r, 12.0, 1.0)?;
+    }
+    if scaled {
+        g.reset_transform();
     }
 
     // 铃铛轮廓：只用 `Path` 支持的 M/L/A 命令（Lucide 原路径带 C/S，解析器不认）。
@@ -584,11 +659,26 @@ fn paint_bell(
         .move_to(10.0, 20.0)
         .arc(12.0, 20.0, 2.0, 180.0, -180.0)
         .scale(ox, oy, s);
+    // 摆动的旋转只给字形：面是方块，跟着歪会露破绽；角标也不摆
+    if scaled || wobble {
+        g.set_anim_transform((cx, cy), k, nd.bell_rot, (0.0, 0.0));
+    }
     stroke_path(g, &body, 1.8, true)?;
     stroke_path(g, &clapper, 1.8, true)?;
+    if scaled || wobble {
+        g.reset_transform();
+    }
 
     // 角标贴槽的右上角（和图标角标同一相对位置）
-    count_badge(g, te, pal, slot.right - 6.0, slot.top + 6.0, nd.unread)?;
+    count_badge(
+        g,
+        te,
+        pal,
+        slot.right - 6.0,
+        slot.top + 6.0,
+        nd.unread,
+        nd.bell_badge_k,
+    )?;
     Ok(())
 }
 
@@ -605,6 +695,10 @@ fn paint_ticker(
         return Ok(());
     }
     let r = ticker_rect(t, tk.cx, a);
+    // 「从图标上方长出来」：以底边中点为锚点从 0.90 长到 1.0，配合同一条 alpha 的上滑。
+    // 只变换绘制，`ticker_rect` 仍是命中盒（压住续命/点击不受影响）。
+    let k = 0.90 + 0.10 * a;
+    g.set_anim_transform(((r.left + r.right) / 2.0, r.bottom), k, 0.0, (0.0, 0.0));
     set_color(g, with_alpha(pal.bubble_bg, a * 0.96))?;
     fill_round(g, r, 16.0)?;
     set_color(g, with_alpha(pal.border, a))?;
@@ -650,6 +744,7 @@ fn paint_ticker(
         g, te, tk.body, tx, r.top + 42.0, 11.5, 16.0, 400,
         with_alpha(pal.fg, a * 0.62), max_w, 0,
     )?;
+    g.reset_transform();
     Ok(())
 }
 
@@ -782,6 +877,7 @@ pub fn paint(
                     geo.cx[i] + s / 2.0 - 6.0,
                     t.icon_bottom() - s + 6.0,
                     count,
+                    nd.badge_k.get(i).copied().unwrap_or(1.0),
                 )?;
             }
         }
@@ -1337,6 +1433,22 @@ mod tests {
         assert!(max < 1.001, "过冲 {max}");
     }
 
+    /// 单步步长再大也不许「一帧到位」（2026-11-27 用户报「鼠标一移上去图标一帧就变大」）：
+    /// τ=50ms 时 dt=50ms 只该走解析解的 26.4%（`1 − 2·e^{−1}`），
+    /// 旧显式欧拉在这里正好走成 100%（v=τ⁻²·dt=20、x=v·dt=1.0）。
+    #[test]
+    fn 大dt不一步到位() {
+        let (e, v) = step_ease(0.0, 0.0, 1.0, 0.05, 0.05);
+        assert!((e - 0.2642).abs() < 0.002, "50ms 一步走了 {e}（应 ≈0.264）");
+        assert!(v > 0.0 && v < 20.0, "速度 {v} 不该一步到 20");
+        // 反方向（收起）同理：一帧只掉到 0.736，不是 0
+        let (b, _) = step_ease(1.0, 0.0, 0.0, 0.05, 0.05);
+        assert!((b - 0.7358).abs() < 0.002, "50ms 一步掉到 {b}（应 ≈0.736）");
+        // 小步长 = 线性起步：一个显示帧（5ms）只吃掉约 0.5% 行程
+        let (s, _) = step_ease(0.0, 0.0, 1.0, 0.005, 0.05);
+        assert!(s > 0.0 && s < 0.006, "5ms 一步走了 {s}");
+    }
+
     /// 图标底边 = 窗高 − 8（放大以底边为原点，视觉上「往上长」）
     #[test]
     fn 放大往上长() {
@@ -1467,5 +1579,58 @@ mod tests {
         let g1 = t1.geo(&one, None, 0.0);
         assert_eq!(divider_x(&t1, &one, &g1, 0), None);
         assert_eq!(divider_x(&t1, &one, &g1, 1), None);
+    }
+
+    // ── 动效曲线（纯函数） ──
+
+    /// 角标弹出：0 起步、末帧正好 1，中途有可见过冲（easeOutBack，约 +10%），别过头。
+    #[test]
+    fn 角标弹出曲线首尾正确且过冲有上限() {
+        assert!(badge_pop_scale(0.0).abs() < 1e-5, "起点必须是 0（从无到有）");
+        assert!((badge_pop_scale(1.0) - 1.0).abs() < 1e-5, "末帧必须正好 1");
+        let mut peak = 0.0f32;
+        for i in 0..=100 {
+            let k = badge_pop_scale(i as f32 / 100.0);
+            peak = peak.max(k);
+            assert!(k >= 0.0, "不许出现负缩放");
+        }
+        assert!(peak > 1.02, "要看得出来「弹」一下，峰值 {peak}");
+        assert!(peak < 1.2, "过冲不能过头，峰值 {peak}");
+        // 越界输入要夹住（动画收尾那一帧可能略超 1）
+        assert!((badge_pop_scale(1.7) - 1.0).abs() < 1e-5);
+        assert!(badge_pop_scale(-0.3).abs() < 1e-5);
+    }
+
+    /// 数量变化只轻鼓：1.12 起步、末帧 1.0（不是从 0 长出来）
+    #[test]
+    fn 角标数量变化是轻鼓不是重弹() {
+        assert!((badge_bump_scale(0.0) - 1.12).abs() < 1e-5);
+        assert!((badge_bump_scale(1.0) - 1.0).abs() < 1e-5);
+        let mid = badge_bump_scale(0.5);
+        assert!(mid > 1.0 && mid < 1.12, "{mid}");
+    }
+
+    /// 铃铛摆动：0 起步、0.42s 后归零，幅度不超过标称值（阻尼衰减，不越摆越大）
+    #[test]
+    fn 铃铛摆动会衰减到零() {
+        assert!(bell_ring_deg(0.0).abs() < 1e-5);
+        assert!(bell_ring_deg(BELL_RING_S).abs() < 1e-5);
+        assert!(bell_ring_deg(BELL_RING_S + 1.0).abs() < 1e-5);
+        let mut peak = 0.0f32;
+        let mut early = 0.0f32;
+        for i in 0..=200 {
+            let age = i as f32 / 200.0 * BELL_RING_S;
+            let d = bell_ring_deg(age);
+            peak = peak.max(d.abs());
+            if age < BELL_RING_S * 0.5 {
+                early = early.max(d.abs());
+            }
+        }
+        assert!(peak <= BELL_RING_DEG + 1e-3, "峰值 {peak} 超过标称 {}", BELL_RING_DEG);
+        assert!(early > 2.0, "前半程要看得出来在摆，实测 {early}°");
+        // 后半程衰减：0.75 处的包络必须明显小于 0.25 处（(1-u)² 的 1/9）
+        let quarter = bell_ring_deg(BELL_RING_S * 0.25).abs();
+        let three_quarter = bell_ring_deg(BELL_RING_S * 0.75).abs();
+        assert!(three_quarter < quarter * 0.35, "{three_quarter} 应远小于 {quarter}");
     }
 }

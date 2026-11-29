@@ -325,7 +325,7 @@ impl App {
 
     fn animating(&self) -> bool {
         // 连拍探针要按 60fps 跑满（否则帧循环停在等消息上、只出零星几帧）
-        if matches!(self.probe.as_deref(), Some("motion") | Some("notify-motion")) {
+        if matches!(self.probe.as_deref(), Some("motion") | Some("notify-motion") | Some("notify-pop") | Some("dock-motion")) {
             return true;
         }
         let now = Instant::now();
@@ -350,7 +350,7 @@ impl App {
             }
             if name == "shapes" || name == "shapes2" || name == "text" || name == "image"
                 || name == "motion" || name == "disks" || name == "clock"
-                || name == "clock-roll" || name == "net" || name == "pomo" || name == "todo" || name == "weather" || name == "music" || name == "music-flip" || name == "calendar" || name == "dock" || name == "cal-flip" || name == "menu" || name == "menu-hover" || name == "notify" || name == "notify-live" || name == "notify-motion"
+                || name == "clock-roll" || name == "net" || name == "pomo" || name == "todo" || name == "weather" || name == "music" || name == "music-flip" || name == "calendar" || name == "dock" || name == "dock-motion" || name == "cal-flip" || name == "menu" || name == "menu-hover" || name == "notify" || name == "notify-live" || name == "notify-motion" || name == "notify-pop"
             {
                 let r = match name.as_str() {
                     "shapes" => probe::shapes(&self.gfx, &self.te, self.tokens.w, self.tokens.h),
@@ -373,6 +373,9 @@ impl App {
                     "music" => probe::music_sheet(&self.gfx, &self.te, &self.pal, self.debug_layout),
                     "music-flip" => probe::music_flip(&self.gfx, &self.te, &self.pal, self.roll_ms),
                     "dock" => probe::dock_sheet(&self.gfx, &self.te, &self.pal),
+                    "dock-motion" => {
+                        probe::dock_motion_sheet(&self.gfx, &self.te, &self.pal, self.frames)
+                    }
                     "menu" => probe::menu_sheet(&self.gfx, &self.te, &self.pal, None),
                     "menu-hover" => probe::menu_sheet(&self.gfx, &self.te, &self.pal, Some(1)),
                     "cal-flip" => probe::cal_flip(&self.gfx, &self.te, &self.pal, self.roll_ms),
@@ -418,6 +421,14 @@ impl App {
                         self.tokens.h,
                     ),
                     "notify-motion" => probe::notify_motion_sheet(
+                        &self.gfx,
+                        &self.te,
+                        &self.pal,
+                        self.frames,
+                        self.tokens.w,
+                        self.tokens.h,
+                    ),
+                    "notify-pop" => probe::notify_pop_sheet(
                         &self.gfx,
                         &self.te,
                         &self.pal,

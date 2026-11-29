@@ -52,6 +52,18 @@ pub fn notify_sheet(
         mk(1004, "画图", "Microsoft.Paint_8wekyb3d8bbwe!App", "图层已合并", "海报.psd · 12 个图层", 12 * 60_000, false),
         mk(1003, "QQ", "QQ", "设计组", "新卡片稿发群里了，看下", 28 * 60_000, false),
     ];
+    // 2026-11-29「单独一个应用多条消息 + 展开」取证：MC_NOTIFY_MULTI=1 让「画图」有 4 条
+    // （超过 per_app=2 的配额 → 组尾出现「展开全部 4 条」）
+    if std::env::var("MC_NOTIFY_MULTI").is_ok() {
+        items.insert(
+            1,
+            mk(1007, "画图", "Microsoft.Paint_8wekyb3d8bbwe!App", "裁剪已应用", "海报.psd · 2400×1600", 60_000, true),
+        );
+        items.insert(
+            2,
+            mk(1008, "画图", "Microsoft.Paint_8wekyb3d8bbwe!App", "导出完成", "海报.png · 4.2 MB", 90_000, false),
+        );
+    }
     // N3 取证：MC_NOTIFY_MANY=1 造 6 个应用、每应用 2 条，用来看分页/滚轮
     if std::env::var("MC_NOTIFY_MANY").is_ok() {
         items.clear();
@@ -103,6 +115,22 @@ pub fn notify_sheet(
     let state_kind = notify::display_state(snap_opt);
     let mut motion = notify::Motion::new();
     motion.observe(snap_opt, state_kind, now);
+    // 展开取证：MC_NOTIFY_EXPANDED=1 → 先把第一组「展开全部 N 条」，截展开后的样子
+    // （切换时刻放在 400ms 前：新行要跑完 180ms 入场才有高度，否则这一帧还是 0 高）
+    if std::env::var("MC_NOTIFY_EXPANDED").is_ok() {
+        if let Some(first) =
+            notify::group_items_limit(&snap.items, notify::ALL_GROUPS, notify::ALL_ROWS, opts.per_app)
+                .first()
+        {
+            let key = first.key.clone();
+            motion.toggle_group(
+                &key,
+                &snap.items,
+                opts.per_app,
+                now - std::time::Duration::from_millis(400),
+            );
+        }
+    }
     let max = notify::max_scroll_px(&t, snap_opt, opts, &motion);
     motion.jump_scroll(scroll_px, max);
     if debug_layout {
@@ -114,7 +142,7 @@ pub fn notify_sheet(
             "tokens: r={:.2} pad={:.2}/{:.2}/{:.2}/{:.2} header={:.2} group_gh={:.2} item_h={:.2} body_fs={:.2} viewport={:.2} content={:.2} scroll_max={:.2}",
             t.r, t.pad_t, t.pad_r, t.pad_b, t.pad_l, t.header_lh, t.group_gh, t.item_h, t.body_fs,
             notify::viewport_height(&t),
-            notify::content_height(&t, snap_opt, opts),
+            notify::content_height(&t, snap_opt, opts, &motion.expanded),
             max
         );
     }
@@ -123,8 +151,7 @@ pub fn notify_sheet(
     } else {
         crate::live::notify_icon_map(g, &snap)
     };
-    notify::paint(g, te, pal, &t, snap_opt, &icons, opts, &mut motion, now, None)
-}
+    notify::paint(g, te, pal, &t, snap_opt, &icons, opts, &mut motion, now, None)}
 
 /// D7 真数据冒烟：起 NotifyService 读一次 Windows 通知中心，按卡面同一套 paint 出图。
 /// 只打印 access/条数/布局，不打印正文；用于确认「数据层 → 卡面」整链路不崩。
@@ -683,7 +710,8 @@ pub fn weather_sheet(
         city: "杭州".into(),
         temp: Some(24.4),
         code: 2,
-        air: Some("优".into()),
+        air: Some("良".into()),
+        aqi: Some(42.0),
         humidity: Some(62),
         empty: false,
         error: false,
@@ -712,12 +740,15 @@ pub fn music_sheet(
     use minicard_cards::music::{Music, Tokens};
 
     let t = Tokens::music(240.0, 120.0);
+    // 取证钩子（只影响 `--probe music` 出图）：MC_MUSIC_POS / MC_MUSIC_DUR 覆盖进度，
+    // 用来在低进度档（原「小条戳出轨道」缺陷区，填充宽 < 条高）出图做 A/B。
+    let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
     let m = Music {
         title: "River Flows in You".into(),
         artist: "Yiruma".into(),
         playing: true,
-        position_ms: 83_000,
-        duration_ms: 221_000,
+        position_ms: num("MC_MUSIC_POS").unwrap_or(83_000),
+        duration_ms: num("MC_MUSIC_DUR").unwrap_or(221_000),
     };
     if debug_layout {
         let tree = minicard_cards::music::tree_hook(&t, &m);
@@ -866,6 +897,26 @@ pub fn dock_sheet(
     te: &TextEngine,
     pal: &minicard_draw::color::Palette,
 ) -> Result<()> {
+    dock_sheet_at(g, te, pal, None)
+}
+
+/// Dock 通知动效逐帧样张（配 `--dump-seq`）：新消息到达那一下的编排——
+/// 角标弹出 → 铃铛摆动 → 到达提醒从图标上方长大。t = frame / 60 秒。
+pub fn dock_motion_sheet(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &minicard_draw::color::Palette,
+    frame: u32,
+) -> Result<()> {
+    dock_sheet_at(g, te, pal, Some(frame))
+}
+
+fn dock_sheet_at(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &minicard_draw::color::Palette,
+    frame: Option<u32>,
+) -> Result<()> {
     use minicard_cards::dock::{self, Tokens};
 
     let cfg = minicard_core::config::Config::load();
@@ -894,8 +945,11 @@ pub fn dock_sheet(
     let refs: Vec<Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>> =
         bitmaps.iter().map(|o| o.as_ref()).collect();
     let geo = t.geo(&d, None, 0.0);
-    // 通知融合取证：`MC_DOCK_NOTIFY_DEMO=1|hover|active` 画铃铛角标 + 到达提醒
-    let demo = std::env::var("MC_DOCK_NOTIFY_DEMO").ok();
+    // 通知融合取证：`MC_DOCK_NOTIFY_DEMO=1|hover|active` 画铃铛角标 + 到达提醒；
+    // 动效探针（`--probe dock-motion`）自带同一套假数据，再按帧给动效值。
+    let demo = std::env::var("MC_DOCK_NOTIFY_DEMO")
+        .ok()
+        .or_else(|| frame.map(|_| "motion".to_string()));
     let mut badges = vec![0usize; d.items.len()];
     if demo.is_some() {
         for (i, c) in [(11usize, 2usize), (12, 1), (0, 1)] {
@@ -904,6 +958,24 @@ pub fn dock_sheet(
             }
         }
     }
+    // 动效值：到达那一下的编排（角标 easeOutBack 弹出 / 铃铛阻尼摆动 / ticker 长大）
+    let (bell_rot, badge_k, ticker_a) = match frame {
+        Some(f) => {
+            let t = f as f32 / 60.0;
+            (
+                minicard_cards::dock::bell_ring_deg(t),
+                minicard_cards::dock::badge_pop_scale(
+                    (t / minicard_cards::dock::BADGE_POP_S).clamp(0.0, 1.0),
+                ),
+                1.0 - (-t / 0.06).exp(),
+            )
+        }
+        None => (0.0, 1.0, 1.0),
+    };
+    let badge_kv: Vec<f32> = badges
+        .iter()
+        .map(|c| if *c > 0 { badge_k } else { 1.0 })
+        .collect();
     let unread: usize = if demo.is_some() { 5 } else { 0 };
     let demo_ticker = demo.as_ref().map(|_| {
         use minicard_cards::dock::Ticker;
@@ -913,12 +985,16 @@ pub fn dock_sheet(
             body: "周报.pdf 已收到，共 2 个文件",
             icon: bitmaps.get(11).and_then(|o| o.as_ref()),
             cx: geo.cx.get(11).copied().unwrap_or(t.w / 2.0),
-            alpha: 1.0,
+            alpha: ticker_a,
         }
     });
     let notify_draw = minicard_cards::dock::NotifyDraw {
         badges: &badges,
+        badge_k: &badge_kv,
         unread,
+        bell_k: 1.0,
+        bell_rot,
+        bell_badge_k: badge_k,
         bell_hover: demo.as_deref() == Some("hover"),
         bell_active: demo.as_deref() == Some("active"),
         ticker: demo_ticker,
@@ -945,6 +1021,78 @@ pub fn dock_sheet(
         None,
         drag.as_ref(),
         demo.as_ref().map(|_| &notify_draw),
+    )
+}
+
+/// 面板弹入逐帧样张（配 `--dump-seq`）：360×460 的通知面板按 60fps 跑一遍打开动画
+/// （0.80 → 1.0 缩放 + 淡入），用来核对「从铃铛处长大」的几何与透明度。
+pub fn notify_pop_sheet(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &minicard_draw::color::Palette,
+    frame: u32,
+    w: f32,
+    h: f32,
+) -> Result<()> {
+    use minicard_cards::notify::{self, Tokens};
+    use minicard_core::notify::{NotifyAccess, NotifyItem, NotifySnapshot};
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let item = |id: u32,
+                app: &str,
+                aumid: &str,
+                title: &str,
+                body: &str,
+                ago: u64,
+                unread: bool| NotifyItem {
+        id,
+        app: app.into(),
+        aumid: aumid.into(),
+        title: title.into(),
+        body: body.into(),
+        created_ms: now_ms.saturating_sub(ago),
+        unread,
+    };
+    let snap = NotifySnapshot {
+        access: NotifyAccess::Allowed,
+        items: vec![
+            item(1006, "QQ", "QQ", "设计组", "新卡片稿发群里了，看下", 30_000, true),
+            item(1005, "微信", "WeChat", "李四：会议改到 3 点", "记得带电脑 · 会议室 B203", 3 * 60_000, true),
+            item(1004, "微信", "WeChat", "周报.pdf 已收到", "共 2 个文件", 26 * 60_000, false),
+        ],
+        at_ms: now_ms,
+    };
+    let t = Tokens::notify(w, h);
+    let (pop_scale, pop_alpha) = crate::live::panel_pop_seq(frame);
+    let icons: std::collections::HashMap<String, ID2D1Bitmap1> = std::collections::HashMap::new();
+    let opts = notify::Options {
+        // 与 Dock 面板同一层 12% 压底：样张要看的就是「浮在壁纸上」那股对比度
+        scrim: 0.12,
+        pop_scale,
+        pop_alpha,
+        ..Default::default()
+    };
+    // Motion 必须跨帧保留：每帧新建会把「行入场」重置成 0，内容永远淡不进来
+    static POP_MOTION: std::sync::OnceLock<std::sync::Mutex<notify::Motion>> =
+        std::sync::OnceLock::new();
+    let mut motion = POP_MOTION
+        .get_or_init(|| std::sync::Mutex::new(notify::Motion::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    notify::paint(
+        g,
+        te,
+        pal,
+        &t,
+        Some(&snap),
+        &icons,
+        opts,
+        &mut motion,
+        std::time::Instant::now(),
+        None,
     )
 }
 

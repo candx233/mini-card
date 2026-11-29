@@ -131,6 +131,11 @@ pub struct Tokens {
     pub hint_fs: f32,
     pub hint_lh: f32,
     pub state_gap: f32,
+    /// 组内「展开全部 N 条 / 收起」这一行：字号 / 行高（= 整行高 = 命中区）
+    pub toggle_fs: f32,
+    pub toggle_h: f32,
+    /// 「展开 / 收起」文字左缘相对整行左缘的缩进（对齐到条目正文列：缩进 + 未读点 + 行内 gap）
+    pub toggle_indent: f32,
 }
 
 impl Tokens {
@@ -155,7 +160,11 @@ impl Tokens {
             count_fs: 0.75 * r,
             count_lh: 0.875 * r,
             rule_h: 1.0,
-            head_gap: 0.1875 * r,
+            // 抬头分割线上下留白（2026-11-29 用户「通知和下面的线、线和下面的消息都再松一点」）：
+            // 桌面卡 240×300 以内高度紧张（`capacity()` 靠它算能放几行），保持 3px；
+            // Dock 通知面板 h=460 有余量，放到 6px。`viewport_height` / `capacity` 都按同一个
+            // 口径扣，所以间距与可放行数永远一致。
+            head_gap: if h >= 360.0 { 0.375 * r } else { 0.1875 * r },
             group_gh: 1.5 * r,
             group_gap: 0.4375 * r,
             app_gap: 0.375 * r,
@@ -193,6 +202,12 @@ impl Tokens {
             hint_fs: 0.6875 * r,
             hint_lh: 0.9375 * r,
             state_gap: 0.3125 * r,
+            // 「展开全部 N 条 / 收起」：字号同 hint，行高 19px（@r=16）—— 比文字本身高 4px，
+            // 点起来舒服，也不把行间距撑开
+            toggle_fs: 0.6875 * r,
+            toggle_h: 1.1875 * r,
+            // 条目正文列 = 条目左缩进 + 未读点 + 行内 gap(0.25r)
+            toggle_indent: 1.125 * r + 0.28125 * r + 0.25 * r,
         }
     }
 }
@@ -206,6 +221,11 @@ pub struct Options {
     pub clear_armed: bool,
     /// 额外深色压底（0 = 不画）。Dock 通知面板浮在壁纸上，比桌面通知卡需要更稳的对比度。
     pub scrim: f32,
+    /// Dock 面板弹入：整体缩放（1 = 正常），锚点 = 卡片右下角内缩 6px。
+    /// 只有「Dock 通知面板」会传非 1 值；桌面通知卡恒为 1.0（旧样张逐像素不变）。
+    pub pop_scale: f32,
+    /// Dock 面板弹入：整体透明度（1 = 正常）。与 `pop_scale` 同一条时间基。
+    pub pop_alpha: f32,
 }
 
 impl Default for Options {
@@ -215,6 +235,8 @@ impl Default for Options {
             per_app: 2,
             clear_armed: false,
             scrim: 0.0,
+            pop_scale: 1.0,
+            pop_alpha: 1.0,
         }
     }
 }
@@ -222,6 +244,8 @@ impl Default for Options {
 /// 一组可见应用（供绘制/命中复用）。
 #[derive(Clone, Debug)]
 pub struct VisibleGroup {
+    /// 分组 key（`aumid:` / `name:`）：展开状态按它记
+    pub key: String,
     pub app: String,
     pub aumid: String,
     pub newest_ms: u64,
@@ -230,6 +254,8 @@ pub struct VisibleGroup {
     pub unread: usize,
     /// 在 `snap.items` 里的下标，按时间新→旧
     pub items: Vec<usize>,
+    /// 组尾是否要画「展开全部 N 条 / 收起」（折叠时还有没显示的条目，或已展开）
+    pub toggle: bool,
 }
 
 /// 按应用分组 + 可见配额：先每组 1 条，再把剩余配额轮流加给前几组（组内最多 `per_app` 条）。
@@ -243,12 +269,77 @@ pub fn group_items_limit(
     max_rows: usize,
     per_app: usize,
 ) -> Vec<VisibleGroup> {
+    group_items_limit_ex(items, max_groups, max_rows, per_app, &HashSet::new())
+}
+
+/// 行配额（`group_items_limit_ex` 与 `build_groups` 共用同一套，两处口径必须逐位一致）：
+///
+/// ① 每组先给 1 条；
+/// ② **展开中的组**在预算内优先吃满整组（2026-11-29「单独一个应用多条消息 + 展开」）；
+/// ③ 剩余预算再轮流补到 `per_app` 条。
+fn take_rows(
+    counts: &[usize],
+    keys: &[String],
+    max_rows: usize,
+    per_app: usize,
+    expanded: &HashSet<String>,
+) -> Vec<usize> {
+    let n = counts.len().min(max_rows);
+    let mut take = vec![0usize; n];
+    let mut budget = max_rows;
+    for slot in take.iter_mut() {
+        if budget == 0 {
+            break;
+        }
+        *slot = 1;
+        budget -= 1;
+    }
+    // ② 展开组优先吃满：由上到下的顺序吃，预算用完为止
+    for i in 0..n {
+        if budget == 0 {
+            break;
+        }
+        if expanded.contains(&keys[i]) && take[i] < counts[i] {
+            let add = (counts[i] - take[i]).min(budget);
+            take[i] += add;
+            budget -= add;
+        }
+    }
+    // ③ 其余组轮流补到 per_app
+    while budget > 0 {
+        let mut progressed = false;
+        for i in 0..n {
+            if budget == 0 {
+                break;
+            }
+            if take[i] < counts[i].min(per_app) {
+                take[i] += 1;
+                budget -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    take
+}
+
+/// 同 `group_items_limit`，但支持「某几个组已展开」（组 key 见 `group_key`）。
+pub fn group_items_limit_ex(
+    items: &[NotifyItem],
+    max_groups: usize,
+    max_rows: usize,
+    per_app: usize,
+    expanded: &HashSet<String>,
+) -> Vec<VisibleGroup> {
     if max_groups == 0 || max_rows == 0 {
         return Vec::new();
     }
     let per_app = per_app.clamp(1, 3);
 
     struct Acc {
+        key: String,
         app: String,
         aumid: String,
         items: Vec<usize>,
@@ -259,11 +350,7 @@ pub fn group_items_limit(
     let mut order: Vec<String> = Vec::new();
     let mut accs: HashMap<String, Acc> = HashMap::new();
     for (idx, it) in items.iter().enumerate() {
-        let key = if it.aumid.trim().is_empty() {
-            format!("name:{}", it.app)
-        } else {
-            format!("aumid:{}", it.aumid)
-        };
+        let key = group_key(it);
         match accs.get_mut(&key) {
             Some(acc) => {
                 acc.items.push(idx);
@@ -272,8 +359,9 @@ pub fn group_items_limit(
             None => {
                 order.push(key.clone());
                 accs.insert(
-                    key,
+                    key.clone(),
                     Acc {
+                        key,
                         app: if it.app.trim().is_empty() { "其他".to_owned() } else { it.app.clone() },
                         aumid: it.aumid.clone(),
                         newest_ms: it.created_ms,
@@ -287,43 +375,22 @@ pub fn group_items_limit(
 
     let all: Vec<Acc> = order.into_iter().filter_map(|k| accs.remove(&k)).collect();
     let n = all.len().min(max_groups);
-    let mut take = vec![0usize; n];
-    let mut budget = max_rows;
-    for slot in take.iter_mut() {
-        if budget == 0 {
-            break;
-        }
-        *slot = 1;
-        budget -= 1;
-    }
-    // 第二轮起轮流给每组加到「组内最多 2 条」
-    while budget > 0 {
-        let mut progressed = false;
-        for g in 0..n {
-            if budget == 0 {
-                break;
-            }
-            if take[g] < all[g].items.len().min(per_app) {
-                take[g] += 1;
-                budget -= 1;
-                progressed = true;
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
+    let counts: Vec<usize> = all.iter().take(n).map(|a| a.items.len()).collect();
+    let keys: Vec<String> = all.iter().take(n).map(|a| a.key.clone()).collect();
+    let take = take_rows(&counts, &keys, max_rows, per_app, expanded);
 
     all.into_iter()
         .take(n)
         .zip(take)
         .filter(|(_, take)| *take > 0)
         .map(|(acc, take)| VisibleGroup {
+            key: acc.key.clone(),
             app: acc.app,
             aumid: acc.aumid,
             newest_ms: acc.newest_ms,
             total: acc.items.len(),
             unread: acc.unread,
+            toggle: expanded.contains(&acc.key) || acc.items.len() > take,
             items: acc.items.into_iter().take(take).collect(),
         })
         .collect()
@@ -526,6 +593,10 @@ pub struct Motion {
     last_ids: Vec<u32>,
     last_items: Vec<NotifyItem>,
     last_at_ms: u64,
+    /// 已展开「全部条目」的应用组 key（2026-11-29：单独一个应用多条消息的展开/收起）。
+    /// 组消失时自动清掉（见 `observe`），免得同一个应用下次来消息时莫名其妙还是展开态。
+    /// `pub` 只是给探针/单测读快照；要改请走 `toggle_group`（它会顺带安排行入场）。
+    pub expanded: HashSet<String>,
 }
 
 impl Motion {
@@ -555,6 +626,7 @@ impl Motion {
             last_ids: Vec::new(),
             last_items: Vec::new(),
             last_at_ms: 0,
+            expanded: HashSet::new(),
         }
     }
 
@@ -666,6 +738,8 @@ impl Motion {
             }
         }
         self.group_enter.retain(|k, _| keys.contains(k));
+        // 组整个消失（清空 / 全删）→ 忘掉「展开」状态：同一个应用下次再来消息时是折叠态
+        self.expanded.retain(|k| keys.contains(k));
 
         // ⑦ 记上一版（内容也刷新，mark_removed 才有条目数据可画）
         let at = snap.map(|s| s.at_ms).unwrap_or(0);
@@ -868,10 +942,53 @@ impl Motion {
         changed
     }
 
+    /// 展开 / 收起一个应用组（2026-11-29）：组内还有被 `per_app` 配额折掉的条目时，
+    /// 组尾那行「展开全部 N 条」点下去就把**整组**都排进视口，再点变回「收起」。
+    ///
+    /// 入场/塌缩沿用现成的两条 180ms 通道，不新写动画：
+    /// - 展开：把原本被折掉的那几条 `id` 记进 `enter` → 行高 0→item_h 长出来；
+    /// - 收起：不用在这里做，下一帧 `adopt_squeezed` 会把掉出配额的行认领成 `exiting`
+    ///   （和删除、配额挤出同一条塌缩）。
+    ///
+    /// 返回切换后是否处于展开态。
+    pub fn toggle_group(
+        &mut self,
+        key: &str,
+        items: &[NotifyItem],
+        per_app: usize,
+        now: Instant,
+    ) -> bool {
+        let expanding = if self.expanded.contains(key) {
+            self.expanded.remove(key);
+            false
+        } else {
+            self.expanded.insert(key.to_owned());
+            true
+        };
+        // 折叠时本来就可见的条数（配额乐观口径：组内最少 1 条、最多 per_app 条）
+        let collapsed = per_app.clamp(1, 3);
+        let group: Vec<&NotifyItem> = items.iter().filter(|i| group_key(i) == key).collect();
+        if expanding {
+            for it in group.iter().skip(collapsed) {
+                self.enter.insert(it.id, now);
+            }
+        } else {
+            // 收起：把「展开排队中的入场」撤掉，视觉交给 adopt_squeezed 的塌缩
+            for it in group.iter() {
+                self.enter.remove(&it.id);
+            }
+        }
+        expanding
+    }
+
+    /// 某个组当前是否展开（布局/命中/绘制共用）。
+    pub fn is_expanded(&self, key: &str) -> bool {
+        self.expanded.contains(key)
+    }
+
     /// 清除按钮「清除 ↔ 确认」状态变化（live 在 3s 确认窗开关时调用；paint 也会按
     /// `Options.clear_armed` 自动同步）。两段文字同 rect 交叉淡化 120ms。
-    pub fn set_clear_armed(&mut self, armed: bool, now: Instant) {
-        if self.clear_armed == armed {
+    pub fn set_clear_armed(&mut self, armed: bool, now: Instant) {        if self.clear_armed == armed {
             return;
         }
         if !self.initialized {
@@ -1037,8 +1154,8 @@ impl Default for Motion {
     }
 }
 
-/// 分组 key：口径与 `group_items_limit` 完全一致（aumid 优先，空则按应用名）。
-fn group_key(item: &NotifyItem) -> String {
+/// 分组 key：口径与 `group_items_limit_ex` 完全一致（aumid 优先，空则按应用名）。
+pub fn group_key(item: &NotifyItem) -> String {
     if item.aumid.trim().is_empty() {
         format!("name:{}", item.app)
     } else {
@@ -1054,39 +1171,55 @@ pub fn viewport_height(t: &Tokens) -> f32 {
     (t.h - t.pad_t - t.pad_b - t.header_lh - t.rule_h - 2.0 * t.head_gap).max(0.0)
 }
 
-/// 内容总高（所有组按 `group_items_limit(ALL_GROUPS, ALL_ROWS, per_app)` 排布）。
+/// 内容总高（所有组按 `group_items_limit_ex(ALL_GROUPS, ALL_ROWS, per_app, expanded)` 排布）。
 ///
 /// 注意用**名义** item_h / group_gh：入场/退场的瞬时高度不让滚动 clamp 跟着抖，
 /// 动画期间多出来的空白最多 180ms 且都在视口外。
-pub fn content_height(t: &Tokens, snap: Option<&NotifySnapshot>, opts: Options) -> f32 {
+pub fn content_height(
+    t: &Tokens,
+    snap: Option<&NotifySnapshot>,
+    opts: Options,
+    expanded: &HashSet<String>,
+) -> f32 {
     let Some(snap) = snap else { return 0.0 };
-    let all = group_items_limit(&snap.items, ALL_GROUPS, ALL_ROWS, opts.per_app);
+    let all = group_items_limit_ex(&snap.items, ALL_GROUPS, ALL_ROWS, opts.per_app, expanded);
     let mut h = 0.0f32;
     for (i, vg) in all.iter().enumerate() {
         if i > 0 {
             h += t.group_gap;
         }
-        let n = vg.items.len();
-        h += t.group_gh
-            + t.item_gap
-            + n as f32 * t.item_h
-            + n.saturating_sub(1) as f32 * t.item_gap;
+        h += group_height(t, vg);
+    }
+    h
+}
+
+/// 一组的名义高：组头 + 行 + （有「展开/收起」时）+ 展开行。
+///
+/// 行间距只算在「相邻两行之间」：组头与首行之间有一道 `item_gap`，展开行同理。
+fn group_height(t: &Tokens, vg: &VisibleGroup) -> f32 {
+    let n = vg.items.len();
+    let mut h = t.group_gh
+        + t.item_gap
+        + n as f32 * t.item_h
+        + n.saturating_sub(1) as f32 * t.item_gap;
+    if vg.toggle {
+        h += t.item_gap + t.toggle_h;
     }
     h
 }
 
 /// 当前能滚动的最大距离（DIP）：`content_h − viewport_h`，不溢出门 0。
-/// `motion` 预留给后续「动画高度也参与 clamp」的口径；本轮按名义高度算。
+/// `motion` 里带着展开状态（展开组更长），所以内容高要按它算。
 pub fn max_scroll_px(
     t: &Tokens,
     snap: Option<&NotifySnapshot>,
     opts: Options,
-    _motion: &Motion,
+    motion: &Motion,
 ) -> f32 {
     if display_state(snap) != CardState::Normal {
         return 0.0;
     }
-    (content_height(t, snap, opts) - viewport_height(t)).max(0.0)
+    (content_height(t, snap, opts, &motion.expanded) - viewport_height(t)).max(0.0)
 }
 
 /// 滚轮一格的内容滚动距离 = 2 × item_h（240 宽 = 76px）。
@@ -1128,6 +1261,10 @@ struct GroupView {
     aumid: String,
     newest_ms: u64,
     total: usize,
+    /// 这一组是否处于「展开全部」状态（按组 key 记在 `Motion::expanded`）
+    expanded: bool,
+    /// 组尾是否画「展开全部 N 条 / 收起」那一行
+    toggle: bool,
     rows: Vec<RowView>,
     /// 组头（应用图标 + 名字）的右滑退场起点：取本组**最后一条**退出行的 t0。
     /// 只有整组所有行都在退出时才 Some —— 单条删除时组还在，组头不动。
@@ -1268,31 +1405,11 @@ fn build_groups(
     let all: Vec<Acc> = order.into_iter().filter_map(|k| accs.remove(&k)).collect();
     let n = all.len().min(ALL_GROUPS);
     let per_app = opts.per_app.clamp(1, 3);
-    let mut take = vec![0usize; n];
-    let mut budget = ALL_ROWS;
-    for slot in take.iter_mut() {
-        if budget == 0 {
-            break;
-        }
-        *slot = 1;
-        budget -= 1;
-    }
-    while budget > 0 {
-        let mut progressed = false;
-        for g in 0..n {
-            if budget == 0 {
-                break;
-            }
-            if take[g] < all[g].rows.len().min(per_app) {
-                take[g] += 1;
-                budget -= 1;
-                progressed = true;
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
+    // 配额与 `group_items_limit_ex` 同一套（展开组优先吃满整组），两处必须逐位一致，
+    // 否则 `content_height()` 算出来的内容高会和实际排布对不上，滚动条/滚动上限就错了。
+    let counts: Vec<usize> = all.iter().take(n).map(|a| a.rows.len()).collect();
+    let keys: Vec<String> = all.iter().take(n).map(|a| a.key.clone()).collect();
+    let take = take_rows(&counts, &keys, ALL_ROWS, per_app, &motion.expanded);
 
     all.into_iter()
         .take(n)
@@ -1324,12 +1441,19 @@ fn build_groups(
             // 则跟本组退出行的形态：全是 slide 才让组头也 slide，否则同拍塌缩。
             let header_exit_slide = recorded.is_some()
                 || (!rows.is_empty() && rows.iter().all(|r| r.exit.is_some() && r.exit_slide));
+            let expanded = motion.expanded.contains(&acc.key);
+            // 「展开全部 N 条」只在组内还有被折掉的条目时出现；展开后同一行变成「收起」。
+            // 整组都在退场（header_exit）时不再画这一行，免得组头都滑走了还留个尾巴。
+            let shown = take.min(acc.rows.len());
+            let toggle = header_exit.is_none() && (expanded || acc.total > shown);
             GroupView {
                 key: acc.key,
                 app: acc.app,
                 aumid: acc.aumid,
                 newest_ms: acc.newest_ms,
                 total: acc.total,
+                expanded,
+                toggle,
                 rows,
                 header_exit,
                 header_exit_slide,
@@ -1494,7 +1618,7 @@ pub fn paint(
     } else {
         groups
     };
-    let content_h = content_height(t, snap, opts);
+    let content_h = content_height(t, snap, opts, &motion.expanded);
     let tr = tree(t, snap, state, &groups, content_h, opts, motion, now);
     let mut m: &TextEngine = te;
     let placed = layout(&tr, (t.w, t.h), &mut m);
@@ -1525,6 +1649,19 @@ pub fn paint(
 
     unsafe {
         g.begin()?;
+        // Dock 面板弹入：只变换绘制内容（窗口/swapchain/玻璃切片都不动，所以不闪）。
+        // 终态 `pop_scale=1, pop_alpha=1` 时整段跳过，和旧路径逐位一致。
+        let popping = opts.pop_scale < 0.9999 || opts.pop_alpha < 0.9999;
+        if popping {
+            // 锚点 = 右下角内缩 6px：任何一帧都不会长出窗口（出窗就被合成器裁掉）
+            g.set_anim_transform((t.w - 6.0, t.h), opts.pop_scale, 0.0, (0.0, 0.0));
+        }
+        // 整体透明度层：无限 contentBounds，缩放/滚动都不会被层裁掉
+        let pop_layer = if popping {
+            Some(minicard_draw::paint::push_opacity(g, opts.pop_alpha)?)
+        } else {
+            None
+        };
         g.push_clip()?;
         if let Some((bmp, rect)) = glass {
             g.d2d.DrawBitmap(
@@ -1577,6 +1714,10 @@ pub fn paint(
         )?;
         paint_tree(g, te, pal, t, &ctx, &placed)?;
         g.pop_clip();
+        drop(pop_layer);
+        if popping {
+            g.reset_transform();
+        }
         g.end()?;
         Ok(())
     }
@@ -1585,13 +1726,14 @@ pub fn paint(
 // ── 节点 id ────────────────────────────────────────────────────────────────
 // 组头：9100 + g*10 + {0 行,1 应用块,2 名称,3 药丸,4 药丸字,5 时间}
 // 条目：10000 + g*100 + i*10 + {0 行,1 未读点,2 文本行,3 ×}
+// 展开行：9400 + g*10 + {0 行(命中区),1 文字}
 // 视口：9007（见上）；分割线 9006。
 const ID_HEADER: u32 = 9001;
 const ID_COUNT: u32 = 9002;
 const ID_STATE: u32 = 9003;
 const ID_HINT: u32 = 9004;
 const ID_CLEAR: u32 = 9005;
-/// 正常态抬头下的 1px 分割线（不参与点击：hit_at 只认 9002/9003/9004/条目）
+/// 正常态抬头下的 1px 分割线（不参与点击：hit_at 只认 9002/9003/9004/条目/展开行）
 const ID_DIVIDER: u32 = 9006;
 
 fn id_group(g: usize) -> u32 {
@@ -1600,10 +1742,20 @@ fn id_group(g: usize) -> u32 {
 fn id_item(g: usize, i: usize) -> u32 {
     10_000 + g as u32 * 100 + i as u32 * 10
 }
+fn id_toggle(g: usize) -> u32 {
+    9400 + g as u32 * 10
+}
 fn group_of(id: u32) -> Option<usize> {
     // 连续滚动后组数上限是 ALL_GROUPS（不再是一屏 3 组）
     if (9100..9100 + ALL_GROUPS as u32 * 10).contains(&id) {
         Some(((id - 9100) / 10) as usize)
+    } else {
+        None
+    }
+}
+fn toggle_of(id: u32) -> Option<usize> {
+    if (9400..9400 + ALL_GROUPS as u32 * 10).contains(&id) {
+        Some(((id - 9400) / 10) as usize)
     } else {
         None
     }
@@ -1864,6 +2016,32 @@ fn tree(
             group_col = group_col.child(node);
         }
 
+        // 组尾「展开全部 N 条 / 收起」（2026-11-29：单独一个应用多条消息的展开）：
+        // 一行小字，左缘对齐到条目正文列；整行都是命中区（行高 `toggle_h` 比字高一点点）。
+        // 文字的 line_h 也吃 `toggle_h`：layout 的 measure 对容器只看子节点，子节点矮 4px
+        // 会让整组高度少算 4px，下一组就会压上来（实测压 1px）。
+        if vg.toggle {
+            let label = if vg.expanded {
+                "收起".to_string()
+            } else {
+                format!("展开全部 {} 条", vg.total)
+            };
+            let tid = id_toggle(g);
+            let (tf, th, ti) = (t.toggle_fs, t.toggle_h, t.toggle_indent);
+            group_col = group_col.child(
+                Node::new(Dir::Row)
+                    .id(tid)
+                    .style(move |s| {
+                        s.size(Dim::Pct(1.0), Dim::Px(th))
+                            .pad([0.0, 0.0, 0.0, ti])
+                    })
+                    .child(
+                        text_node(&label, tf, th, 500, tid + 1)
+                            .style(move |s| s.size(Dim::Pct(1.0), Dim::Px(th))),
+                    ),
+            );
+        }
+
         groups_col = groups_col.child(group_col);
     }
 
@@ -2086,6 +2264,37 @@ fn paint_tree(
             paint_clear_label(g, te, pal, ctx, pl, spec)?;
         }
         return Ok(());
+    }
+
+    // ── 「展开全部 N 条 / 收起」：一行小字，hover 时 muted → fg（整行都是命中区）──
+    if let Some(gidx) = toggle_of(pl.id) {
+        if pl.id == id_toggle(gidx) {
+            // 行本身不画（只当命中区），文字在子节点里递归画
+            return paint_children(g, te, pal, t, ctx, pl);
+        }
+        if let Some(spec) = pl.text() {
+            let hot = match g.hover {
+                Some((mx, my)) => {
+                    let r = pl.rect;
+                    let cy = my + ctx.scroll;
+                    mx >= r.x && mx < r.x + r.w && cy >= r.y && cy < r.y + r.h
+                }
+                None => false,
+            };
+            let color = if hot { pal.fg } else { time_color(pal) };
+            draw_text(
+                g,
+                spec,
+                pl.rect.x,
+                pl.rect.y,
+                pl.rect.w,
+                spec.line_h + 6.0,
+                TextMode::Ellipsis,
+                color,
+                te,
+            )?;
+            return Ok(());
+        }
     }
 
     if let Some(spec) = pl.text() {
@@ -2666,7 +2875,7 @@ fn color(r: f32, g: f32, b: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a: 1.0 }
 }
 
-/// 命中（D4 用）：条目 / 删除 / 授权引导。
+/// 命中（D4 用）：条目 / 删除 / 授权引导 / 展开收起。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit {
     Item { id: u32, aumid: String },
@@ -2674,6 +2883,8 @@ pub enum Hit {
     /// 抬头「清除」：清空 Windows 通知中心里本卡看得到的通知
     ClearAll,
     Authorize,
+    /// 组尾「展开全部 N 条 / 收起」：按组 key 切换（状态在 `Motion::expanded` 里）
+    ToggleGroup { key: String },
 }
 
 /// 命中：条目 / 删除 / 授权引导。
@@ -2694,7 +2905,7 @@ pub fn hit_at(
     let now = Instant::now();
     let state = card_state(snap.access, snap.items.len());
     let groups = build_groups(Some(snap), opts, motion, now);
-    let content_h = content_height(t, Some(snap), opts);
+    let content_h = content_height(t, Some(snap), opts, &motion.expanded);
     let tr = tree(t, Some(snap), state, &groups, content_h, opts, motion, now);
     let pl = layout(&tr, (t.w, t.h), m);
 
@@ -2726,6 +2937,10 @@ pub fn hit_at(
         }
     }
     let id = id?;
+    // 「展开全部 N 条 / 收起」：命中返回组 key，由 live 调 `Motion::toggle_group`
+    if let Some(gi) = toggle_of(id) {
+        return groups.get(gi).map(|vg| Hit::ToggleGroup { key: vg.key.clone() });
+    }
     let (g, i) = item_of(id)?;
     let row = groups.get(g)?.rows.get(i)?;
     if row.exit.is_some() {
@@ -2752,7 +2967,7 @@ pub fn tree_hook(
 ) -> Node {
     let state = display_state(snap);
     let groups = build_groups(snap, opts, motion, now);
-    let content_h = content_height(t, snap, opts);
+    let content_h = content_height(t, snap, opts, &motion.expanded);
     tree(t, snap, state, &groups, content_h, opts, motion, now)
 }
 
@@ -2837,6 +3052,11 @@ mod tests {
             items,
             at_ms: 1,
         }
+    }
+
+    /// 没展开任何组（大多数几何用例的默认口径）
+    fn empty_expanded() -> HashSet<String> {
+        HashSet::new()
     }
 
     /// 12 组 × 2 行 = 24 行（数据上限），内容远高于 240×300 视口 → 必然溢出。
@@ -2943,9 +3163,33 @@ mod tests {
         p.children.iter().find_map(|c| find_rect(c, id))
     }
 
+    /// 某一组当前画出来的条目行数（不含组头/展开行）
+    fn count_rows(pl: &Placed, gi: usize) -> usize {
+        let mut n = 0usize;
+        pl.walk(&mut |p: &Placed| {
+            if let Some((g, i)) = item_of(p.id) {
+                if g == gi && p.id == id_item(g, i) {
+                    n += 1;
+                }
+            }
+        });
+        n
+    }
+
+    /// 视口内所有内容的实际底边（内容坐标），用来核对 `content_height()` 算得准不准
+    fn content_bottom(pl: &Placed) -> f32 {
+        let vp = find_node(pl, ID_VIEWPORT).expect("视口");
+        let mut bottom = vp.children.first().map(|c| c.rect.y).unwrap_or(vp.rect.y);
+        vp.walk(&mut |p: &Placed| {
+            if group_of(p.id).is_some() || item_of(p.id).is_some() || toggle_of(p.id).is_some() {
+                bottom = bottom.max(p.rect.y + p.rect.h);
+            }
+        });
+        bottom
+    }
+
     /// 测试内找节点（按 id，深度优先）。
-    fn find_node(p: &Placed, id: u32) -> Option<&Placed> {
-        if p.id == id {
+    fn find_node(p: &Placed, id: u32) -> Option<&Placed> {        if p.id == id {
             return Some(p);
         }
         p.children.iter().find_map(|c| find_node(c, id))
@@ -3133,8 +3377,7 @@ mod tests {
     /// 上下各一个 head_gap；非正常态不画；不参与点击命中。
     /// 同时守住静态容量：240×300 的默认样张（3 组 4 条）最后一条不越过底部内边距。
     #[test]
-    fn normal_state_divider_between_header_and_first_group() {
-        let t = Tokens::notify(240.0, 300.0);
+    fn normal_state_divider_between_header_and_first_group() {        let t = Tokens::notify(240.0, 300.0);
         let snap = snap_of(sample_four());
         let motion = Motion::new();
         let now = Instant::now();
@@ -3226,6 +3469,218 @@ mod tests {
         );
     }
 
+    /// 2026-11-29 用户「通知和下面的线、线和下面的消息都再松一点」：
+    /// Dock 面板（360×460）抬头分割线上下留白 3→6px，桌面卡（240×300 以内）保持不变。
+    #[test]
+    fn panel_divider_gaps_are_roomier_than_card() {
+        let card = Tokens::notify(240.0, 300.0);
+        let panel = Tokens::notify(360.0, 460.0);
+        assert!(
+            (card.head_gap - 0.1875 * card.r).abs() < 0.01,
+            "桌面卡留白不该动：{}",
+            card.head_gap
+        );
+        assert!(
+            panel.head_gap >= card.head_gap + 2.0,
+            "面板留白没放宽：card={} panel={}",
+            card.head_gap,
+            panel.head_gap
+        );
+
+        // 面板上的实际排布：抬头 → 线、线 → 首组头，各一个 head_gap（6px）
+        let snap = snap_of(sample_four());
+        let motion = Motion::new();
+        let now = Instant::now();
+        let node = tree_hook(&panel, Some(&snap), Options::default(), &motion, now);
+        let pl = layout_of(&node, &panel);
+        let header = find_rect(&pl, 9000).expect("抬头行");
+        let divider = find_rect(&pl, ID_DIVIDER).expect("分割线");
+        let first_group = find_rect(&pl, id_group(0)).expect("首组头");
+        let above = divider.y - (header.y + header.h);
+        let below = first_group.y - (divider.y + divider.h);
+        assert!(
+            (above - panel.head_gap).abs() < 0.01 && (below - panel.head_gap).abs() < 0.01,
+            "面板分割线上下应各 {}px，实际 上 {above} / 下 {below}",
+            panel.head_gap
+        );
+        assert!(above >= 5.5 && below >= 5.5, "上下留白仍不足 6px");
+    }
+
+    /// 配额分配：折叠时每组最多 `per_app` 条；展开的组在预算内优先吃满整组。
+    #[test]
+    fn take_rows_prefers_expanded_group() {
+        let keys = vec!["aumid:paint".to_string(), "aumid:calc".to_string()];
+        let counts = vec![4usize, 1];
+        // 折叠：画图 2 条（per_app=2）+ 计算器 1 条
+        let collapsed = take_rows(&counts, &keys, ALL_ROWS, 2, &empty_expanded());
+        assert_eq!(collapsed, vec![2, 1]);
+        // 展开画图：整组 4 条都进来
+        let mut ex = HashSet::new();
+        ex.insert("aumid:paint".to_string());
+        let opened = take_rows(&counts, &keys, ALL_ROWS, 2, &ex);
+        assert_eq!(opened, vec![4, 1]);
+        // 预算不够时展开组按顺序先吃（不把别的组饿死到 0 条）
+        let counts = vec![20usize, 5];
+        let tight = take_rows(&counts, &keys, 10, 2, &ex);
+        assert_eq!(tight.len(), 2);
+        assert!(tight[0] > 1 && tight[1] >= 1, "展开组优先但别组保底 1 条：{tight:?}");
+        assert_eq!(tight[0] + tight[1], 10, "预算应吃满：{tight:?}");
+    }
+
+    /// 一个应用多条消息：折叠时组尾出现「展开全部 N 条」，点开后整组展开且那行变「收起」。
+    #[test]
+    fn expand_single_app_messages() {
+        let t = Tokens::notify(360.0, 460.0);
+        let opts = Options::default(); // per_app = 2
+        let items = vec![
+            item(4, "画图", "paint", 4000, true),
+            item(3, "画图", "paint", 3000, false),
+            item(2, "画图", "paint", 2000, false),
+            item(1, "画图", "paint", 1000, false),
+            item(0, "计算器", "calc", 500, false),
+        ];
+        let snap = snap_of(items);
+        let mut motion = Motion::new();
+        let now = Instant::now();
+        motion.observe(Some(&snap), CardState::Normal, now);
+        let key = "aumid:paint".to_string();
+
+        // ── 折叠态：画图只显示 2 条，组尾一行「展开全部 4 条」──
+        let node = tree_hook(&t, Some(&snap), opts, &motion, now);
+        let pl = layout_of(&node, &t);
+        let toggle = find_rect(&pl, id_toggle(0)).expect("多消息组尾应有展开行");
+        assert_eq!(count_rows(&pl, 0), 2, "折叠时画图只显示 2 条");
+        assert_eq!(
+            find_node(&pl, id_toggle(0) + 1).and_then(|n| n.text()).map(|s| s.s.clone()),
+            Some("展开全部 4 条".to_string())
+        );
+        // 展开行在最后一条之下、下一组之上
+        let last_row = find_rect(&pl, id_item(0, 1)).expect("第 2 条");
+        let next_group = find_rect(&pl, id_group(1)).expect("计算器组头");
+        assert!(
+            toggle.y + toggle.h <= next_group.y + 0.01,
+            "展开行压到下一组：toggle {toggle:?} next_group {next_group:?}"
+        );
+        assert!(toggle.y >= last_row.y + last_row.h - 0.01, "展开行不在消息下方");
+        assert!(
+            (toggle.h - t.toggle_h).abs() < 0.01,
+            "展开行高应为 toggle_h={}：{}",
+            t.toggle_h,
+            toggle.h
+        );
+        // 左缘对齐到正文列（行本身是整宽命中区，文字才是对齐的对象）
+        let body = find_rect(&pl, id_item(0, 0) + 2).expect("正文列");
+        let label_rect = find_rect(&pl, id_toggle(0) + 1).expect("展开行文字");
+        assert!(
+            (label_rect.x - body.x).abs() < 0.51,
+            "展开行左缘应对齐正文列 {}，实际 {}",
+            body.x,
+            label_rect.x
+        );
+        assert!(
+            (toggle.w - (t.w - t.pad_l - t.pad_r)).abs() < 0.01,
+            "展开行应是整宽命中区：{}",
+            toggle.w
+        );
+        // 内容高包含展开行：名义高必须盖住实际排布（否则滚动到底会切掉最后一行），
+        // 且差值只允许是历史遗留的「组头量高比标称少 4px/组」那点余量。
+        let vp = find_rect(&pl, ID_VIEWPORT).expect("视口");
+        let h_collapsed = content_height(&t, Some(&snap), opts, &empty_expanded());
+        let actual = content_bottom(&pl) - vp.y;
+        assert!(
+            h_collapsed + 0.01 >= actual,
+            "内容高算漏了：content={h_collapsed} 实际={actual}"
+        );
+        assert!(
+            h_collapsed - actual <= 8.0,
+            "内容高多算太多：content={h_collapsed} 实际={actual}"
+        );
+        // 展开行确实计进了内容高：同组只留 2 条（不出现展开行）时正好少 item_gap + toggle_h
+        let two = snap_of(vec![
+            item(4, "画图", "paint", 4000, true),
+            item(3, "画图", "paint", 3000, false),
+            item(0, "计算器", "calc", 500, false),
+        ]);
+        let h_two = content_height(&t, Some(&two), opts, &empty_expanded());
+        assert!(
+            (h_collapsed - h_two - (t.item_gap + t.toggle_h)).abs() < 0.01,
+            "展开行没进内容高：{h_collapsed} vs {h_two}"
+        );
+        // 折叠 → 展开：内容高正好多出 2 行（item_h + item_gap 各两个）
+        let mut ex = HashSet::new();
+        ex.insert(key.clone());
+        let h_expanded = content_height(&t, Some(&snap), opts, &ex);
+        assert!(
+            (h_expanded - h_collapsed - 2.0 * (t.item_h + t.item_gap)).abs() < 0.01,
+            "展开后应多出 2 行高：{h_collapsed} -> {h_expanded}"
+        );
+
+        // 点击展开行：命中是 ToggleGroup，键是这组的 key
+        let mut m = Fake;
+        assert_eq!(
+            hit_at(
+                &mut m,
+                &t,
+                Some(&snap),
+                opts,
+                &motion,
+                toggle.x + toggle.w / 2.0,
+                toggle.y + toggle.h / 2.0
+            ),
+            Some(Hit::ToggleGroup { key: key.clone() })
+        );
+
+        // ── 展开态：4 条全出现，那行变「收起」──
+        assert!(motion.toggle_group(&key, &snap.items, opts.per_app, now));
+        // 刚点下那一帧：新进来的两条是从 0 高开始长的（不是瞬现）
+        let pl0 = layout_of(&tree_hook(&t, Some(&snap), opts, &motion, now), &t);
+        let fresh = find_rect(&pl0, id_item(0, 2)).expect("新展开的第 3 条");
+        assert!(fresh.h < 1.0, "新展开的行应从头长出来，实际高 {}", fresh.h);
+
+        let later = now + Duration::from_millis(400);
+        let node = tree_hook(&t, Some(&snap), opts, &motion, later);
+        let pl = layout_of(&node, &t);
+        assert_eq!(count_rows(&pl, 0), 4, "展开后画图应显示全部 4 条");
+        assert_eq!(
+            find_node(&pl, id_toggle(0) + 1).and_then(|n| n.text()).map(|s| s.s.clone()),
+            Some("收起".to_string())
+        );
+        // 展开后内容高与实际排布一致（差值是历史遗留的组头量高余量，≤4px/组）
+        let vp2 = find_rect(&pl, ID_VIEWPORT).expect("视口");
+        let actual2 = content_bottom(&pl) - vp2.y;
+        assert!(
+            h_expanded + 0.01 >= actual2 && h_expanded - actual2 <= 8.0,
+            "展开后内容高对不上：{h_expanded} vs {actual2}"
+        );
+
+        // ── 再点一次：收回折叠态，被折掉的行由 adopt_squeezed 认领成塌缩 ──
+        assert!(!motion.toggle_group(&key, &snap.items, opts.per_app, later));
+        let node = tree_hook(&t, Some(&snap), opts, &motion, later);
+        let pl = layout_of(&node, &t);
+        assert_eq!(count_rows(&pl, 0), 2, "收起后回到 2 条");
+        assert_eq!(
+            find_node(&pl, id_toggle(0) + 1).and_then(|n| n.text()).map(|s| s.s.clone()),
+            Some("展开全部 4 条".to_string())
+        );
+    }
+
+    /// 展开只是多显示条目，不改组头/图标/时间；不需要展开的组（≤per_app 条）没有展开行。
+    #[test]
+    fn expand_row_only_for_overflowing_groups() {
+        let t = Tokens::notify(360.0, 460.0);
+        let snap = snap_of(sample_four()); // 微信 2 / 邮件 1 / QQ 1，per_app=2 → 谁都不溢出
+        let motion = Motion::new();
+        let now = Instant::now();
+        let node = tree_hook(&t, Some(&snap), Options::default(), &motion, now);
+        let pl = layout_of(&node, &t);
+        for gi in 0..3 {
+            assert!(
+                find_rect(&pl, id_toggle(gi)).is_none(),
+                "第 {gi} 组没被折掉的条目，不该画展开行"
+            );
+        }
+    }
+
     /// 默认样张（3 组 4 条，240×300）静止态必须和旧版逐像素同布局：
     /// 视口 y / 高、组/行坐标全部按旧实现钉死；同时验证视口节点与内容高度关系。
     /// 内容 250 ≤ 视口 252 → 不溢出、不画滚动条。
@@ -3256,7 +3711,7 @@ mod tests {
         );
 
         // 视口内只有 groups_col，显式高度 = 内容高（名义 item_h / group_gh）
-        let content_h = content_height(&t, Some(&snap), Options::default());
+        let content_h = content_height(&t, Some(&snap), Options::default(), &empty_expanded());
         assert!(
             (content_h - 250.0).abs() < 0.01,
             "4 条内容高应=2×106+2×65+2×7=250，实际 {content_h}"
@@ -3347,7 +3802,7 @@ mod tests {
 
         // 溢出样张：所有行都排进视口，超出视口的部分靠 paint 的矩形 clip 收掉
         let many = snap_of(many_items());
-        let content_many = content_height(&t, Some(&many), Options::default());
+        let content_many = content_height(&t, Some(&many), Options::default(), &empty_expanded());
         let max_many = max_scroll_px(&t, Some(&many), Options::default(), &motion);
         assert!(
             (max_many - (content_many - viewport_height(&t))).abs() < 0.01 && max_many > 0.0,
@@ -3458,7 +3913,7 @@ mod tests {
         let max = max_scroll_px(&t, Some(&snap), opts, &motion);
         assert!(max > 0.0, "溢出样张应有可滚动距离");
         assert!(
-            (max - (content_height(&t, Some(&snap), opts) - viewport_height(&t))).abs() < 0.01
+            (max - (content_height(&t, Some(&snap), opts, &empty_expanded()) - viewport_height(&t))).abs() < 0.01
         );
         assert!((wheel_step_px(&t) - 76.0).abs() < 0.01, "一格 = 2 行 = 76px");
 

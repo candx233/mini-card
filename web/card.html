@@ -412,7 +412,10 @@
     color: var(--fg); text-align: center;
   }
   .pmc-acts { display: flex; gap: 0.375rem; width: 100%; }
-  .pomo-body:not([data-mode="set"]) .pmc-acts { margin-top: 0.375rem; }   /* 进度条→按钮 拉开一档 */
+  /* 2026-11-29 用户「小条位置没有在数字和下面按钮的正中间」：1× 实测条上方墨迹 4 / 下方 8，
+     条上边距 +2、按钮行上边距 6→4（合计仍是 6，按钮行 y 不动），两侧墨迹各 6px */
+  .pomo-body:not([data-mode="set"]) .pomo-track { margin-top: 0.125rem; }
+  .pomo-body:not([data-mode="set"]) .pmc-acts { margin-top: 0.25rem; }   /* 进度条→按钮 拉开一档 */
   .pmc-acts .pm-btn { flex: 1; height: 1.5625rem; }
   .pomo-track { flex: 0 0 auto; min-width: 0; display: flex; flex-direction: column; gap: 0.3125rem; }
   /* 2026-10-08 用户「不够清晰 / 字体不统一」：中文改回正文族（mono 栈对中文只是回落）、12px 与按钮对齐、去掉字距 */
@@ -456,7 +459,12 @@
      · .pm-btn 的 0.1rem 沿用 2026-10-08 实机复标档（按钮字 +0.5→−0.3，抵下方 0.8px 投影的视觉重量）。
      选择器必须带 .pomo-body 前缀：上面那条 button 的 padding 简写特异性 (0,1,1) 比这些 (0,2,0) 低不了多少，别减前缀。 */
   .pomo-body .pm-flank { padding: 0 0 0.15rem; }
-  .pomo-body .pm-btn { padding-bottom: 0.1rem; }
+  /* 2026-11-29 按钮里的汉字换成图标（用户「跟音乐卡一样的继续和暂停标志」）：
+     图标盒 24×24（与 native btn_ic = 1.5rem 同值），描边 2.2 与音乐卡按钮一致；
+     原来给汉字补的 0.1rem 下移一并撤掉（网格居中就是图标的视觉居中）。
+     二改（用户「开始这个三角形也太小」）：18 → 24，▶ 路径另按 1.15 放大过。 */
+  .pomo-body .pm-btn { padding: 0; }
+  .pm-btn svg { width: 1.5rem; height: 1.5rem; display: block; }
 
   /* ─── 音乐卡（OD 卡片稿 卡 7：240×120 · Windows SMTC） ───
      封面 = Rust 缓存 dataURL（换曲才重读）；无封面回退音符图标；按键左对齐与歌名同左缘（稿 v2 定案）。
@@ -475,19 +483,21 @@
   .mc-cover svg { width: 1.75rem; height: 1.75rem; color: color-mix(in oklch, var(--fg) 80%, transparent); }
   .mc-col { flex: 1; min-width: 0; align-self: stretch; display: flex; flex-direction: column; justify-content: center; }
   /* 右列纵向节奏 = 方案 D（2026-10-09 用户从 A/B/C/D 四案中选定）：
-     三块（歌手块/小条/按钮）收紧居中，小条上下各 8px；代价 = 首尾各内收 ~6px、不再与封面上下沿严格贴齐 */
-  .mc-meta { display: flex; flex-direction: column; gap: 0.3125rem; min-width: 0; margin-bottom: 0.4375rem; }
-    /* 2026-10-09 用户「歌手的显示位置要在上下两个元素的居中」：上距 2→5、下距 8→7（含半行距后上下墨迹间距≈等距） */
+     三块（歌手块/小条/按钮）收紧居中；2026-11-29 去掉右侧时间后，条下 10.5px、上 9.5px
+     （时间行盒让出的 5px 匀回两条外边距，歌名块/按钮的 y 一像素不动） */
+  .mc-meta { display: flex; flex-direction: column; gap: 0.3125rem; min-width: 0; margin-bottom: 0.59375rem; }
+    /* 2026-10-09 用户「歌手的显示位置要在上下两个元素的居中」：上距 2→5、下距 8→7（含半行距后上下墨迹间距≈等距）
+       2026-11-29 去时间：0.4375 → 0.59375rem（7→9.5px），与 .mc-prog 的 10.5px 一起补掉 10px 行盒 */
   .mc-title { font-size: 1rem; font-weight: 600; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .mc-artist { font-size: 0.875rem; line-height: 1.25; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     /* 2026-11-26 用户「歌手两个字可以稍微大一点，笔画不是很清晰」：0.8125 → 0.875rem（13→14 活卡 px）。
        行盒同比 16.25→17.5；歌名块 41.25→42.5，右列三块 96.25→97.5 < 100，仍居中不溢出。 */
   /* 长歌名/歌手：溢出时来回滚动 v2（JS 驱动 translate3d；.mc-slide = 内层滑块） */
   .mc-title .mc-slide, .mc-artist .mc-slide { display: inline-block; white-space: nowrap; will-change: transform; }
-  .mc-prog { display: flex; align-items: center; gap: 0.375rem; margin-bottom: 0.5rem; }
+  /* 2026-11-29 用户「音乐卡你直接把时间去掉」：进度条吃满整列 110px，右端时间位删掉 */
+  .mc-prog { display: flex; align-items: center; margin-bottom: 0.65625rem; }
   .mc-prog .bar { flex: 1; height: 0.3125rem; }
   .mc-prog .bar > i { background: var(--accent); transition: width 0.25s linear; }   /* 进度=强调色；0.25s 线性 → 200ms 外推走表连成丝滑（2026-10-09） */
-  .mc-time { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 0.625rem; line-height: 1; color: var(--muted); white-space: nowrap; }   /* tnum @2026-10-10 MiSans（分:秒逐秒更新，宽度稳定） */
   .mc-acts { display: flex; justify-content: flex-start; gap: 0.25rem; }   /* 2026-10-09 三轮：键 34×30 后 3×34+2×4=110 正好满列宽 */
   .mc-btn {
     width: 2.125rem; height: 1.875rem; border-radius: 0.5rem; display: grid; place-items: center;
@@ -1236,7 +1246,10 @@
       return '<div class="w-day"><span class="d">' + esc(d.label) + '</span>' + svgIc(wmoIcon(d.code)) +
         '<span class="t"><span class="hi">' + hi + '</span><span class="sep">/</span><span class="lo">' + lo + '</span></span></div>';
     }).join('');
-    var air = c.air ? '空气质量 ' + esc(c.air) : '空气质量 --';
+    // 2026-11-29 用户「天气卡的空气质量换成空气良+数值」：不再写「空气质量」，改成
+    // 「空气{等级} {AQI}」；AQI 没取到（-1 / 缺字段）时只留等级，等级也没有才给 --
+    var aq = (isFinite(c.aqi) && c.aqi >= 0) ? ' ' + Math.round(c.aqi) : '';
+    var air = c.air ? '空气' + esc(c.air) + aq : '空气 --';
     var hum = c.humidity >= 0 ? '湿度 ' + c.humidity + '%' : '湿度 --';
     return '<div class="card-body w-stack' + (curState === 'error' ? ' dim' : '') + '">' +
       '<div class="w-top"><div>' +
@@ -1386,6 +1399,28 @@
     return Math.min(100, Math.max(0, (total - remain) / total * 100));   // 宽度用一位小数，长时长的进度条才看得出在动
   }
   function pomoPhase(mode) { return mode === 'set' ? '准备专注' : mode === 'paused' ? '已暂停' : (mode === 'done' ? '本轮完成' : '专注中'); }
+  /* 按钮图标（2026-11-29 用户「把按钮里面的中文汉字换成跟音乐卡一样的继续和暂停标志」）：
+     ▶ 是音乐卡那条路径按 1.15 绕 (12,12) 放大过的版本（二改：用户「三角形太小」）；
+     ⏸ 沿用音乐卡原路径再放大 1.1；↺（重设）= 300° 圆弧 + **实心圆角三角头**
+     （三改：用户「左右分叉角度应该一致」—— 描边 V 的内侧那一笔会被圆环描边吃掉，
+     实心等腰三角 + Q 收角后两侧天然对称；fill 段在 stroke 之后画，盖住圆弧端帽）；
+     ←（回到设定）。viewBox 24、圆头描边 2.2，与 native pomo::icon 逐字同源。 */
+  var PM_PATHS = {
+    play:  { d: 'M13.04 7.17Q8.55 4.41 8.55 9.70L8.55 14.30Q8.55 19.59 13.04 16.83L16.60 14.76Q21.09 12.00 16.60 9.24L13.04 7.17Z' },
+    pause: { d: 'M8.92 5.84v12.32M15.08 5.84v12.32' },
+    reset: {
+      d: 'M11.39 5.03A7 7 0 1 0 18.49 9.38',
+      fill: 'M20.35 9.71Q21.23 9.35 20.45 8.81L17.92 7.07Q17.42 6.74 17.30 7.32L16.69 10.33Q16.50 11.26 17.38 10.90Z'
+    },
+    back:  { d: 'M19.2 12H4.8M11.8 19l-7-7 7-7' }
+  };
+  function pomoIcon(name) {
+    var ic = PM_PATHS[name];
+    var out = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" ' +
+      'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + ic.d + '"/>';
+    if (ic.fill) out += '<path d="' + ic.fill + '" fill="currentColor" stroke="none"/>';
+    return out + '</svg>';
+  }
   function renderPomo() {
     var mode = pomoMode();
     var remain = mode === 'done' ? 0 : (mode === 'set' ? pomoTotal() : pomoRemain());
@@ -1400,10 +1435,10 @@
       '<div class="pm-time num roll" data-t="' + mmss(remain) + '" aria-label="' + mmss(remain) + '">' + rollDigitsHtml(mmss(remain)) + '</div>' +
       '<div class="pomo-track"><div class="bar" role="img" aria-label="专注进度 ' + Math.round(pct) + '%"><i class="pm-fill" style="width:' + pct.toFixed(1) + '%"></i></div></div>' +
       '<div class="pmc-acts">' +
-        '<button type="button" class="pm-btn primary pm-start" data-act="start">开始</button>' +
-        '<button type="button" class="pm-btn primary pm-pause" data-act="toggle">' + (mode === 'paused' ? '继续' : '暂停') + '</button>' +
-        '<button type="button" class="pm-btn ghost pm-reset" data-act="reset">重设</button>' +
-        '<button type="button" class="pm-btn primary pm-again" data-act="again">回到设定</button>' +
+        '<button type="button" class="pm-btn primary pm-start" data-act="start" aria-label="开始">' + pomoIcon('play') + '</button>' +
+        '<button type="button" class="pm-btn primary pm-pause" data-act="toggle" aria-label="' + (mode === 'paused' ? '继续' : '暂停') + '">' + pomoIcon(mode === 'paused' ? 'play' : 'pause') + '</button>' +
+        '<button type="button" class="pm-btn ghost pm-reset" data-act="reset" aria-label="重设">' + pomoIcon('reset') + '</button>' +
+        '<button type="button" class="pm-btn primary pm-again" data-act="again" aria-label="回到设定">' + pomoIcon('back') + '</button>' +
       '</div>' +
     '</div>';
   }
@@ -1494,8 +1529,6 @@
     if (dur > 0) pos = Math.min(pos, dur);
     var pct = dur > 0 ? Math.min(100, Math.max(0, pos / dur * 100)) : 0;
     var playing = m.status === 'playing';
-    var tsec = Math.floor(pos / 1000);
-    var posTxt = ('0' + Math.floor(tsec / 60)).slice(-2) + ':' + ('0' + (tsec % 60)).slice(-2);
     return '<div class="card-body mc-body">' +
       '<div class="mc-cover" aria-hidden="true">' + NOTE_SVG + '<div class="mc-art"></div></div>' +
       '<div class="mc-col">' +
@@ -1505,7 +1538,6 @@
         '</div>' +
         '<div class="mc-prog">' +
           '<div class="bar" role="img" aria-label="播放进度 ' + Math.round(pct) + '%"><i style="width:' + pct.toFixed(1) + '%"></i></div>' +
-          '<span class="mc-time">' + posTxt + '</span>' +
         '</div>' +
         '<div class="mc-acts">' +
           '<button type="button" class="mc-btn" data-act="previous" aria-label="上一首">' + I_PREV + '</button>' +
@@ -1516,7 +1548,7 @@
           '</div>';
           }
           // 无会话时的示例样张（2026-10-09 用户定稿：只要字面上的「歌名/歌手」占位 + 空着的进度条，
-          // 不出现假数据；时间位保留 0:00 与真播版式完全一致）
+          // 不出现假数据；2026-11-29 去掉时间后版式与真播完全一致）
           function renderMusicDemo() {
             return '<div class="card-body mc-body">' +
               '<div class="mc-cover" aria-hidden="true">' + NOTE_SVG + '<div class="mc-art"></div></div>' +
@@ -1527,7 +1559,6 @@
                 '</div>' +
                 '<div class="mc-prog">' +
                   '<div class="bar" role="img" aria-label="播放进度 0%"><i style="width:0%"></i></div>' +
-                  '<span class="mc-time">0:00</span>' +
                 '</div>' +
                 '<div class="mc-acts">' +
                   '<button type="button" class="mc-btn" data-act="previous" aria-label="上一首">' + I_PREV + '</button>' +
@@ -1592,9 +1623,6 @@
     if (dur > 0) pos = Math.min(pos, dur);
     var pct = dur > 0 ? Math.min(100, Math.max(0, pos / dur * 100)) : 0;
     var fi = bodyEl.querySelector('.mc-prog .bar > i'); if (fi) fi.style.width = pct.toFixed(1) + '%';
-    var ts = Math.floor(pos / 1000);
-    var tt = bodyEl.querySelector('.mc-time');
-    if (tt) tt.textContent = ('0' + Math.floor(ts / 60)).slice(-2) + ':' + ('0' + (ts % 60)).slice(-2);
     var playing = m.status === 'playing';
     var btn = bodyEl.querySelector('.mc-btn[data-act="toggle"]');
     if (btn && btn.dataset.icon !== (playing ? 'pause' : 'play')) {
@@ -2288,8 +2316,9 @@
           .catch(function () {});
       }
 
-      // 进度/时间 200ms 走表：Rust 推送带 LastUpdatedTime 补偿 → 基准≈推送时刻真实进度，
+      // 进度 200ms 走表：Rust 推送带 LastUpdatedTime 补偿 → 基准≈推送时刻真实进度，
       // 推送间隔内按本地时钟外推（2026-10-09 用户「条和播放时间都比声音慢一秒」）。
+      // 2026-11-29 去掉时间后只走条宽，不再写 .mc-time。
       setInterval(function () {
         if (kind !== 'Music' || curState !== 'normal' || !mBase || !mBase.playing || !(mBase.dur > 0)) return;
         var cur = mBase.pos + (performance.now() - mBase.at);
@@ -2298,12 +2327,6 @@
         if (fi) {
           var w = cur / mBase.dur * 100;
           fi.style.width = (w > 100 ? 100 : w).toFixed(1) + '%';
-        }
-        var tt = bodyEl.querySelector('.mc-time');
-        if (tt) {
-          var ts = Math.floor(cur / 1000);
-          var txt = ('0' + Math.floor(ts / 60)).slice(-2) + ':' + ('0' + (ts % 60)).slice(-2);
-          if (tt.textContent !== txt) tt.textContent = txt;
         }
       }, 200);
     }

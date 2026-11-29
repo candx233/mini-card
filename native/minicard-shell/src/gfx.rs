@@ -277,6 +277,28 @@ impl Gfx {
         }
     }
 
+    /// 在**基础变换（超采样 `scale`）之上**叠一层「绕 `anchor` 缩放 `k`、旋转 `deg` 度、
+    /// 再平移 `d`」。用于面板弹入 / ticker 探头 / 铃铛按下这类**只变换绘制内容**的动效：
+    /// 窗口、swapchain、玻璃切片都不动，所以不会闪、不用重建合成。
+    ///
+    /// 坐标系约定与 D2D 一致（行向量）：`p' = p · M`。
+    /// 终态 `(1.0, 0.0, (0,0))` 与基础变换逐位等价（由 `anim_matrix` 保证）。
+    pub fn set_anim_transform(&self, anchor: (f32, f32), k: f32, deg: f32, d: (f32, f32)) {
+        let m = anim_matrix(anchor, k, deg, d, self.scale);
+        unsafe { self.d2d.SetTransform(&m) };
+    }
+
+    /// 把变换恢复成基础变换（`begin()` 里那一份）。任何「临时变换」画完必须调它，
+    /// 否则同一次 paint 里后面画的东西（描边/角标）会跟着歪。
+    pub fn reset_transform(&self) {
+        let m = if self.scale != 1.0 {
+            Matrix3x2 { M11: self.scale, M22: self.scale, ..Default::default() }
+        } else {
+            Matrix3x2::identity()
+        };
+        unsafe { self.d2d.SetTransform(&m) };
+    }
+
     pub fn end(&self) -> Result<()> {
         unsafe {
             let t0 = std::time::Instant::now();
@@ -336,7 +358,11 @@ impl Gfx {
             }
             self.ctx11.Unmap(&staging, 0);
             std::fs::write(path, &out)?;
-            std::fs::write(path.with_extension("txt"), format!("{w}x{h}"))?;
+            // 尺寸 + 进程内相对时刻（ms）：逐帧动效取证要能对上真实时长，
+            // 不能拿「第几帧 / 60」冒充时间（读回本身会让帧间隔变长）。
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let ms = T0.get_or_init(std::time::Instant::now).elapsed().as_millis();
+            std::fs::write(path.with_extension("txt"), format!("{w}x{h} {ms}"))?;
             Ok(())
         }
     }
@@ -493,5 +519,92 @@ impl Gfx {
     #[allow(dead_code)]
     pub fn target_bitmap(&self) -> &ID2D1Bitmap1 {
         &self.target
+    }
+}
+
+/// 动效变换矩阵（纯函数，便于单测）：`p' = anchor + k·R(deg)·(p − anchor) + d`，
+/// 再乘上超采样倍率 `ss`（与基础变换同一口径）。
+///
+/// D2D 的行向量约定：`x' = x·M11 + y·M21 + M31`，`y' = x·M12 + y·M22 + M32`。
+/// `k=1, deg=0, d=(0,0)` 时退化成 `M11=M22=ss` —— 与 `begin()` 里那份逐位一致。
+pub fn anim_matrix(
+    anchor: (f32, f32),
+    k: f32,
+    deg: f32,
+    d: (f32, f32),
+    ss: f32,
+) -> Matrix3x2 {
+    let rad = deg.to_radians();
+    let (sin, cos) = (rad.sin(), rad.cos());
+    let a = k * ss;
+    Matrix3x2 {
+        M11: a * cos,
+        M12: a * sin,
+        M21: -a * sin,
+        M22: a * cos,
+        M31: ss * (anchor.0 * (1.0 - k * cos) + anchor.1 * k * sin + d.0),
+        M32: ss * (anchor.1 * (1.0 - k * cos) - anchor.0 * k * sin + d.1),
+    }
+}
+
+/// 把点按矩阵变换一次（单测与离线复核用，和 D2D 同一个公式）
+pub fn transform_point(m: &Matrix3x2, p: (f32, f32)) -> (f32, f32) {
+    (
+        p.0 * m.M11 + p.1 * m.M21 + m.M31,
+        p.0 * m.M12 + p.1 * m.M22 + m.M32,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    /// 终态必须和基础变换逐位等价：否则静止帧会整体错位。
+    #[test]
+    fn 恒等变换与基础变换一致() {
+        let m = anim_matrix((100.0, 200.0), 1.0, 0.0, (0.0, 0.0), 2.0);
+        assert!(close(m.M11, 2.0) && close(m.M22, 2.0));
+        assert!(close(m.M12, 0.0) && close(m.M21, 0.0));
+        assert!(close(m.M31, 0.0) && close(m.M32, 0.0));
+        let p = transform_point(&m, (123.0, 47.0));
+        assert!(close(p.0, 246.0) && close(p.1, 94.0), "{p:?}");
+    }
+
+    /// 锚点是不动点：面板弹入/铃铛摆动都要求「越贴锚点位移越小」。
+    #[test]
+    fn 锚点在任何缩放与旋转下都不动() {
+        for (k, deg) in [(0.8, 0.0), (0.55, 0.0), (1.07, 0.0), (0.9, 7.0), (1.0, -9.0)] {
+            let anchor = (312.0, 460.0);
+            let m = anim_matrix(anchor, k, deg, (0.0, 0.0), 2.0);
+            let p = transform_point(&m, anchor);
+            // 锚点在逻辑坐标里被 ss 放大成设备坐标
+            assert!(close(p.0, anchor.0 * 2.0), "k={k} deg={deg} x={}", p.0);
+            assert!(close(p.1, anchor.1 * 2.0), "k={k} deg={deg} y={}", p.1);
+        }
+    }
+
+    /// 0.8 倍 + 底右角锚点：面板左上角往里缩（内容缩小，右下角不动）。
+    #[test]
+    fn 缩小后左上角向锚点收拢() {
+        let (w, h) = (360.0, 460.0);
+        let m = anim_matrix((w - 6.0, h), 0.8, 0.0, (0.0, 0.0), 1.0);
+        let tl = transform_point(&m, (0.0, 0.0));
+        let br = transform_point(&m, (w, h));
+        assert!(tl.0 > 60.0 && tl.1 > 70.0, "左上角应内收：{tl:?}");
+        assert!(close(br.1, h), "底边留在原位：{br:?}");
+        assert!(br.0 < w, "右缘略内收（锚点内缩 6px）：{br:?}");
+    }
+
+    /// 平移是加在缩放之后（逻辑 px），不受 k 影响
+    #[test]
+    fn 平移按逻辑像素叠加() {
+        let m = anim_matrix((50.0, 50.0), 0.5, 0.0, (3.0, -4.0), 2.0);
+        let p = transform_point(&m, (50.0, 50.0));
+        assert!(close(p.0, 50.0 * 2.0 + 3.0 * 2.0), "{p:?}");
+        assert!(close(p.1, 50.0 * 2.0 - 4.0 * 2.0), "{p:?}");
     }
 }

@@ -52,6 +52,11 @@ pub struct DayOut {
     pub lo: f64,
 }
 
+/// 老缓存里没有 `aqi` 字段：默认 -1（= 没取到），别把缺字段读成 0（AQI 0 = 优）
+fn minus_one() -> f64 {
+    -1.0
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WeatherSnap {
     pub city: String,
@@ -64,6 +69,9 @@ pub struct WeatherSnap {
     pub pm25: f64,
     /// 空气质量等级中文（优/良/轻度污染…），空 = 没取到
     pub air: String,
+    /// 空气质量指数 AQI（中国天气网直给；走 PM2.5 兜底时按 HJ633 反算）。-1 = 没取到
+    #[serde(default = "minus_one")]
+    pub aqi: f64,
     /// 当前天气中文（晴/多云/阴…）
     pub text: String,
     pub humidity: i64,
@@ -155,6 +163,36 @@ pub fn aqi_text(aqi: f64) -> &'static str {
     } else {
         "严重污染"
     }
+}
+
+/// PM2.5 24h 浓度 → 中国 AQI（HJ 633-2012 表1 的分段线性内插，向上取整）。
+///
+/// 只在「中国天气网没给 AQI、走了 Open-Meteo PM2.5 兜底」时才用；等级与数字必须不打架：
+/// 向上取整能保证浓度刚过档位（如 35.1）时 AQI 也刚过 50，`air_text` / `aqi_text` 同档
+/// （四舍五入会把 35.1 算成 50.1 → 显示 50 = 优，等级却是良）。
+pub fn pm25_to_aqi(pm25: f64) -> f64 {
+    // (浓度 下限, 上限, IAQI 下限, 上限)：HJ633-2012 表1 的 PM2.5 24h 档
+    const B: [(f64, f64, f64, f64); 7] = [
+        (0.0, 35.0, 0.0, 50.0),
+        (35.0, 75.0, 50.0, 100.0),
+        (75.0, 115.0, 100.0, 150.0),
+        (115.0, 150.0, 150.0, 200.0),
+        (150.0, 250.0, 200.0, 300.0),
+        (250.0, 350.0, 300.0, 400.0),
+        (350.0, 500.0, 400.0, 500.0),
+    ];
+    if !pm25.is_finite() || pm25 < 0.0 {
+        return -1.0;
+    }
+    if pm25 >= 500.0 {
+        return 500.0;
+    }
+    for (c0, c1, i0, i1) in B {
+        if pm25 <= c1 {
+            return (i0 + (i1 - i0) * (pm25 - c0) / (c1 - c0)).ceil();
+        }
+    }
+    500.0
 }
 
 /// 中国天气网中文天气现象 → WMO 码（卡片图标走 `wmoIcon(code)`，分组口径与
@@ -599,8 +637,10 @@ pub fn fetch(cfg: &crate::config::Config) -> Result<WeatherSnap, String> {
     // ④ 空气质量：中国天气网直接给 AQI；没有才去 Open-Meteo 空气接口要 PM2.5
     let mut pm25 = -1.0;
     let mut air = String::new();
+    let mut aqi = -1.0;
     if let Some(c) = cma.as_ref() {
         if c.aqi >= 0.0 {
+            aqi = c.aqi;
             air = aqi_text(c.aqi).to_owned();
         }
     }
@@ -614,6 +654,11 @@ pub fn fetch(cfg: &crate::config::Config) -> Result<WeatherSnap, String> {
         {
             pm25 = p;
             air = air_text(p).to_owned();
+            // 卡片显示的是 AQI 指数（2026-11-29 用户「空气良 + 数值」）：只有浓度时反算，
+            // 这样等级（air_text）与数字（pm25_to_aqi）永远落在同一档
+            if aqi < 0.0 {
+                aqi = pm25_to_aqi(p);
+            }
         }
     }
 
@@ -626,6 +671,7 @@ pub fn fetch(cfg: &crate::config::Config) -> Result<WeatherSnap, String> {
         humidity,
         pm25,
         air,
+        aqi,
         text,
         days,
         at: now(),
@@ -744,6 +790,43 @@ mod tests {
         assert_eq!(aqi_text(60.0), "良");
         assert_eq!(aqi_text(160.0), "中度污染");
         assert_eq!(aqi_text(-1.0), "");
+    }
+
+    /// 2026-11-29 用户「天气卡空气质量换成空气良+数值」：只有 PM2.5 时按 HJ633 表1
+    /// 反算 AQI，档位边界与 `air_text` 同值；结果与等级必须落同一档。
+    #[test]
+    fn pm25_反算aqi档位与等级一致() {
+        // 边界（含上下沿）
+        assert_eq!(pm25_to_aqi(0.0), 0.0);
+        assert_eq!(pm25_to_aqi(35.0), 50.0);
+        assert_eq!(pm25_to_aqi(75.0), 100.0);
+        assert_eq!(pm25_to_aqi(115.0), 150.0);
+        assert_eq!(pm25_to_aqi(150.0), 200.0);
+        assert_eq!(pm25_to_aqi(250.0), 300.0);
+        assert_eq!(pm25_to_aqi(350.0), 400.0);
+        assert_eq!(pm25_to_aqi(500.0), 500.0);
+        // 段内线性：35..75 的中点 55 → 75
+        assert_eq!(pm25_to_aqi(55.0), 75.0);
+        // 每个分界的等级与 AQI 等级同档（air_text 的边界值 ±0.1 不跨档）
+        for (pm, want) in [(34.9, "优"), (35.1, "良"), (74.9, "良"), (75.1, "轻度污染")] {
+            assert_eq!(air_text(pm), want, "pm={pm}");
+            assert_eq!(aqi_text(pm25_to_aqi(pm)), want, "pm={pm} 反算 AQI 跨档了");
+        }
+        // 缺数据 / 脏数据
+        assert_eq!(pm25_to_aqi(-1.0), -1.0);
+        assert_eq!(pm25_to_aqi(f64::NAN), -1.0);
+    }
+
+    /// 老缓存没有 `aqi` 字段 → -1（不能读成 0 = 优）
+    #[test]
+    fn 老缓存缺aqi读成负一() {
+        let s: WeatherSnap = serde_json::from_str(
+            r#"{"city":"杭州","lat":30.0,"lon":120.0,"temp":21.0,"code":0,"pm25":12.0,
+                "air":"良","text":"晴","humidity":40,"days":[],"at":1,"src":"manual"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.aqi, -1.0);
+        assert_eq!(s.air, "良");
     }
 
     /// 2026-11-14 实测的镜像返回（sha256 396597F8…，完整文件见

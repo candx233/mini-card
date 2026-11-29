@@ -304,6 +304,9 @@ static DOCK_ORIGIN: Mutex<Option<(i32, i32, f32)>> = Mutex::new(None);
 /// 按下但还没抬手：`(图标下标, 按下时的窗内坐标)`。超过 4px 才算拖拽（与卡片同阈值）
 static DOCK_PRESS: Mutex<Option<(usize, f32, f32)>> = Mutex::new(None);
 
+/// 铃铛正被按住（抬手/失焦即复位）：Dock 每帧据此把铃铛缩到 0.90，弹出时再弹回来
+static BELL_PRESS: AtomicBool = AtomicBool::new(false);
+
 /// 窗内坐标 → 命中图标（走最近一次绘制的几何，与画面同源）
 fn dock_hit_at(x: f32, y: f32) -> Option<usize> {
     let snap = DOCK_SNAP.lock().unwrap().clone();
@@ -344,8 +347,19 @@ struct CardWin {
     /// 未模糊壁纸切片的 1/6 降采样 —— 滑条逐帧只糊这张小图，不再重切壁纸。
     /// 原图不缓存：9 卡 × 200% DPI 的全分辨率切片要几百 MB，留小图只要几 MB。
     glass_small: Option<glass::Capture>,
+    /// Dock 面板专用：未模糊切片的 **1/2** 降采样。面板开合时要按进度连续糊
+    /// （「背景慢慢起雾」），1/6 的小图只有 0/1/2 三档半径、会一跳一跳，所以单独留一张细的。
+    /// 只有面板会填这张（小 pad、1/3 降采样 ≈ 163×196 ≈ 128KB），其余卡保持 None 省内存。
+    /// 带 pad：这张图单独切过一次，绘制时的目标矩形要用同一个 pad（见 `blur_panel_by`）。
+    glass_raw: Option<(glass::Capture, f32)>,
+    /// 上一帧玻璃实际用的模糊系数（0..1，1 = 配置的目标值）：起雾动画据此判要不要重糊
+    glass_k: f32,
+    /// 上一次重糊的时刻（起雾动画按 ~60fps 节流，不跟 200Hz 逐帧烧 CPU）
+    glass_k_at: Option<Instant>,
     /// 本卡是否是「Dock 通知面板」（不是 config 里的桌面卡）：不参与拖拽/磁吸/落盘
     panel: bool,
+    /// Dock 面板的开合动画（`None` = 没有在跑；不是面板的卡恒为 `None`）
+    panel_anim: Option<PanelAnim>,
     /// 下次重绘时刻（绝对 deadline：动画期按显示帧整步推进，静置按 refresh_ms）
     next_draw: Instant,
     /// 静置节拍（config 的 refresh_ms，钳到 200ms..60s）
@@ -390,6 +404,9 @@ struct DockWin {
     /// 进场进度 0..1 与速度（临界阻尼 τ=50ms）
     ease: f32,
     ease_v: f32,
+    /// 上一拍在往哪个目标积分（0 = 收、1 = 放）：用来识别「目标刚翻转」——
+    /// 翻转那一拍动画才刚开始，不能把之前空闲的轮询间隔当成动画步长（见下方 ease 块注释）
+    ease_to: f32,
     /// 当前窗口区域是「只有条」还是「含上方 72」
     region_open: bool,
     /// 本条最后画的那一帧的几何指纹（避免静置时重复重绘）
@@ -408,6 +425,18 @@ struct DockWin {
     badges: Vec<usize>,
     unread: usize,
     badges_at: Instant,
+    /// 铃铛：按住回缩 / 弹簧缩放 / 到达时摆动 / hover 放大
+    bell_press: bool,
+    bell_k: f32,
+    bell_k_v: f32,
+    bell_ring_t0: Option<Instant>,
+    /// 角标弹出：最近一次未读数变化的时刻 + 这次每个角标是「新出现(1)」还是「数量变了(2)」
+    badge_t0: Option<Instant>,
+    badge_kind: Vec<u8>,
+    /// 铃铛角标这次的档位（同上；0 = 没变）
+    bell_kind: u8,
+    /// 画这一帧用的每个条目角标缩放（静止时全是 1.0，不新增绘制开销）
+    badge_k: Vec<f32>,
     /// 拖拽排序：被拖条目 + 指针 x；松手后 140ms 回弹（各图标从旧槽滑到新槽）
     drag_from: Option<usize>,
     drag_x: f32,
@@ -979,6 +1008,158 @@ fn approach(cur: f32, target: f32, dt: f32, tau: f32) -> f32 {
 const NOTIFY_PANEL_W: f32 = 360.0;
 const NOTIFY_PANEL_H: f32 = 460.0;
 
+/// 面板弹入：打开 440ms、收起 260ms，曲线用**临界阻尼弹簧形状**（`k=6.5`）——
+/// 2026-11-29 试过「对称 smoothstep 620ms」和「500ms」两版，用户拍板：「换回之前的，
+/// 之前的效果好，就是点击后出现的时间可以早一点」。所以曲线与时长按旧版恢复，
+/// 只把**露脸**提前：
+/// - 第一拍把时间基对到「当下 − 1/60 s」（`PANEL_PREROLL_S`），第一帧就有进度；
+/// - 打开起点透明度 `PANEL_OPEN_ALPHA0 = 0.18`：点下去那一帧就是一层看得见的淡影
+///   （旧版这里是 0，前 40ms 几乎全透明，就是用户说的「前几帧是空白」）；
+/// - 淡入在段内 30%（约 132ms）收满，与旧版的 124ms 同档，之后只长大不加深。
+const PANEL_OPEN_S: f32 = 0.44;
+const PANEL_CLOSE_S: f32 = 0.26;
+const PANEL_POP_FROM: f32 = 0.80;
+/// 淡入用掉这一段进度的多少（打开 440ms → 约 132ms 全不透明；旧版是 124ms）。
+const PANEL_FADE_U: f32 = 0.30;
+/// 打开起点的整体透明度（0 = 从全透明淡入，旧版；0.18 = 点下去就看得见）。
+const PANEL_OPEN_ALPHA0: f32 = 0.18;
+/// 半途反转时按「还要走多远」缩短时长，最短收到标称的 35%：
+/// 反复点铃铛不会出现「只差 5% 却慢慢挪 440ms」的假慢动作。
+const PANEL_MIN_SPAN: f32 = 0.35;
+/// 首帧预跑时长：第一拍把时间基对到「当下 − 一帧」，这样**第一帧画出来就有一帧的进度**。
+/// 不对的话 `panel_show` 之后第一帧必是 u=0，等于白掉一帧。
+const PANEL_PREROLL_S: f32 = 1.0 / 60.0;
+/// 弹簧形状的刚度：越大越「快出慢落」。两端速度恒为 0，所以起步/落点都不会硬拐。
+const PANEL_SPRING_K: f32 = 6.5;
+
+/// Dock 通知面板的开合动画（只变换绘制内容：窗口/swapchain 不动，所以不闪）。
+struct PanelAnim {
+    t0: Instant,
+    /// 起点进度（0 = 完全收起，1 = 完全展开）；半途反转时从当前值接着跑
+    from: f32,
+    /// 终点：1 = 打开，0 = 收起
+    to: f32,
+    /// 时长（秒）
+    secs: f32,
+    /// 这一段起点的整体透明度：半途反转时取上一帧的值，接到新一段上（不闪、不跳）。
+    alpha_from: f32,
+    /// 时间基是否已经对到「第一帧真的画出来」那一刻（见 `panel_anim_step`）。
+    /// `panel_show` 里 ShowWindow / 置顶 / 重切玻璃都可能再压几十毫秒，
+    /// 从那一刻起算的话观众看到的动画会短一截 —— 第一拍之前把 `t0` 挪到当下。
+    anchored: bool,
+}
+
+/// 开合时长：标称时长 × 还要走的距离（下限 `PANEL_MIN_SPAN`）。
+fn panel_secs(from: f32, to: f32) -> f32 {
+    let base = if to > from { PANEL_OPEN_S } else { PANEL_CLOSE_S };
+    base * (to - from).abs().max(PANEL_MIN_SPAN)
+}
+
+/// 两端零速度的缓动：**临界阻尼弹簧响应的归一化形状**
+/// `s(u)=(1−(1+k·u)e^{−k·u})/(1−(1+k)e^{−k})`，`k=PANEL_SPRING_K`，满足
+/// `s(0)=0, s(1)=1, s'(0)=s'(1)=0`：起步轻轻起、中段一口气长出来、落点慢慢稳住。
+///
+/// 2026-11-29 中途试过对称 smoothstep（620ms / 500ms 两版，全程匀速），用户对比后
+/// 选了回来：「还是之前的效果好」—— 这版「快出后稳」的节奏就是他们要的手感。
+fn panel_spring_ease(u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    let k = PANEL_SPRING_K;
+    let denom = 1.0 - (1.0 + k) * (-k).exp();
+    (1.0 - (1.0 + k * u) * (-k * u).exp()) / denom
+}
+
+/// 进度 = 起点 → 终点，弹簧形状缓动（开合共用一条曲线，方向由 from/to 定）。
+fn panel_anim_progress(a: &PanelAnim, now: Instant) -> f32 {
+    let u = (now.duration_since(a.t0).as_secs_f32() / a.secs.max(1e-4)).clamp(0.0, 1.0);
+    a.from + (a.to - a.from) * panel_spring_ease(u)
+}
+
+/// 进度 → 缩放。只由进度决定（`p=1` 正好 1.0，静止态与旧路径逐位一致；`p=0` 是 0.80）。
+fn panel_scale(p: f32) -> f32 {
+    PANEL_POP_FROM + (1.0 - PANEL_POP_FROM) * p.clamp(0.0, 1.0)
+}
+
+/// 一段开/合的透明度：`alpha_from` 起步，`opening` 决定形状。
+///
+/// - 打开：从 `alpha_from`（正常开面板 = `PANEL_OPEN_ALPHA0` = 0.18，**点下去就看得见**）
+///   涨到 1，段内 `PANEL_FADE_U`（30%，440ms 时约 132ms）收满，之后只长大不加深；
+/// - 收起：整段线性淡出到 0（260ms 里均匀掉干净，不在最后一帧「啪」地消失）。
+///
+/// 方向由 `opening` 给，起点由 `alpha_from` 给 —— **半途反转逐帧连续**，不靠「反推透明度」。
+fn panel_alpha_seg(alpha_from: f32, opening: bool, u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    let a0 = alpha_from.clamp(0.0, 1.0);
+    if opening {
+        let k = (u / PANEL_FADE_U).clamp(0.0, 1.0);
+        a0 + (1.0 - a0) * k
+    } else {
+        a0 * (1.0 - u)
+    }
+}
+
+/// 面板这一刻的 (缩放, 透明度)。
+fn panel_pop_at(a: &PanelAnim, now: Instant) -> (f32, f32) {
+    let u = (now.duration_since(a.t0).as_secs_f32() / a.secs.max(1e-4)).clamp(0.0, 1.0);
+    (
+        panel_scale(a.from + (a.to - a.from) * panel_spring_ease(u)),
+        panel_alpha_seg(a.alpha_from, a.to >= a.from, u),
+    )
+}
+
+/// 面板这一刻的透明度（`panel_show`/`panel_hide` 反转时要把它接进新一段）。
+fn panel_alpha_now(a: &PanelAnim, now: Instant) -> f32 {
+    panel_pop_at(a, now).1
+}
+
+/// 探针用：60fps 序列第 `frame` 帧的面板弹入 `(scale, alpha)`（与 live 动画同一套数学）。
+///
+/// 带 `PANEL_PREROLL_S` 的预跑：live 的第一帧也是「已经走了一帧」的状态，探针序列要
+/// 和真机逐帧对得上，所以这里同样把第 0 帧当成 `t = 1/60`。
+pub(crate) fn panel_pop_seq(frame: u32) -> (f32, f32) {
+    let u = (((frame as f32 / 60.0) + PANEL_PREROLL_S) / PANEL_OPEN_S).clamp(0.0, 1.0);
+    (
+        panel_scale(panel_spring_ease(u)),
+        panel_alpha_seg(PANEL_OPEN_ALPHA0, true, u),
+    )
+}
+
+/// 这一拍这张卡必须画吗？面板开合动画期**必须每拍都画**，不吃遮挡闸门、也不给 Dock 让帧。
+///
+/// 2026-11-27 用户反馈「多次点击有时直接蹦出来、没有弹出动画」的两个原因：
+/// ① 点铃铛时指针就在 Dock 上 → `dock_busy` 恒真，而 200Hz 下 Dock 绘制常超 2.5ms 预算 →
+///    面板的头几帧被让掉（上一次取证没插真鼠标，所以没暴露）；
+/// ② 面板隐藏时遮挡闸门给它缓存了 `covered=true`，`cover_at` 又最多压 250ms →
+///    `panel_show` 后的头几帧被判「被盖住」跳过，等再画时进度已经跑掉一大截。
+/// 两条叠在一起，观感就是「直接出来」。
+fn panel_pop_bypass(panel: bool, animating: bool) -> bool {
+    panel && animating
+}
+
+/// 临界阻尼弹簧（无过冲）：给铃铛 hover/按下用。量程不是 0..1，所以不用 `dock::step_ease`
+/// （那条对 Dock 进场进度做了 0..1 夹取）。
+fn spring_step(x: f32, v: f32, target: f32, dt: f32, tau: f32) -> (f32, f32) {
+    let w = 1.0 / tau.max(1e-4);
+    let acc = w * w * (target - x) - 2.0 * w * v;
+    let v = v + acc * dt;
+    (x + v * dt, v)
+}
+
+/// Dock 进场这一拍的积分步长（秒）。`gap` = 上一次积分到现在的真实间隔，`step` = 显示帧长，
+/// `flipped` = 目标刚翻转（指针进 / 出条）。
+///
+/// 翻转那一拍最多按**一个显示帧**推进：静置时这个循环 50ms 才醒一次
+/// （循环末尾 `earliest = now + 50ms`），那段空转里动画一个像素都没长，把它当 `dt` 会让
+/// τ=50ms 的临界阻尼一步走完 0→1 —— 就是用户报的「鼠标一移上去，图标一帧变大」。
+/// 平时照吃真实帧间隔（掉帧就按掉帧走，不把动画拖慢）。
+fn dock_anim_dt(gap: f32, step: f32, flipped: bool) -> f32 {
+    let dt = gap.clamp(1.0 / 240.0, 0.05);
+    if flipped {
+        dt.min(step.max(1.0 / 240.0))
+    } else {
+        dt
+    }
+}
+
 /// 面板贴靠位置（逻辑 px）：右缘对齐铃铛槽右缘（条右缘 − PAD），底边离条顶 `PANEL_GAP`。
 fn dock_panel_rect(cfg: &Config, w: f32, h: f32) -> (f32, f32, f32, f32) {
     let t = minicard_cards::dock::Tokens::dock(&cfg.dock);
@@ -1097,11 +1278,16 @@ fn spawn_notify_panel(
         },
         glass: None,
         glass_small: None,
+        glass_raw: None,
+        glass_k: 1.0,
+        glass_k_at: None,
         panel: true,
+        panel_anim: None,
         next_draw: now,
         refresh: Duration::from_millis(1000),
         timing: crate::display::detect(hwnd),
-        fps: None,
+        // 面板也是卡窗口：`MC_FPS_LOG=1` 时同样采样它的动画帧间隔（量「200Hz 到底跑没跑到」用）
+        fps: FpsProbe::enabled().then(FpsProbe::new),
         cfg_idx: usize::MAX,
         dpi,
         slice_origin: (px, py),
@@ -1119,11 +1305,15 @@ fn spawn_notify_panel(
 }
 
 /// 打开面板：摆到 Dock 上方 → 重切玻璃 → 显示（不抢焦点）→ 跟随 Dock 层级。
+/// 显示后从「右下角锚点 0.80 倍 + 全透明」按两端零速度的弹簧形状长到 1.0（`PANEL_OPEN_S`），
+/// 窗口几何全程不变；第一帧真正画出来时把时间基对到当下（见 `panel_anim_step`）。
 fn panel_show(wins: &mut [CardWin], cfg: &Config, wall: &Option<glass::Wall>, blur: f32) {
     let Some(win) = wins.iter_mut().find(|w| w.panel) else { return };
-    // 面板盖在条上方，到达提醒先收掉（避免两个浮层叠着）
-    *TICKER.lock().unwrap() = None;
-    TICKER_VISIBLE.store(false, Ordering::Relaxed);
+    // 面板盖在条上方，到达提醒改成淡出（不瞬消，否则两个浮层一起「跳」一下）
+    if let Some(st) = TICKER.lock().unwrap().as_mut() {
+        st.target = 0.0;
+    }
+    let now = Instant::now();
     let (x, y, w, h) = dock_panel_rect(cfg, win.w, win.h);
     let s = win.dpi / 96.0;
     unsafe {
@@ -1138,7 +1328,50 @@ fn panel_show(wins: &mut [CardWin], cfg: &Config, wall: &Option<glass::Wall>, bl
         );
     }
     reslice(win, wall, blur);
-    win.next_draw = Instant::now();
+    // 起点进度：隐藏 = 0（第一次弹出从零长）；已在收起中途 = 当前值（接着长大，不回跳）；
+    // 已经开着 = 1（不重播动画，热载重摆位置时不闪）。
+    let visible = unsafe { IsWindowVisible(win.hwnd).as_bool() };
+    // 起点透明度同理：隐藏 = `PANEL_OPEN_ALPHA0`（点下去就看得见，不是从全透明慢慢淡）、
+    // 正在跑上一段 = 上一段此刻的值、静止开着 = 1
+    let (cur, alpha_from) = if !visible {
+        (0.0, PANEL_OPEN_ALPHA0)
+    } else {
+        match win.panel_anim.as_ref() {
+            Some(a) => (panel_anim_progress(a, now), panel_alpha_now(a, now)),
+            None => (1.0, 1.0),
+        }
+    };
+    // 时间基在**重切玻璃之后**才起：reslice 要截壁纸 + 高斯模糊（几十毫秒），
+    // 用函数开头那个 now 会让观众看到的动画比标称时长短一截。
+    let anim_now = Instant::now();
+    if cur < 0.999 {
+        win.panel_anim = Some(PanelAnim {
+            t0: anim_now,
+            from: cur,
+            to: 1.0,
+            // 半途反转只差一点点时不再拖满 620ms（见 `panel_secs`）
+            secs: panel_secs(cur, 1.0),
+            alpha_from,
+            anchored: false,
+        });
+    }
+    win.next_draw = anim_now;
+    // 遮挡缓存必须就地作废：面板隐藏时那一拍算出来的是 `covered=true`、`cover_at` 还压着
+    // 最多 250ms，不清掉的话弹出动画的头几帧会被判「被盖住」直接跳过（见 `panel_pop_bypass`）。
+    win.covered = false;
+    win.cover_at = anim_now;
+    // 取证：从这次开合动画的第一帧起逐帧读回（只设一次；配 `--exit-after` 收尾）
+    if let Ok(dir) = std::env::var("MC_DOCK_NOTIFY_DUMP_SEQ") {
+        if win.gfx.as_ref().is_some_and(|g| g.dump_seq.is_none()) {
+            let p = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&p).ok();
+            if let Some(g) = win.gfx.as_mut() {
+                g.dump_seq = Some(p);
+                g.dump_seq_left.set(400);
+            }
+            minicard_shell::mlog!("通知面板：逐帧读回已开启");
+        }
+    }
     unsafe {
         let _ = ShowWindow(win.hwnd, SW_SHOWNOACTIVATE);
     }
@@ -1148,14 +1381,73 @@ fn panel_show(wins: &mut [CardWin], cfg: &Config, wall: &Option<glass::Wall>, bl
     minicard_shell::mlog!("通知面板：打开");
 }
 
+/// 收起面板：`PANEL_OPEN` 立即置 false（外部点击/热键/自动收起的语义不变），
+/// 窗口再跑 `PANEL_CLOSE_S`（260ms）缩小淡出，进度归零才 `SW_HIDE` —— 收起后桌面同样不留东西。
 fn panel_hide(wins: &mut [CardWin]) {
     let Some(win) = wins.iter_mut().find(|w| w.panel) else { return };
-    unsafe {
-        let _ = ShowWindow(win.hwnd, SW_HIDE);
+    let now = Instant::now();
+    let visible = unsafe { IsWindowVisible(win.hwnd).as_bool() };
+    let (cur, alpha_from) = if !visible {
+        (0.0, 0.0)
+    } else {
+        match win.panel_anim.as_ref() {
+            Some(a) => (panel_anim_progress(a, now), panel_alpha_now(a, now)),
+            None => (1.0, 1.0),
+        }
+    };
+    if !visible || cur <= 0.001 {
+        unsafe {
+            let _ = ShowWindow(win.hwnd, SW_HIDE);
+        }
+        win.panel_anim = None;
+    } else {
+        win.panel_anim = Some(PanelAnim {
+            t0: now,
+            from: cur,
+            to: 0.0,
+            secs: panel_secs(cur, 0.0),
+            alpha_from,
+            anchored: false,
+        });
+        win.next_draw = now;
     }
     PANEL_OPEN.store(false, Ordering::Relaxed);
     *PANEL_LEAVE.lock().unwrap() = None;
     minicard_shell::mlog!("通知面板：收起");
+}
+
+/// 面板开合动画每帧推进一步：没跑完就要求这一轮重绘（显示帧节拍），
+/// 收起跑完才真正 `SW_HIDE`（在此之前窗口一直在，只是内容缩没了）。
+/// 面板开合动画每帧推进一步：没跑完就要求这一轮重绘（显示帧节拍），
+/// 收起跑完才真正 `SW_HIDE`（在此之前窗口一直在，只是内容缩没了）。
+fn panel_anim_step(win: &mut CardWin, now: Instant) {
+    let Some(a) = win.panel_anim.as_mut() else { return };
+    // 第一拍把时间基对到「当下 − 一帧」：`panel_show` 里 ShowWindow / 置顶层 / 重切玻璃
+    // 都可能再压几十毫秒，t0 从那一刻起算的话观众看到的动画会短一截（下一拍再画时
+    // 进度已经跑掉一截，就是「直接出来」）。
+    // 减掉一帧（`PANEL_PREROLL_S`）是为了让**这一帧画出来就不是全透明**：
+    // 若严格 t0 = now，第一帧 u 恒为 0 → alpha 0 → 观众先看到一帧空白。
+    if !a.anchored {
+        a.t0 = now
+            .checked_sub(Duration::from_secs_f32(PANEL_PREROLL_S))
+            .unwrap_or(now);
+        a.anchored = true;
+    }
+    let p = panel_anim_progress(a, now);
+    let opening = a.to >= 0.5;
+    let done = if opening { p >= 0.999 } else { p <= 0.001 };
+    if !done {
+        win.next_draw = now;
+        return;
+    }
+    win.panel_anim = None;
+    if !opening {
+        unsafe {
+            let _ = ShowWindow(win.hwnd, SW_HIDE);
+        }
+    }
+    win.next_draw = now;
+    minicard_shell::mlog!("通知面板：{}完成", if opening { "展开" } else { "收起" });
 }
 
 fn panel_toggle(wins: &mut [CardWin], cfg: &Config, wall: &Option<glass::Wall>, blur: f32) {
@@ -1167,13 +1459,14 @@ fn panel_toggle(wins: &mut [CardWin], cfg: &Config, wall: &Option<glass::Wall>, 
 }
 
 /// 查一次「有没有新通知」：只在总开关打开时读服务；启动时先记下当前最新 id（旧通知不弹）。
-fn poll_ticker(cfg: &Config, now: Instant) {
+/// 返回 true = 这一次真的弹出/更新了一条到达提醒（Dock 据此让铃铛摆一下）。
+fn poll_ticker(cfg: &Config, now: Instant) -> bool {
     if !notify_enabled() {
         *LAST_NOTIFY_ID.lock().unwrap() = None;
         if TICKER.lock().unwrap().take().is_some() {
             TICKER_VISIBLE.store(false, Ordering::Relaxed);
         }
-        return;
+        return false;
     }
     let due = {
         let mut g = NEXT_NOTIFY_CHECK.lock().unwrap();
@@ -1186,7 +1479,7 @@ fn poll_ticker(cfg: &Config, now: Instant) {
         }
     };
     if !due {
-        return;
+        return false;
     }
     let snap = notify_service().snapshot();
     let top = snap.items.first().cloned();
@@ -1197,11 +1490,11 @@ fn poll_ticker(cfg: &Config, now: Instant) {
         if item.id != prev && item.unread {
             // 同一条已经在提醒里就不重播（新快照每 500ms 会重复给同一个 top id）
             if TICKER.lock().unwrap().as_ref().is_some_and(|st| st.item_id == item.id) {
-                return;
+                return false;
             }
             // 面板开着时不再弹（面板里已经能看到）；关着才探头
             if PANEL_OPEN.load(Ordering::Relaxed) {
-                return;
+                return false;
             }
             let icon_idx = dock_item_for_app(&cfg.dock.items, &item.app);
             let mut tk = TICKER.lock().unwrap();
@@ -1216,8 +1509,10 @@ fn poll_ticker(cfg: &Config, now: Instant) {
                 target: 1.0,
             });
             TICKER_VISIBLE.store(true, Ordering::Relaxed);
+            return true;
         }
     }
+    false
 }
 
 /// ticker 每帧推进：到点淡出、鼠标压着就续命；完全退场后清掉。
@@ -1505,7 +1800,11 @@ pub fn run(
                 state,
                 glass: None,
                 glass_small: None,
+                glass_raw: None,
+                glass_k: 1.0,
+                glass_k_at: None,
                 panel: false,
+                panel_anim: None,
                 next_draw: Instant::now(),
                 refresh: Duration::from_millis(card.refresh_ms.clamp(200, 60_000)),
                 timing,
@@ -1622,6 +1921,7 @@ pub fn run(
                         px: dk.w / 2.0,
                         ease: 0.0,
                         ease_v: 0.0,
+                        ease_to: 0.0,
                         region_open: false,
                         last_sig: 0,
                         next_draw: Instant::now(),
@@ -1632,6 +1932,14 @@ pub fn run(
                         badges: vec![0; d.items.len()],
                         unread: 0,
                         badges_at: Instant::now(),
+                        bell_press: false,
+                        bell_k: 1.0,
+                        bell_k_v: 0.0,
+                        bell_ring_t0: None,
+                        badge_t0: None,
+                        badge_kind: vec![0; d.items.len()],
+                        bell_kind: 0,
+                        badge_k: vec![1.0; d.items.len()],
                         drag_from: None,
                         drag_x: 0.0,
                         settle_from: Vec::new(),
@@ -1648,6 +1956,15 @@ pub fn run(
                     if let Ok(path) = std::env::var("MC_DOCK_DUMP") {
                         if let Some(gfx) = dw.gfx.as_mut() {
                             gfx.dump = Some(std::path::PathBuf::from(path));
+                        }
+                    }
+                    // 验收钩子：Dock 逐帧序列（验 ticker 长大 / 铃铛摆动 / 角标弹出）
+                    if let Ok(dir) = std::env::var("MC_DOCK_DUMP_SEQ") {
+                        let p = std::path::PathBuf::from(dir);
+                        std::fs::create_dir_all(&p).ok();
+                        if let Some(gfx) = dw.gfx.as_mut() {
+                            gfx.dump_seq = Some(p);
+                            gfx.dump_seq_left.set(400);
                         }
                     }
                     dock_win = Some(dw);
@@ -1769,6 +2086,7 @@ pub fn run(
                                 per_app: *per_app,
                                 clear_armed: clear_armed.is_some(),
                                 scrim: 0.0,
+                                ..Default::default()
                             };
                             // 连续滚动（2026-11-09 用户拍板）：按像素补间，不再整页翻
                             let max = notify_card::max_scroll_px(&tk, Some(&snap), opts, motion);
@@ -1805,8 +2123,11 @@ pub fn run(
                                     .unwrap_or(false)
                             };
                             if tick_hit {
-                                *TICKER.lock().unwrap() = None;
-                                TICKER_VISIBLE.store(false, Ordering::Relaxed);
+                                // 点掉提醒：走淡出（不瞬消），面板同时从铃铛长大
+                                if let Some(st) = TICKER.lock().unwrap().as_mut() {
+                                    st.target = 0.0;
+                                    st.until = Instant::now();
+                                }
                                 if !PANEL_OPEN.load(Ordering::Relaxed) {
                                     panel_show(&mut wins, &cfg, &wall, blur);
                                 }
@@ -2087,6 +2408,65 @@ pub fn run(
                         let y = tk.icon_bottom() - tk.size / 2.0;
                         let _ = EVENTS.lock().unwrap().push(UiEvent::DockClick { x, y });
                         minicard_shell::mlog!("MC_DOCK_CLICK：派发点击 [{i}]");
+                    }
+                }
+            }
+            // 验收钩子：启动后固定时刻开/收面板、模拟一条到达提醒（动效逐帧取证用，
+            // 不依赖真鼠标/真通知）。配 `MC_DOCK_NOTIFY_DUMP_SEQ=<dir>` +
+            // `MC_DOCK_NOTIFY_FORCE=1` + `--exit-after`。
+            {
+                use std::sync::atomic::AtomicBool as AB;
+                static DONE_OPEN: AB = AB::new(false);
+                static DONE_CLOSE: AB = AB::new(false);
+                static DONE_ARRIVE: AB = AB::new(false);
+                let at_ms = |v: &str| {
+                    std::env::var(v).ok().and_then(|s| s.trim().parse::<u64>().ok())
+                };
+                let elapsed_ms = t_start.elapsed().as_millis() as u64;
+                if let Some(at) = at_ms("MC_DOCK_NOTIFY_OPEN_AT_MS") {
+                    if elapsed_ms >= at && !DONE_OPEN.swap(true, Ordering::Relaxed) {
+                        panel_show(&mut wins, &cfg, &wall, blur);
+                        minicard_shell::mlog!("MC_DOCK_NOTIFY_OPEN_AT_MS：打开面板（{elapsed_ms}ms）");
+                        if let Some(dw) = dock_win.as_mut() {
+                            dw.last_sig = 0;
+                            dw.next_draw = Instant::now();
+                        }
+                    }
+                }
+                if let Some(at) = at_ms("MC_DOCK_NOTIFY_CLOSE_AT_MS") {
+                    if elapsed_ms >= at && !DONE_CLOSE.swap(true, Ordering::Relaxed) {
+                        panel_hide(&mut wins);
+                        minicard_shell::mlog!("MC_DOCK_NOTIFY_CLOSE_AT_MS：收起面板（{elapsed_ms}ms）");
+                        if let Some(dw) = dock_win.as_mut() {
+                            dw.last_sig = 0;
+                            dw.next_draw = Instant::now();
+                        }
+                    }
+                }
+                // 到达提醒的效果编排：ticker 从图标上方长出 + 铃铛摆动（角标弹出由真实未读数驱动）
+                if let Some(at) = at_ms("MC_DOCK_NOTIFY_ARRIVE_AT_MS") {
+                    if elapsed_ms >= at && !DONE_ARRIVE.swap(true, Ordering::Relaxed) {
+                        let now_a = Instant::now();
+                        let icon_idx = dock_item_for_app(&cfg.dock.items, "微信");
+                        *TICKER.lock().unwrap() = Some(TickerState {
+                            item_id: u32::MAX,
+                            meta: "微信 · 刚刚".to_string(),
+                            title: "文件传输助手".to_string(),
+                            body: "周报.pdf 已收到，共 2 个文件".to_string(),
+                            icon_idx,
+                            until: now_a + Duration::from_secs(30),
+                            a: 0.0,
+                            target: 1.0,
+                        });
+                        TICKER_VISIBLE.store(true, Ordering::Relaxed);
+                        if let Some(dw) = dock_win.as_mut() {
+                            dw.bell_ring_t0 = Some(now_a);
+                            dw.last_sig = 0;
+                            dw.next_draw = now_a;
+                        }
+                        minicard_shell::mlog!(
+                            "MC_DOCK_NOTIFY_ARRIVE_AT_MS：模拟到达提醒（{elapsed_ms}ms，图标 {icon_idx:?}）"
+                        );
                     }
                 }
             }
@@ -2526,9 +2906,18 @@ pub fn run(
                 if let Some(x) = px_in {
                     dw.px = x;
                 }
-                let moving = (dw.ease - target).abs() > 0.0015 || dw.ease_v.abs() > 0.01;
-                let frame_dt = (now - dw.last_t).as_secs_f32().clamp(1.0 / 240.0, 0.05);
+                // ⚠️ 动画的时间基（2026-11-27 修「鼠标一移上去，图标一帧就变大」）：
+                // 静置时这个循环 50ms 才醒一次（循环末尾 `earliest = now + 50ms`，Dock 自己的
+                // `next_draw` 更是 1s 一拍），所以「上一拍到现在」在起播那一拍是 50ms —— 可动画
+                // 一个像素都还没长。旧代码直接拿它当 dt（clamp 上界又正好是 50ms），τ=50ms 的
+                // 临界阻尼一步就把 0→1 走完（显式欧拉：v=τ⁻²·dt=20、x=v·dt=1.0）→ 一帧变大。
+                // 目标一翻转（指针进 / 出条）= 动画从这一拍才开始：起播帧只按一个显示帧推进。
+                let gap_s = (now - dw.last_t).as_secs_f32();
                 dw.last_t = now;
+                let flipped = target != dw.ease_to;
+                dw.ease_to = target;
+                let frame_dt = dock_anim_dt(gap_s, dock_step.as_secs_f32(), flipped);
+                let moving = (dw.ease - target).abs() > 0.0015 || dw.ease_v.abs() > 0.01;
                 if moving {
                     let dt = frame_dt;
                     let (e, v) =
@@ -2665,12 +3054,43 @@ pub fn run(
                         (vec![0; cfg.dock.items.len()], 0)
                     };
                     if b != dw.badges || u != dw.unread {
+                        // 这 240ms 里：0→N 的角标「从无到有」长出来，N→M 的角标轻鼓一下；
+                        // 没变的角标不动（别让整条 Dock 的角标一起跳）
+                        if dw.badge_kind.len() != b.len() {
+                            dw.badge_kind = vec![0; b.len()];
+                            dw.badge_k = vec![1.0; b.len()];
+                        }
+                        for i in 0..b.len() {
+                            let old = dw.badges.get(i).copied().unwrap_or(0);
+                            let new = b[i];
+                            dw.badge_kind[i] = if new == old {
+                                0
+                            } else if old == 0 {
+                                1
+                            } else {
+                                2
+                            };
+                        }
+                        dw.bell_kind = if u == dw.unread {
+                            0
+                        } else if dw.unread == 0 {
+                            1
+                        } else {
+                            2
+                        };
+                        if dw.bell_kind > 0 || dw.badge_kind.iter().any(|k| *k > 0) {
+                            dw.badge_t0 = Some(now);
+                        }
                         dw.badges = b;
                         dw.unread = u;
                         dw.last_sig = 0;
                     }
                 }
-                poll_ticker(&cfg, now);
+                // 到达提醒：新消息 → 铃铛摆一下（ticker 自己走 alpha 进场）
+                let arrived = poll_ticker(&cfg, now);
+                if arrived {
+                    dw.bell_ring_t0 = Some(now);
+                }
                 // ticker 压在指针下就续命（4s → 每次 +0.8s），点它由 DockClick 分支处理
                 let ticker_hover = {
                     let g = TICKER.lock().unwrap();
@@ -2700,6 +3120,64 @@ pub fn run(
                 if ticker_animating {
                     dock_busy = true;
                 }
+
+                // ── 铃铛/角标的交互动效（与 ticker 同一条帧时间基） ──
+                // 按下 0.90 / hover 1.07 / 静止 1.0：临界阻尼弹簧（τ=45ms，无过冲）
+                dw.bell_press = BELL_PRESS.load(Ordering::Relaxed);
+                let bell_target = if dw.bell_press {
+                    0.90
+                } else if bell_hover {
+                    1.07
+                } else {
+                    1.0
+                };
+                let (bk, bv) = spring_step(dw.bell_k, dw.bell_k_v, bell_target, frame_dt, 0.045);
+                dw.bell_k = bk;
+                dw.bell_k_v = bv;
+                let bell_moving =
+                    (dw.bell_k - bell_target).abs() > 0.002 || dw.bell_k_v.abs() > 0.01;
+                if !bell_moving {
+                    dw.bell_k = bell_target;
+                    dw.bell_k_v = 0.0;
+                }
+                let bell_rot = dw
+                    .bell_ring_t0
+                    .map(|t0| {
+                        minicard_cards::dock::bell_ring_deg(now.duration_since(t0).as_secs_f32())
+                    })
+                    .unwrap_or(0.0);
+                if dw
+                    .bell_ring_t0
+                    .is_some_and(|t0| now.duration_since(t0).as_secs_f32() >= minicard_cards::dock::BELL_RING_S)
+                {
+                    dw.bell_ring_t0 = None;
+                }
+                // 角标弹出：0→N 用 easeOutBack（0 → 1，过冲 ~10%），N→M 轻鼓 1.12 → 1.0
+                let badge_p = dw
+                    .badge_t0
+                    .map(|t0| now.duration_since(t0).as_secs_f32() / minicard_cards::dock::BADGE_POP_S)
+                    .unwrap_or(2.0);
+                let badge_animating = badge_p < 1.0;
+                if !badge_animating && dw.badge_t0.is_some() {
+                    dw.badge_t0 = None;
+                    dw.badge_kind.iter_mut().for_each(|k| *k = 0);
+                    dw.bell_kind = 0;
+                }
+                if dw.badge_k.len() != dw.badges.len() {
+                    dw.badge_k = vec![1.0; dw.badges.len()];
+                }
+                for i in 0..dw.badge_k.len() {
+                    dw.badge_k[i] = match dw.badge_kind.get(i).copied().unwrap_or(0) {
+                        1 if badge_animating => minicard_cards::dock::badge_pop_scale(badge_p),
+                        2 if badge_animating => minicard_cards::dock::badge_bump_scale(badge_p),
+                        _ => 1.0,
+                    };
+                }
+                let bell_badge_k = match dw.bell_kind {
+                    1 if badge_animating => minicard_cards::dock::badge_pop_scale(badge_p),
+                    2 if badge_animating => minicard_cards::dock::badge_bump_scale(badge_p),
+                    _ => 1.0,
+                };
                 if std::env::var("MC_DOCK_LOG").is_ok() {
                     use std::sync::atomic::{AtomicU64, Ordering as O};
                     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -2785,14 +3263,29 @@ pub fn run(
                     + dw.unread as u64 * 3_337
                     + dw.badges.iter().sum::<usize>() as u64 * 37
                     + (ticker_a * 1024.0) as u64 * 17
+                    // 铃铛弹簧 / 摆动 / 角标弹出：不进去的话动画帧会被 sig 挡掉
+                    + (dw.bell_k * 4096.0) as u64 * 211
+                    + (bell_rot.abs() * 64.0) as u64 * 1_009
+                    + (badge_p.min(1.0) * 4096.0) as u64 * 53
+                    + (bell_badge_k * 4096.0) as u64 * 7
                     + PANEL_OPEN.load(Ordering::Relaxed) as u64 * 1_003;
                 // 静置兜底 1s 一回；悬停但指针不动**不重绘**（否则白烧 60fps）
                 let idle_due = now >= dw.next_paint;
+                let bell_anim = bell_moving || bell_rot.abs() > 0.01;
                 if moving || bubble_moving || sig != dw.last_sig || idle_due
-                    || dw.settle_t0.is_some() || glass_tweening
+                    || dw.settle_t0.is_some() || glass_tweening || bell_anim || badge_animating
                 {
                     dw.next_paint = now + Duration::from_millis(1000);
-                    let DockWin { gfx, t: tk, icons, glass, badges, unread, .. } = dw;
+                    let DockWin {
+                        gfx,
+                        t: tk,
+                        icons,
+                        glass,
+                        badges,
+                        unread,
+                        badge_k,
+                        ..
+                    } = dw;
                     let refs: Vec<Option<&ID2D1Bitmap1>> =
                         icons.iter().map(|o| o.as_ref()).collect();
                     let running = dw.running.clone();
@@ -2823,7 +3316,11 @@ pub fn run(
                     });
                     let notify_draw = minicard_cards::dock::NotifyDraw {
                         badges,
+                        badge_k: badge_k.as_slice(),
                         unread: *unread,
+                        bell_k: dw.bell_k,
+                        bell_rot,
+                        bell_badge_k,
                         bell_hover,
                         bell_active: PANEL_OPEN.load(Ordering::Relaxed),
                         ticker: ticker_draw,
@@ -2875,6 +3372,7 @@ pub fn run(
                 // 落后整帧就跳到下一个显示帧。刷新率来自所在显示器（MC_DOCK_HZ 只做台架覆盖）。
                 if moving || hit.is_some() || bubble_moving || dragging
                     || dw.settle_t0.is_some() || glass_tweening || ticker_animating
+                    || bell_anim || badge_animating
                 {
                     let (next, _) = advance_deadline(dw.next_draw, now, dock_step);
                     dw.next_draw = next;
@@ -2936,6 +3434,10 @@ pub fn run(
             // 静置时也要 50ms 醒一次查 config 的 mtime —— 以前 250ms 才查一次，
             // 滑块动完最多要等 1/4 秒绘制进程才知道，观感上就是「隔很久才动一下」。
             let mut earliest = now + Duration::from_millis(50);
+            // Dock 通知面板的开合动画：推进进度，收起跑完才真正 SW_HIDE
+            if let Some(win) = wins.iter_mut().find(|w| w.panel) {
+                panel_anim_step(win, now);
+            }
             if glass_tweening {
                 earliest = now + Duration::from_millis(8);
             }
@@ -2947,11 +3449,15 @@ pub fn run(
                     }
                     continue;
                 }
+                // 面板开合动画期：**两道闸门都不吃**（弹出/收起必须每拍都画出来，见
+                // `panel_pop_bypass` 的注释：点铃铛时指针就压在 Dock 上，Dock 让帧闸门
+                // 会把整段弹出动画让掉；遮挡缓存还会带着「隐藏时的 covered=true」）。
+                let pop = panel_pop_bypass(win.panel, win.panel_anim.is_some());
                 // Dock 正在跑显示帧、且上一帧已经吃掉一半帧预算：这一轮不画卡，下一轮再画
                 // （卡只晚一个显示帧）。预算按 Dock 所在屏的帧长算：200Hz → 2.5ms，
                 // 60Hz → 8.33ms（原写死 4ms 在 200Hz 下等于吃掉 80% 预算，所以跟着刷新率走）。
                 let dock_yield_ms = (dock_frame_step.as_secs_f32() * 500.0).max(2.0);
-                if dock_busy && dock_paint_ms > dock_yield_ms {
+                if !pop && dock_busy && dock_paint_ms > dock_yield_ms {
                     if win.next_draw < earliest {
                         earliest = win.next_draw;
                     }
@@ -2959,7 +3465,7 @@ pub fn run(
                 }
                 // 遮挡闸门：整块被别的窗口盖住 → 这一拍不画（4/s 复查）。
                 // 露出来的那一拍 `covered=false`，会立刻补一帧当前状态。
-                if now >= win.cover_at {
+                if !pop && now >= win.cover_at {
                     // 取证钩子：面板离屏 dump 时即使被窗口盖住也照画（正常路径不设）
                     if win.panel && std::env::var_os("MC_DOCK_NOTIFY_FORCE").is_some() {
                         win.covered = false;
@@ -2968,7 +3474,7 @@ pub fn run(
                     }
                     win.cover_at = now + Duration::from_millis(250);
                 }
-                if win.covered {
+                if !pop && win.covered {
                     st_cover_skips += 1;
                     win.next_draw = now + Duration::from_millis(250);
                     if win.next_draw < earliest {
@@ -2977,6 +3483,35 @@ pub fn run(
                     continue;
                 }
                 drawn += 1;
+                // 面板开合动画：玻璃跟着进度「起雾 / 退雾」。
+                // 2026-11-29 用户：「打开的时候背景的模糊是固定死的，不是跟着动画变的」——
+                // 之前只在 `panel_show` 里按最终 σ 糊一次，动画里整块（含模糊图）一起缩放，
+                // 模糊强度全程不变。这里改成按进度连续重糊（1/3 底图 + 分数半径，~30fps 节流）。
+                //
+                // 2026-11-30 用户：「现在是一帧转换」—— 原因是动画跑完时这里切回了 1/6 小图那条
+                // `reblur` 路径（1/6 底图本身还带 ~2.5px 降采样糊，成品比 1/3 那条更糊），
+                // 最后一帧整体「啪」地糊一档。现在**面板可见期间始终走 1/3 这条**，静止档就是
+                // 同一条路径 k=1，不留清晰度台阶。
+                if win.panel {
+                    let k = match win.panel_anim.as_ref() {
+                        Some(a) => {
+                            let u = (now.duration_since(a.t0).as_secs_f32()
+                                / a.secs.max(1e-4))
+                            .clamp(0.0, 1.0);
+                            // 开 = 时间正走（清晰→磨砂），收 = 反走（磨砂→清晰）
+                            panel_fog_k(if a.to >= a.from { u } else { 1.0 - u })
+                        }
+                        None => 1.0,
+                    };
+                    let due = win
+                        .glass_k_at
+                        .map_or(true, |t| now.duration_since(t) >= Duration::from_millis(33));
+                    if (win.glass_k - k).abs() > 0.004 && due {
+                        blur_panel_by(win, blur, k);
+                        win.glass_k = k;
+                        win.glass_k_at = Some(now);
+                    }
+                }
                 let st_draw_t0 = Instant::now();
                 let animating = draw_one(
                     win,
@@ -3207,6 +3742,16 @@ fn draw_one(
             todo::animating(items, now)
         }
         (State::Notify { motion, show_body, per_app, clear_armed }, _) => {
+            // Dock 面板弹入：动画期间走缩放 + 整体透明度（缩放慢、淡入早收尾，见 panel_pop_u），
+            // 静止态给 (1, 1)，与 notify::paint 的旧路径逐位一致。
+            let (pop_scale, pop_alpha) = if win.panel {
+                match win.panel_anim.as_ref() {
+                    Some(a) => panel_pop_at(a, now),
+                    None => (1.0, 1.0),
+                }
+            } else {
+                (1.0, 1.0)
+            };
             // 服务每 500ms 轮询一次；卡片按自身 refresh 节拍读快照（默认 1s，够及时也不白烧）
             let ns = if notify_enabled() {
                 Some(notify_service().snapshot())
@@ -3227,6 +3772,8 @@ fn draw_one(
                 clear_armed: clear_armed.is_some(),
                 // Dock 通知面板浮在壁纸上：压一层深色保对比度；桌面通知卡保持原样
                 scrim: if win.panel { 0.12 } else { 0.0 },
+                pop_scale,
+                pop_alpha,
             };
             notify_card::paint(
                 gfx,
@@ -3241,7 +3788,7 @@ fn draw_one(
                 glass_pair,
             )?;
             // 到达/删除/hover/滚动/清除/状态淡入还在跑：按显示帧继续重绘
-            motion.animating(now)
+            motion.animating(now) || win.panel_anim.is_some()
         }
         (State::Weather { seen_at }, _) => {
             let ws = wshared.read().unwrap().clone();
@@ -3254,12 +3801,14 @@ fn draw_one(
                 .as_ref()
                 .map(|s| s.at > 0 && now_secs.saturating_sub(s.at) > 35 * 60)
                 .unwrap_or(false);
-            let (city, temp, code, air, hum, days) = match &ws {
+            let (city, temp, code, air, aqi, hum, days) = match &ws {
                 Some(s) => (
                     s.city.clone(),
                     Some(s.temp as f32),
                     wmo_u8(s.code),
                     Some(s.air.clone()),
+                    // 2026-11-29 用户「空气质量换成空气良+数值」：-1 = 没取到，别画成 0
+                    if s.aqi >= 0.0 { Some(s.aqi) } else { None },
                     Some(s.humidity as i32),
                     s.days
                         .iter()
@@ -3271,7 +3820,7 @@ fn draw_one(
                         })
                         .collect(),
                 ),
-                None => ("—".to_string(), None, 3, None, None, Vec::new()),
+                None => ("—".to_string(), None, 3, None, None, None, Vec::new()),
             };
             let wk = weather::Tokens::weather(win.w, win.h);
             let wv = weather::Weather {
@@ -3280,6 +3829,7 @@ fn draw_one(
                 code,
                 days,
                 air,
+                aqi,
                 humidity: hum,
                 empty: ws.is_none(),
                 error: stale,
@@ -3624,6 +4174,8 @@ fn click(
                 per_app: *per_app,
                 clear_armed: clear_armed.is_some(),
                 scrim: if win.panel { 0.12 } else { 0.0 },
+                // 命中判定与弹入动画无关：坐标始终按满尺寸算
+                ..Default::default()
             };
             let mut m: &TextEngine = te;
             if let Some(h) =
@@ -3701,6 +4253,17 @@ fn click(
                             minicard_shell::mlog!("通知清除：等待确认");
                         }
                     }
+                    notify_card::Hit::ToggleGroup { key } => {
+                        // 「展开全部 N 条 / 收起」：整组进出配额，行高走既有的 180ms 入场/塌缩。
+                        // 展开后视口内容变长，滚动上限由 `max_scroll_px` 下一帧按新展开集重算。
+                        let expanded =
+                            motion.toggle_group(&key, &snap.items, *per_app, Instant::now());
+                        minicard_shell::mlog!(
+                            "通知面板：{} 组 {}",
+                            if expanded { "展开" } else { "收起" },
+                            key
+                        );
+                    }
                     notify_card::Hit::Authorize => {
                         std::thread::spawn(|| {
                             if let Err(e) =
@@ -3747,6 +4310,12 @@ const DRAG_MARGIN: f32 = 160.0;
 /// 模糊滑条逐帧重算：壁纸切片只按「最大半径」切一次并降到 1/6，之后每帧只糊这张小图
 /// （~0.5ms），放大交给 DrawBitmap 的线性插值。否则 σ=100 时单卡重切要 60ms×9 卡 = 帧间半秒。
 const GLASS_SCALE: usize = 6;
+/// 面板「起雾」动画专用的降采样：1/2 底图 + 分数半径，模糊强度能连续摊开且起点比 1/3 更早
+/// （1/3 时 σ 低于 1.23px 全被降采样噪声吃掉，雾要到 70ms 才「啪」地开始）。
+/// 成本靠 33ms 节流兜住：13~14 次重糊/整段动画，实测不影响面板动效帧率。
+const PANEL_GLASS_SCALE: usize = 3;
+/// 面板起雾那张底图的边距（DIP）：卡片是给拖动留的 460px，面板拖不动，只留一小圈
+const PANEL_GLASS_PAD_DIP: f32 = 64.0;
 const GLASS_MAX_BLUR: f32 = 100.0;
 /// 固定 pad（DIP）：切片范围不随滑条变化，滑条只改小图上的模糊半径。
 fn glass_pad_dip() -> f32 {
@@ -3774,6 +4343,24 @@ fn recrop(win: &mut CardWin, wall: &Option<glass::Wall>) -> bool {
         0.0, // 不在这里糊：只留降采样小图，逐帧糊它
     );
     win.glass_small = Some(glass::downsample(&cap, GLASS_SCALE));
+    // 面板还要一张「清晰底图」：开合动画里按进度连续糊它（见 `blur_panel_by`）。
+    // 这里**单独切一张小 pad 的图**：卡片的 `glass_pad_dip()` 有 460px（给拖动留的），
+    // 拿整张去糊是 12 万像素、每次 19ms（实测），而面板根本拖不动 —— 只留 64px 边，
+    // 1/3 降采样后 163×196，糊一次 ~2ms。
+    win.glass_raw = if win.panel {
+        let pad_px = (PANEL_GLASS_PAD_DIP * k).round() as f32;
+        let small = glass::from_wallpaper(
+            w,
+            (mon.2, mon.3),
+            ((r.left as f32 - mon.0), (r.top as f32 - mon.1)),
+            ((win.w * k).round() as u32, (win.h * k).round() as u32),
+            pad_px,
+            0.0,
+        );
+        Some((glass::downsample(&small, PANEL_GLASS_SCALE), PANEL_GLASS_PAD_DIP))
+    } else {
+        None
+    };
     win.slice_origin = (r.left, r.top);
     win.glass_off = (0.0, 0.0);
     true
@@ -3806,7 +4393,62 @@ fn reblur(win: &mut CardWin, blur: f32) {
 fn reslice(win: &mut CardWin, wall: &Option<glass::Wall>, blur: f32) {
     if recrop(win, wall) {
         reblur(win, blur);
+        win.glass_k = 1.0;
     }
+}
+
+/// 面板「起雾」动画：把 1/2 的清晰底图按 `k∈0..1` 连续糊一次再上传（σ = k × 目标模糊）。
+///
+/// 用 `blur_frac`（分数半径）而不是 `blur`：1/6 小图上 `blur` 只有 0/1/2 三档半径，
+/// 起雾会一跳一跳；1/2 底图 + 分数半径能把 0→目标值 摊成连续的几十档。
+fn blur_panel_by(win: &mut CardWin, blur: f32, k: f32) {
+    let Some(gfx) = win.gfx.as_ref() else { return };
+    let Some((raw, pad)) = win.glass_raw.as_ref() else { return };
+    let pad = *pad;
+    let mut cap = glass::Capture {
+        bgra: raw.bgra.clone(),
+        w: raw.w,
+        h: raw.h,
+    };
+    let sigma = (blur * win.dpi / 96.0).max(0.0) * k.clamp(0.0, 1.0);
+    let t_blur0 = Instant::now();
+    glass::blur_frac(&mut cap, glass::low_sigma_frac(sigma, PANEL_GLASS_SCALE));
+    let t_blur = t_blur0.elapsed().as_secs_f64() * 1000.0;
+    let t_up0 = Instant::now();
+    match gfx.bitmap_from_bgra(&cap.bgra, cap.w, cap.h) {
+        Ok(b) => {
+            win.glass = Some((
+                b,
+                D2D_RECT_F {
+                    left: -pad,
+                    top: -pad,
+                    right: win.w + pad,
+                    bottom: win.h + pad,
+                },
+            ));
+        }
+        Err(e) => minicard_shell::mlog!("面板起雾上传失败: {e:?}"),
+    }
+    if std::env::var_os("MC_FOG_TIME").is_some() {
+        minicard_shell::mlog!(
+            "面板起雾 k={:.2} 糊 {:.1}ms 上传 {:.1}ms（{}×{}）",
+            k,
+            t_blur,
+            t_up0.elapsed().as_secs_f64() * 1000.0,
+            cap.w,
+            cap.h
+        );
+    }
+}
+
+/// 「起雾系数」：`t` = 本段归一化**时间**（0→1），返回 0.10→1.00。
+///
+/// 2026-11-30 用户：「现在是一帧转换」。上一版用 `√进度`：必进弹簧曲线的进度前 100ms 就冲到
+/// 0.6 以上，而 σ 的可调区间只有「配置值×0.25 .. ×1」这一段有效 —— 结果雾在前两三次刷新里
+/// 就糊满了，后面 300ms 不动，看着像「一帧切换」。改成**按时间线性**：整段 440ms 均匀起雾。
+/// 起点留 0.10（几乎不糊但不至于完全没有），末尾正好是配置值。
+fn panel_fog_k(t: f32) -> f32 {
+    0.25 + 0.75 * t.clamp(0.0, 1.0)
 }
 
 /// 把窗口左上角夹进工作区（物理 px）。显示器被拔掉 / 改主屏后窗口可能整个落在屏外。
@@ -4193,6 +4835,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let y = (pt.y - r.top) as f32 / s;
                 let _ = SetCapture(hwnd);
                 *DOCK_PRESS.lock().unwrap() = dock_hit_at(x, y).map(|i| (i, x, y));
+                // 铃铛：按住时缩到 0.90（抬手再弹回）；它不是图标，不影响拖拽排序
+                let bell_hit = DOCK_SNAP
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(tk, geo)| {
+                        minicard_cards::dock::hit_bell(tk, geo, x, y)
+                    });
+                BELL_PRESS.store(bell_hit, Ordering::Relaxed);
                 return LRESULT(0);
             }
             // 通知面板：按下只抓鼠标，抬手按点击派活；**不走卡片拖动**（面板不该被拖走）
@@ -4282,6 +4933,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => {
             if hwnd.0 as isize == DOCK_HWND.load(Ordering::Relaxed) {
                 let _ = ReleaseCapture();
+                BELL_PRESS.store(false, Ordering::Relaxed);
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let mut r = RECT::default();
@@ -4361,6 +5013,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = EVENTS.lock().unwrap().push(UiEvent::DragEnd { hwnd: hwnd.0 as isize });
                 }
             }
+            // 鼠标被别处抢走：按下的铃铛不能一直保持回缩态
+            BELL_PRESS.store(false, Ordering::Relaxed);
             crate::guide::hide();
             LRESULT(0)
         }
@@ -4971,7 +5625,11 @@ mod gfx_tests {
             state,
             glass: None,
             glass_small: None,
+            glass_raw: None,
+            glass_k: 1.0,
+            glass_k_at: None,
             panel: false,
+            panel_anim: None,
             next_draw: Instant::now(),
             refresh: Duration::from_millis(5000),
             timing: DisplayTiming::new(60, crate::display::TimingSource::Fallback),
@@ -5084,7 +5742,9 @@ mod gfx_tests {
             let pix = std::fs::read(&path).expect("dump 文件");
             let dims = std::fs::read_to_string(path.with_extension("txt")).expect("dump 尺寸");
             let (w, h) = {
-                let mut it = dims.split('x').filter_map(|v| v.parse::<usize>().ok());
+                // .txt = `宽x高 时刻ms`（动效取证要时刻），这里只取尺寸
+                let head = dims.split_whitespace().next().unwrap_or("");
+                let mut it = head.split('x').filter_map(|v| v.parse::<usize>().ok());
                 (it.next().expect("w"), it.next().expect("h"))
             };
             assert_eq!(pix.len(), w * h * 4, "{name}: 读回的像素数与尺寸不符");
@@ -5157,6 +5817,7 @@ mod gfx_tests {
             code: 0,
             humidity: 40,
             air: "优".into(),
+            aqi: 42.0,
             ..Default::default()
         };
         let ws: wx::SharedWeather = Arc::new(std::sync::RwLock::new(Some(wsnap)));
@@ -5203,5 +5864,272 @@ mod gfx_tests {
         cfg.cards[0].enabled = true;
         cfg.settings.notify_card = false;
         assert!(!notify_wanted(&cfg), "总开关关掉时不应轮询");
+    }
+
+    // ── Dock 通知交互动效（纯函数，见 `.engineering/dock-notify-motion/SPEC.md`） ──
+
+    /// 测试用：`from → to` 这一段（透明度从 `alpha_from` 起）在归一化 u 处的 (缩放, 透明度)
+    fn seg(from: f32, to: f32, alpha_from: f32, u: f32) -> (f32, f32) {
+        let u = u.clamp(0.0, 1.0);
+        (
+            panel_scale(from + (to - from) * panel_spring_ease(u)),
+            panel_alpha_seg(alpha_from, to >= from, u),
+        )
+    }
+
+    /// 面板弹入：起点 0.80 + **一层看得见的淡影**（不是全透明），终点正好 1/1
+    /// （静止态与旧路径逐位一致）。
+    #[test]
+    fn 面板弹入起止点与静止态一致() {
+        let (s0, a0) = seg(0.0, 1.0, PANEL_OPEN_ALPHA0, 0.0);
+        assert!((s0 - PANEL_POP_FROM).abs() < 1e-5, "{s0}");
+        assert!(
+            (a0 - PANEL_OPEN_ALPHA0).abs() < 1e-6 && a0 > 0.10,
+            "起点就该看得见：{a0}"
+        );
+        let (s1, a1) = seg(0.0, 1.0, PANEL_OPEN_ALPHA0, 1.0);
+        assert!((s1 - 1.0).abs() < 1e-6 && (a1 - 1.0).abs() < 1e-6, "终态必须是 1/1");
+        // 单调：越到后面越大、越不透明（不回头、不闪）
+        let mut last = (0.0, 0.0);
+        for i in 0..=200 {
+            let v = seg(0.0, 1.0, PANEL_OPEN_ALPHA0, i as f32 / 200.0);
+            assert!(v.0 >= last.0 - 1e-6 && v.1 >= last.1 - 1e-6, "{v:?} < {last:?}");
+            last = v;
+        }
+    }
+
+    /// 缓动形状（用户选回来的一版）：两端零速度（不硬拐）、单调、偏「快出后稳」。
+    #[test]
+    fn 面板缓动两端零速度且单调() {
+        let e = panel_spring_ease;
+        assert!(e(0.0).abs() < 1e-6 && (e(1.0) - 1.0).abs() < 1e-6, "起止点必须是 0/1");
+        let mut last = 0.0f32;
+        for i in 0..=1000 {
+            let v = e(i as f32 / 1000.0);
+            assert!(v >= last - 1e-6 && (-1e-6..=1.0 + 1e-6).contains(&v), "进度回头：{v} < {last}");
+            last = v;
+        }
+        // 起步不硬拉：前 5% 时间只走掉不到 10%（easeOutCubic 在这里是 14%，且一上手就满速）
+        assert!(e(0.05) < 0.10, "起步太硬：{}", e(0.05));
+        // 落点不硬停：最后 5% 时间几乎不再移动
+        assert!(1.0 - e(0.95) < 0.02, "收尾太硬：{}", 1.0 - e(0.95));
+        // 中段：比线性早（这一版的手感就是「中段一口气长出来」），但不至于一瞬间全出来
+        let mid = e(0.5);
+        assert!((0.60..0.92).contains(&mid), "中点应在 0.60~0.92：{mid}");
+    }
+
+    /// 打开 440ms / 收起 260ms：到点必须恰好到终态，且打开比收起慢（进慢出快）。
+    #[test]
+    fn 面板开合按时到点且能半途反转() {
+        let t0 = Instant::now();
+        let open = PanelAnim { t0, from: 0.0, to: 1.0, secs: panel_secs(0.0, 1.0), alpha_from: PANEL_OPEN_ALPHA0, anchored: true };
+        assert!((open.secs - PANEL_OPEN_S).abs() < 1e-6, "整段打开就是标称时长");
+        assert!(panel_anim_progress(&open, t0) < 1e-5);
+        let half = panel_anim_progress(&open, t0 + Duration::from_secs_f32(PANEL_OPEN_S * 0.5));
+        assert!(half > 0.5, "中点应过半（比线性早看到东西），实测 {half}");
+        assert!(
+            (panel_anim_progress(&open, t0 + Duration::from_secs_f32(PANEL_OPEN_S)) - 1.0).abs()
+                < 1e-5
+        );
+        let close = PanelAnim { t0, from: 1.0, to: 0.0, secs: panel_secs(1.0, 0.0), alpha_from: 1.0, anchored: true };
+        assert!((close.secs - PANEL_CLOSE_S).abs() < 1e-6);
+        let ch = panel_anim_progress(&close, t0 + Duration::from_secs_f32(PANEL_CLOSE_S * 0.5));
+        assert!((0.05..0.5).contains(&ch), "收起中点应已缩回一半以上，实测 {ch}");
+        assert!(
+            panel_anim_progress(&close, t0 + Duration::from_secs_f32(PANEL_CLOSE_S)).abs() < 1e-5
+        );
+        assert!(PANEL_CLOSE_S < PANEL_OPEN_S, "收比开快");
+        // 时长兜底：440/260 是用户对比过三版后选回来的值（620「有点慢」/ 500 试过），
+        // 别在后续改动里又悄悄变成 600+ 那种拖沓，也别回到 280ms 的一闪而过。
+        assert!(
+            (0.40..=0.48).contains(&PANEL_OPEN_S),
+            "打开时长偏离用户拍板值：{PANEL_OPEN_S}"
+        );
+        assert!(
+            (0.22..=0.30).contains(&PANEL_CLOSE_S),
+            "收起时长偏离拍板值：{PANEL_CLOSE_S}"
+        );
+        // 半途反转（收起没跑完又点开）：从当前值接着长大，不回跳到 0
+        let mid = 0.4;
+        let back = PanelAnim { t0, from: mid, to: 1.0, secs: panel_secs(mid, 1.0), alpha_from: 0.4, anchored: true };
+        assert!((panel_anim_progress(&back, t0) - mid).abs() < 1e-5);
+    }
+
+    /// 时长按「还要走多远」缩短：反复点铃铛时只差一点点不会拖满整段（但最短收在 35%）。
+    #[test]
+    fn 面板反转时时长按距离缩短() {
+        assert!((panel_secs(0.0, 1.0) - PANEL_OPEN_S).abs() < 1e-6);
+        assert!((panel_secs(1.0, 0.0) - PANEL_CLOSE_S).abs() < 1e-6);
+        // 中途反转：0.5 → 1 只走一半距离 → 一半时长
+        assert!((panel_secs(0.5, 1.0) - PANEL_OPEN_S * 0.5).abs() < 1e-6);
+        // 已经 95% 了：不再拖满，收在 35% 的下限
+        assert!((panel_secs(0.95, 1.0) - PANEL_OPEN_S * PANEL_MIN_SPAN).abs() < 1e-6);
+        assert!(panel_secs(0.5, 0.0) < panel_secs(1.0, 0.0), "收一半该比收整段快");
+    }
+
+    /// 淡入比缩放早收尾：点下去先显形（不能「半天不出来」），大小再慢慢稳住。
+    #[test]
+    fn 面板淡入早于缩放收尾() {
+        let a_half = seg(0.0, 1.0, PANEL_OPEN_ALPHA0, 0.5);
+        assert!(a_half.1 > 0.999, "中点就该全不透明，实测 {}", a_half.1);
+        assert!(a_half.0 < 0.999, "缩放此时还没到位，实测 {}", a_half.0);
+        // 段内 30%（440ms 时约 132ms，与旧版 124ms 同档）就全不透明：后半程只剩「长大」
+        assert!(seg(0.0, 1.0, PANEL_OPEN_ALPHA0, PANEL_FADE_U).1 > 0.999);
+        assert!(seg(0.0, 1.0, PANEL_OPEN_ALPHA0, 0.15).1 > 0.55, "15% 时就该看清了");
+        // 收起方向：整段匀速淡出（260ms 里掉干净，不在最后一帧「啪」地消失）
+        assert!((seg(1.0, 0.0, 1.0, 0.5).1 - 0.5).abs() < 0.01, "收起中点该淡到一半");
+        assert!(seg(1.0, 0.0, 1.0, 0.9).1 < 0.15, "收起尾段要落干净");
+        assert!(seg(1.0, 0.0, 1.0, 1.0).1.abs() < 1e-6);
+    }
+
+    /// 点下去第一帧就得看得见（用户：「点击后出现的时间可以早一点」）。
+    #[test]
+    fn 面板首帧就有淡影并逐帧加深() {
+        // 首帧：透明度从 PANEL_OPEN_ALPHA0 起跳（预跑一帧 → 约 0.23），不是从 0 慢慢淡进来
+        let (_, a_first) = panel_pop_seq(0);
+        assert!(
+            a_first >= 0.20,
+            "首帧只有 {a_first} 的可见度，用户会看成「没出来」"
+        );
+        // 之后单调加深（到 1 就停），段内 30% 收满
+        let mut last = -1.0f32;
+        for frame in 0..10u32 {
+            let (_, a) = panel_pop_seq(frame);
+            assert!(a >= last - 1e-6, "第 {frame} 帧倒退：{a} < {last}");
+            if a < 1.0 {
+                assert!(a > last, "第 {frame} 帧没在涨：{a} <= {last}");
+            }
+            last = a;
+        }
+        assert!(panel_pop_seq(1).1 > panel_pop_seq(0).1, "前两帧就该在变深");
+        let full = (PANEL_FADE_U * PANEL_OPEN_S * 60.0).ceil() as u32;
+        assert!(
+            panel_pop_seq(full).1 > 0.99,
+            "第 {full} 帧（段内 {}%）就该满不透明：{}",
+            PANEL_FADE_U * 100.0,
+            panel_pop_seq(full).1
+        );
+        // 缩放第 1→2 帧只挪 1% 出头（这一版曲线中段本来就快，但首帧不能一下跳到位）
+        let (s0, _) = panel_pop_seq(0);
+        let (s1, _) = panel_pop_seq(1);
+        assert!((s1 - s0).abs() < 0.02, "首帧缩放跳变 {s0} -> {s1}");
+    }
+
+    /// 半途改方向时**缩放与透明度都接着上一帧**（不跳回 0.80/全透明，否则反复点击会闪一下）。
+    #[test]
+    fn 面板反转时缩放与透明度连续() {
+        // 收起跑到一半（p=0.42、透明度 0.7）时又点开：新一段必须从 (0.42, 0.7) 起步
+        let p = 0.42f32;
+        let a_now = 0.7f32;
+        let (s_open, a_open) = seg(p, 1.0, a_now, 0.0);
+        let (s_close, a_close) = seg(p, 0.0, a_now, 0.0);
+        assert!((s_open - s_close).abs() < 1e-6, "改方向缩放不许跳变");
+        assert!((a_open - a_close).abs() < 1e-6, "改方向透明度不许跳变");
+        assert!((a_open - a_now).abs() < 1e-6, "透明度必须从上一帧的值接上");
+        assert!((s_open - panel_scale(p)).abs() < 1e-6, "{s_open}");
+        // 接着往上走，不会先掉回 0 再淡入
+        let (_, a_later) = seg(p, 1.0, a_now, 0.2);
+        assert!(a_later > a_now, "接上之后应继续变不透明：{a_later} <= {a_now}");
+    }
+
+    /// 起雾曲线：进度 0 → 0（几乎不糊）、1 → 1（配置值），单调，且「一长出来就带薄雾」。
+    #[test]
+    fn 面板起雾跟着时间均匀走() {
+        // 起点就压在「开始有雾」的门槛上（再低会被降采样噪声吃掉、白白浪费前 70ms），
+        // 终点正好是配置的目标模糊 —— 中间线性，整段 440ms 均匀起雾。
+        assert!((panel_fog_k(0.0) - 0.25).abs() < 1e-6, "起点该在起雾门槛上");
+        assert!((panel_fog_k(1.0) - 1.0).abs() < 1e-6, "终点该是配置值");
+        let mut last = -1.0f32;
+        for i in 0..=100 {
+            let v = panel_fog_k(i as f32 / 100.0);
+            assert!(v >= last - 1e-6 && (-1e-6..=1.0 + 1e-6).contains(&v), "回头：{v} < {last}");
+            last = v;
+        }
+        // 线性：等间隔抽样时每一步的增量相等（观感「整段均匀起雾」，不是前两帧糊满）
+        let d = |a: f32, b: f32| panel_fog_k(b) - panel_fog_k(a);
+        let step = d(0.0, 0.1);
+        for i in 0..9 {
+            let (a, b) = (i as f32 / 10.0, (i + 1) as f32 / 10.0);
+            assert!((d(a, b) - step).abs() < 1e-5, "{a}→{b} 的雾量不均匀：{} vs {step}", d(a, b));
+        }
+        // 头 1/4 时间还远没糊满：前 100ms 只走掉三成
+        assert!(
+            (panel_fog_k(0.25) - 0.4375).abs() < 1e-6,
+            "四分之一处的雾量不对：{}",
+            panel_fog_k(0.25)
+        );
+    }
+
+    /// 探针序列（60fps）与 live 共用同一套数学：首帧已有淡影、440ms 后到 1。
+    #[test]
+    fn 面板探针序列与动画同源() {
+        // 首帧不是 (0.80, 0)：live 第一拍也预跑了一帧、且从 PANEL_OPEN_ALPHA0 起
+        let (s0, a0) = panel_pop_seq(0);
+        assert!(
+            s0 >= PANEL_POP_FROM - 1e-6 && s0 <= PANEL_POP_FROM + 0.01,
+            "首帧缩放应停在 0.80 附近（预跑一帧）: {s0}"
+        );
+        assert!(a0 > 0.20, "探针首帧也该看得见：{a0}");
+        let end = (PANEL_OPEN_S * 60.0).ceil() as u32;
+        let (s, a) = panel_pop_seq(end);
+        assert!((s - 1.0).abs() < 1e-4 && (a - 1.0).abs() < 1e-4, "第 {end} 帧应到终态");
+    }
+    /// 弹出动画不许被「遮挡闸门 / 给 Dock 让帧」跳过（2026-11-27 回归：点铃铛时指针
+    /// 正压在 Dock 上，`dock_busy` 恒真，这两条闸门会把整段弹出动画让掉）。
+    #[test]
+    fn 面板动效不被遮挡闸门与让帧跳过() {
+        assert!(panel_pop_bypass(true, true), "面板动效期必须每拍都画");
+        assert!(!panel_pop_bypass(true, false), "静止的面板照常走遮挡闸门");
+        assert!(!panel_pop_bypass(false, true), "桌面卡没有这层豁免");
+        assert!(!panel_pop_bypass(false, false));
+    }
+
+    /// 铃铛弹簧：临界阻尼 → 收敛到目标、不过冲（hover 1.07 / 按下 0.90 都适用）。
+    #[test]
+    fn 铃铛弹簧收敛且不过冲() {
+        let dt = 1.0 / 60.0;
+        let x0 = 1.0f32;
+        for target in [0.90f32, 1.07, 1.0] {
+            let (mut k, mut v) = (x0, 0.0f32);
+            // 越过目标的幅度（起点不算）：target 在起点下方就看「往下冲过头多少」，反之亦然
+            let mut overshoot = 0.0f32;
+            for _ in 0..60 {
+                let (nk, nv) = spring_step(k, v, target, dt, 0.045);
+                k = nk;
+                v = nv;
+                if target < x0 {
+                    overshoot = overshoot.max(target - k);
+                } else {
+                    overshoot = overshoot.max(k - target);
+                }
+            }
+            assert!((k - target).abs() < 1e-3, "1s 内应收敛到 {target}，实测 {k}");
+            assert!(overshoot < 0.02, "过冲应很小：{overshoot:.4}（target {target}）");
+        }
+    }
+
+    /// Dock 进场起播那一拍不许吃「静置空转」的间隔（2026-11-27 回归：
+    /// 用户报「鼠标一移上去，图标一帧变大」——实测起播帧 gap=50.3ms 被当成 dt，
+    /// 显式欧拉一步 0→1.0，图标根本看不见「长上去」的过程）。
+    #[test]
+    fn dock进场起播不吃空闲间隔() {
+        let step = 1.0 / 200.0; // 200Hz 显示帧
+        // 起播帧：静置 50ms 的间隔只按一个显示帧推进
+        let dt = dock_anim_dt(0.05, step, true);
+        assert!((dt - step).abs() < 1e-9, "起播步长应是 {step}，实测 {dt}");
+        let (e, _) = minicard_cards::dock::step_ease(0.0, 0.0, 1.0, dt, 0.05);
+        assert!(e < 0.01, "起播一帧就长到 {e}（应 ≈0.005）");
+        // 60Hz：起播一帧 ≈4.5%，同样不是「一帧到位」
+        let dt60 = dock_anim_dt(0.05, 1.0 / 60.0, true);
+        let (e60, _) = minicard_cards::dock::step_ease(0.0, 0.0, 1.0, dt60, 0.05);
+        assert!(e60 < 0.05, "60Hz 起播一帧长到 {e60}");
+        // 收场同理：从 1.0 起播一帧只掉到 0.95 以上
+        let (back, _) = minicard_cards::dock::step_ease(1.0, 0.0, 0.0, dt60, 0.05);
+        assert!(back > 0.95, "收起起播一帧就掉到 {back}");
+        // 平时照吃真实帧间隔（不被钳成固定步长，掉帧时动画不变慢）
+        assert!((dock_anim_dt(0.006, step, false) - 0.006).abs() < 1e-9);
+        // 极端卡顿仍夹到 50ms 上界（守恒，别让 dt 无限大）
+        assert!((dock_anim_dt(2.0, step, false) - 0.05).abs() < 1e-9);
+        assert!((dock_anim_dt(0.0001, step, false) - 1.0 / 240.0).abs() < 1e-9);
     }
 }

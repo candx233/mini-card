@@ -1,7 +1,11 @@
 //! 音乐卡：`web/card.html` 的 `.card-music` / `.mc-*` 搬到 D2D（240×120）。
 //!
-//! 左封面（100×100 圆角 12 的 135° 强调色渐变 + 音符）· 右列（歌名 / 歌手 / 进度条 + 时间 /
+//! 左封面（100×100 圆角 12 的 135° 强调色渐变 + 音符）· 右列（歌名 / 歌手 / 通栏进度条 /
 //! 三个按钮）。图标全是 SVG 路径原文（音符、上一首、播放/暂停、下一首），走 `Path::svg`。
+//!
+//! 2026-11-29 用户「音乐卡你直接把时间去掉」：右列不再画 `分:秒`，进度条吃满整列宽。
+//! 纵向节奏保持原样（歌名块 / 条 / 按钮三块的位置一像素不动）：原来进度行高 10 是被时间
+//! 行盒撑出来的，时间一走，那 10 里的 5px 匀回上下两条外边距（7→9.5、8→10.5）。
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -17,7 +21,9 @@ use windows_numerics::Vector2;
 use minicard_draw::color::Palette;
 use minicard_draw::gradient;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, TextSpec};
-use minicard_draw::paint::{fill_round, pop_clip, push_clip, set_color, stroke_path, stroke_round};
+use minicard_draw::paint::{
+    fill_progress_pill, fill_round, pop_clip, push_clip, set_color, stroke_path, stroke_round,
+};
 use minicard_draw::path::Path;
 use minicard_draw::text::{Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
@@ -38,12 +44,6 @@ impl Music {
         }
         let pos = self.position_ms.min(self.duration_ms);
         (pos as f32 / self.duration_ms as f32 * 100.0).clamp(0.0, 100.0)
-    }
-
-    /// `renderMusic` 里的 `posTxt`：分:秒，两位
-    pub fn pos_text(&self) -> String {
-        let secs = (self.position_ms.min(self.duration_ms.max(self.position_ms)) / 1000) as u64;
-        format!("{:02}:{:02}", secs / 60, secs % 60)
     }
 }
 
@@ -194,11 +194,8 @@ pub struct Tokens {
     pub title_lh: f32,
     pub artist_fs: f32,
     pub artist_lh: f32,
-    pub prog_gap: f32,
     pub prog_mb: f32,
     pub bar_h: f32,
-    pub time_fs: f32,
-    pub time_lh: f32,
     pub acts_gap: f32,
     pub btn_w: f32,
     pub btn_h: f32,
@@ -222,7 +219,10 @@ impl Tokens {
             note_sz: 1.75 * r,
             note_stroke: 1.8,
             meta_gap: 0.3125 * r,
-            meta_mb: 0.4375 * r,
+            // 2026-11-29 去掉时间后重排：原来的 7 / 8 是「时间行盒比条高多出来的 5px」
+            // 由行内居中分走上下各 2.5px 的结果；时间一走，这 2.5px 直接写回两条外边距，
+            // 歌名块、条、按钮三块的 y 与改前逐项相同（右列三块合计仍 97.5 ≤ 100）。
+            meta_mb: 0.59375 * r,
             title_fs: 1.0 * r,
             title_lh: 1.0 * r * 1.25,
             // 2026-11-26 用户「歌手两个字可以稍微大一点，笔画不是很清晰」：
@@ -230,11 +230,8 @@ impl Tokens {
             // 歌名块高 41.25→42.5，右列三块合计 96.25→97.5 < 100，仍居中不溢出。
             artist_fs: 0.875 * r,
             artist_lh: 0.875 * r * 1.25,
-            prog_gap: 0.375 * r,
-            prog_mb: 0.5 * r,
+            prog_mb: 0.65625 * r,
             bar_h: 0.3125 * r, // `.mc-prog .bar` 把通条覆写成 0.3125rem（5px）
-            time_fs: 0.625 * r,
-            time_lh: 0.625 * r,
             acts_gap: 0.25 * r,
             btn_w: 2.125 * r,
             btn_h: 1.875 * r,
@@ -713,19 +710,19 @@ fn tree(t: &Tokens, m: &Music) -> Node {
             .style(|s| s.size(Dim::Pct(1.0), Dim::Px(t.artist_lh))),
         );
 
+    // 进度条：通栏（2026-11-29 去掉右侧时间后吃满整列 110px）。
+    // 行高 = 条高（5），上下外边距已经补掉了原来时间行盒让出的高度。
     let prog = Node::new(Dir::Row)
         .style(move |s| {
             s.size(Dim::Pct(1.0), Dim::Auto)
                 .align(Align::Center)
-                .gap(t.prog_gap)
                 .mar([0.0, 0.0, t.prog_mb, 0.0])
         })
         .child(
             Node::new(Dir::Row)
                 .id(9200)
                 .style(move |s| s.grow(1.0).basis(0.0).size(Dim::Auto, Dim::Px(t.bar_h))),
-        )
-        .child(text_node(&m.pos_text(), t.time_fs, t.time_lh, 400).id(9201));
+        );
 
     let mut acts = Node::new(Dir::Row).style(move |s| s.gap(t.acts_gap).align(Align::Center));
     for i in 0..3u32 {
@@ -829,12 +826,11 @@ fn paint_tree(
         return Ok(());
     }
 
-    // 进度条：底 + 填充
+    // 进度条：轨道 + 填充（填充裁进轨道药丸 —— 低进度时 D2D 圆角退化会戳出左圆头，
+    // 见 `fill_progress_pill`；与性能/磁盘卡、番茄钟同一条绘制口径）
     if pl.id == 9200 {
         let r = pl.rect;
-        let rad = t.bar_h / 2.0;
-        set_color(g, pal.track)?;
-        fill_round(
+        return fill_progress_pill(
             g,
             D2D_RECT_F {
                 left: r.x,
@@ -842,24 +838,10 @@ fn paint_tree(
                 right: r.right(),
                 bottom: r.bottom(),
             },
-            rad,
-        )?;
-        let w = r.w * m.pct() / 100.0;
-        if w > 0.0 {
-            // 基准 `.mc-prog .bar > i { background: var(--accent) }`
-            set_color(g, pal.accent)?;
-            fill_round(
-                g,
-                D2D_RECT_F {
-                    left: r.x,
-                    top: r.y,
-                    right: r.x + w,
-                    bottom: r.bottom(),
-                },
-                rad,
-            )?;
-        }
-        return Ok(());
+            m.pct(),
+            pal.track,  // 基准 `.mc-prog .bar` 底 = fg 25%
+            pal.accent, // 基准 `.mc-prog .bar > i { background: var(--accent) }`
+        );
     }
 
     // 按钮：吸附整像素的 1px 描边 + 居中图标
@@ -919,10 +901,9 @@ fn paint_tree(
     if let Some(spec) = pl.text() {
         let color = match pl.id {
             9102 => pal.muted,
-            9201 => pal.muted,
             _ => pal.fg,
         };
-        // 歌名 / 歌手 / 时间：只画正文，没有任何阴影/模糊副本
+        // 歌名 / 歌手：只画正文，没有任何阴影/模糊副本
         let mut marquee_drawn = false;
         // 歌名 / 歌手：放不下（溢出 > 2px）就来回滚 —— 浏览器 `musicMarquee`
         if pl.id == 9101 || pl.id == 9102 {
@@ -1025,8 +1006,9 @@ pub fn tree_hook(t: &Tokens, m: &Music) -> Node {
 mod tests {
     use super::*;
 
+    /// 2026-11-29 去掉时间：`pct` 的口径不变（含夹住 / 除零），时间文本一并删除。
     #[test]
-    fn 进度与时间文本() {
+    fn 进度百分比夹住且时长为零不除零() {
         let m = Music {
             title: "t".into(),
             artist: "a".into(),
@@ -1035,20 +1017,51 @@ mod tests {
             duration_ms: 240_000,
         };
         assert!((m.pct() - 25.4166).abs() < 0.01, "pct {}", m.pct());
-        assert_eq!(m.pos_text(), "01:01");
         // 超出时长要夹住
         let over = Music {
             position_ms: 999_000,
             ..m.clone()
         };
         assert!((over.pct() - 100.0).abs() < 0.001);
-        assert_eq!(over.pos_text(), "16:39");
         // 时长为 0 不能除零
         let zero = Music {
             duration_ms: 0,
             ..m
         };
         assert_eq!(zero.pct(), 0.0);
+    }
+
+    /// 2026-11-29 用户「音乐卡你直接把时间去掉吧」：右列只剩歌名块 / 条 / 按钮三块，
+    /// 不能有任何 `分:秒` 文本节点（旧 id 9201）；条本身仍在（9200）。
+    #[test]
+    fn 右列不再有时间文本() {
+        let t = Tokens::music(240.0, 120.0);
+        let m = Music {
+            title: "River Flows in You".into(),
+            artist: "Yiruma".into(),
+            playing: true,
+            position_ms: 83_000,
+            duration_ms: 221_000,
+        };
+        let tree = tree_hook(&t, &m);
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        fn walk(n: &Node, ids: &mut Vec<u32>, texts: &mut Vec<String>) {
+            ids.push(n.id);
+            if let minicard_draw::layout::Content::Text(s) = &n.content {
+                texts.push(s.s.clone());
+            }
+            for c in &n.children {
+                walk(c, ids, texts);
+            }
+        }
+        walk(&tree, &mut ids, &mut texts);
+        assert!(ids.contains(&9200), "进度条节点 9200 不见了");
+        assert!(!ids.contains(&9201), "时间节点 9201 还在");
+        assert!(
+            texts.iter().all(|s| !s.contains(':')),
+            "右列仍有分:秒 形态的文本：{texts:?}"
+        );
     }
 }
 
@@ -1158,9 +1171,13 @@ mod layout_budget_tests {
         assert!((t.artist_fs - 14.0).abs() < 0.01, "artist_fs = {:.2}", t.artist_fs);
         assert!((t.artist_lh - 17.5).abs() < 0.01, "artist_lh = {:.2}", t.artist_lh);
         let meta = t.title_lh + t.meta_gap + t.artist_lh;
-        let prog = t.time_lh.max(t.bar_h);
+        // 2026-11-29 去时间后进度行高 = 条高（原来是时间行盒 10）
+        let prog = t.bar_h;
         let total = meta + t.meta_mb + prog + t.prog_mb + t.btn_h;
         assert!(total <= 100.0, "右列三块合计 {total:.2} 超出内容区 100");
+        // 去掉时间省下的 5px 由两条外边距平分：条与歌名块 / 按钮的距离都不变
+        assert!((t.meta_mb - 9.5).abs() < 0.01, "meta_mb = {:.2}", t.meta_mb);
+        assert!((t.prog_mb - 10.5).abs() < 0.01, "prog_mb = {:.2}", t.prog_mb);
         // 与歌名仍差一档（14 < 16），歌手不能压过主标题
         assert!(t.artist_fs < t.title_fs - 1.0);
     }

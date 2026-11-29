@@ -40,6 +40,8 @@ pub struct Weather {
     pub code: u8,
     pub days: Vec<Day>,
     pub air: Option<String>,
+    /// 空气质量指数 AQI（2026-11-29 用户「空气质量换成空气良 + 数值」）；None = 没取到
+    pub aqi: Option<f64>,
     pub humidity: Option<i32>,
     /// 还没拿到快照（浏览器口径：整卡「等待数据…」）
     pub empty: bool,
@@ -375,10 +377,15 @@ fn tree(t: &Tokens, w: &Weather) -> Node {
         d3 = d3.child(col);
     }
 
-    // 底行：空气质量 / 湿度
-    let air = match (&w.air, w.humidity) {
-        (Some(a), _) if !a.trim().is_empty() => format!("空气质量 {a}"),
-        _ => "空气质量 --".to_string(),
+    // 底行：空气（等级 + AQI 数值）/ 湿度
+    // 2026-11-29 用户「空气质量换成空气良+数值」：不再写「空气质量」四个字，
+    // 改成「空气{等级} {AQI}」；AQI 缺失时只留等级，等级也没有才给「空气 --」。
+    let air = match (&w.air, w.aqi) {
+        (Some(a), Some(q)) if !a.trim().is_empty() && q >= 0.0 => {
+            format!("空气{} {}", a.trim(), q.round() as i64)
+        }
+        (Some(a), _) if !a.trim().is_empty() => format!("空气{}", a.trim()),
+        _ => "空气 --".to_string(),
     };
     let hum = match w.humidity {
         Some(h) if h >= 0 => format!("湿度 {h}%"),
@@ -691,6 +698,7 @@ mod tests {
             temp: Some(24.4),
             code: 2,
             air: Some("优".into()),
+            aqi: Some(23.0),
             humidity: Some(62),
             empty: false,
             error: false,
@@ -820,6 +828,7 @@ mod tests {
                 temp: Some(24.0),
                 code: 2,
                 air: Some("优".into()),
+                aqi: Some(23.0),
                 humidity: Some(50),
                 empty,
                 error,
@@ -845,6 +854,7 @@ mod tests {
             temp: Some(18.0),
             code: 3,
             air: Some("轻度污染".into()),
+            aqi: Some(128.0),
             humidity: Some(99),
             empty: false,
             error: false,
@@ -857,6 +867,69 @@ mod tests {
         }
         // 高低温保持 "--"
         assert!(texts.iter().filter(|s| s.as_str() == "--").count() >= 6);
+    }
+
+    /// 2026-11-29 用户「天气卡空气质量换成空气良+数值」：底行左侧 = 「空气{等级} {AQI}」；
+    /// 等级缺失时给「空气 --」，AQI 缺失时只留等级（不出现孤零零的数字）。
+    #[test]
+    fn 空气显示等级与aqi数值() {
+        let t = Tokens::weather(240.0, 180.0);
+        let base = Weather {
+            city: "绍兴市".into(),
+            temp: Some(18.0),
+            code: 3,
+            air: Some("良".into()),
+            aqi: Some(42.0),
+            humidity: Some(62),
+            empty: false,
+            error: false,
+            days: Vec::new(),
+        };
+        let mut texts = Vec::new();
+        collect_text(&tree_hook(&t, &base), &mut texts);
+        assert!(texts.iter().any(|s| s == "空气良 42"), "{texts:?}");
+        // AQI 没取到：只留等级，别显示「空气良 -1」
+        let no_aqi = Weather { aqi: None, ..base.clone() };
+        let mut texts = Vec::new();
+        collect_text(&tree_hook(&t, &no_aqi), &mut texts);
+        assert!(texts.iter().any(|s| s == "空气良"), "{texts:?}");
+        // 等级也没有
+        let none = Weather { air: None, aqi: None, ..base.clone() };
+        let mut texts = Vec::new();
+        collect_text(&tree_hook(&t, &none), &mut texts);
+        assert!(texts.iter().any(|s| s == "空气 --"), "{texts:?}");
+    }
+
+    /// 底行是 `justify-between`：最长的等级（严重污染）+ 3 位 AQI 与「湿度 99%」并排时
+    /// 左右两块不许撞上（撞上就是被 Clip 吃掉后半截）。
+    #[test]
+    fn 最长空气文案与湿度不撞车() {
+        let Some(te) = engine() else { return };
+        let t = Tokens::weather(240.0, 180.0);
+        let w = Weather {
+            city: "绍兴市".into(),
+            temp: Some(-8.0),
+            code: 3,
+            air: Some("严重污染".into()),
+            aqi: Some(480.0),
+            humidity: Some(99),
+            empty: false,
+            error: false,
+            days: Vec::new(),
+        };
+        let tree = tree_hook(&t, &w);
+        let mut m: &TextEngine = &te;
+        let pl = layout(&tree, (t.w, t.h), &mut m);
+        let air = find_id(&pl, 8200).expect("缺少底行空气文本 8200");
+        let hum = find_id(&pl, 8201).expect("缺少底行湿度文本 8201");
+        assert!(
+            air.rect.right() <= hum.rect.x + 0.01,
+            "底行撞车：空气右缘 {:.2} > 湿度左缘 {:.2}",
+            air.rect.right(),
+            hum.rect.x
+        );
+        // 仍在卡内（底行 y 不变）
+        assert!((air.rect.bottom() - 173.58).abs() < 0.8, "空气行底 {:.2}", air.rect.bottom());
     }
 }
 
