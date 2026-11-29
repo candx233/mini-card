@@ -444,8 +444,19 @@ struct DockWin {
     settle_t0: Option<Instant>,
     /// 名字气泡：进场进度 / 点击反馈文案（+ 显示时长）
     bubble_a: f32,
-    flash: Option<(String, Instant)>,
+    flash: Option<Flash>,
     flash_ms: f32,
+}
+
+/// 点击反馈气泡（「启动中… / 已启动 / 已切到前台 …」）。
+///
+/// `anchor` = **被点的那条图标下标**：气泡 x 每帧按它的视觉中心重算 —— 指针离开、整排
+/// 放大/收缩时图标中心会平移，气泡必须跟着走（用户：点完图标「启动中」定在原地不动）。
+/// 与 `dock.html` 的 `bubbleItem + placeBubble()` 同一口径。
+struct Flash {
+    text: String,
+    t0: Instant,
+    anchor: Option<usize>,
 }
 
 /// Dock 窗的「可点区域」（窗内逻辑矩形 + 是否已放开上方预留）。
@@ -1158,6 +1169,38 @@ fn dock_anim_dt(gap: f32, step: f32, flipped: bool) -> f32 {
     } else {
         dt
     }
+}
+
+/// 气泡锚点：**点击反馈按住被点的那条图标**（`flash_anchor`），否则跟悬停图标。
+/// 下标越界（重建后条目变少）时逐级退回。返回 `None` = 没有锚定图标。
+fn bubble_anchor_i(
+    geo: &minicard_cards::dock::Geo,
+    flash_anchor: Option<usize>,
+    hover_i: Option<usize>,
+) -> Option<usize> {
+    let ok = |i: usize| i < geo.cx.len();
+    if let Some(i) = flash_anchor.filter(|i| ok(*i)) {
+        return Some(i);
+    }
+    hover_i.filter(|i| ok(*i))
+}
+
+/// 气泡几何（窗内）：`(中心 x, 图标视觉顶边)`。没有锚定图标时 `cx` 退回指针位置、顶边为 `None`
+/// （气泡退回设计高度）。每帧重算 —— 指针离开后整排收缩，锚定图标的中心/顶边都在动，
+/// 写死一次就是「气泡定在原地、跟图标脱节」。
+fn bubble_geom(
+    geo: &minicard_cards::dock::Geo,
+    tk: &minicard_cards::dock::Tokens,
+    flash_anchor: Option<usize>,
+    hover_i: Option<usize>,
+    px: f32,
+) -> (f32, Option<f32>) {
+    let Some(i) = bubble_anchor_i(geo, flash_anchor, hover_i) else {
+        return (px, None);
+    };
+    let cx = geo.cx.get(i).copied().unwrap_or(px);
+    let top = tk.icon_bottom() - tk.size * geo.ks.get(i).copied().unwrap_or(1.0);
+    (cx, Some(top))
 }
 
 /// 面板贴靠位置（逻辑 px）：右缘对齐铃铛槽右缘（条右缘 − PAD），底边离条顶 `PANEL_GAP`。
@@ -2149,7 +2192,11 @@ pub fn run(
                                 if let Some(item) = cfg.dock.items.get(i) {
                                     // 气泡先说「启动中…」，真正的结果由工作线程回填
                                     if let Some(dw) = dock_win.as_mut() {
-                                        dw.flash = Some(("启动中…".to_string(), Instant::now()));
+                                        dw.flash = Some(Flash {
+                                            text: "启动中…".to_string(),
+                                            t0: Instant::now(),
+                                            anchor: Some(i),
+                                        });
                                         dw.flash_ms = 1.5;
                                         dw.last_sig = 0;
                                     }
@@ -2483,8 +2530,12 @@ pub fn run(
                         "activated" => ("已切到前台".to_string(), 1.2),
                         other => (format!("打开失败：{other}"), 2.2),
                     };
-                    let _ = i;
-                    dw.flash = Some((txt, Instant::now()));
+                    // 结果气泡继续挂在那条图标上（下标可能因中途重建越界 → 画的时候兜底）
+                    dw.flash = Some(Flash {
+                        text: txt,
+                        t0: Instant::now(),
+                        anchor: Some(i),
+                    });
                     dw.flash_ms = ms;
                     dw.last_sig = 0;
                 }
@@ -3197,7 +3248,7 @@ pub fn run(
                 let flash_left = dw
                     .flash
                     .as_ref()
-                    .map(|(_, t0)| dw.flash_ms - now.duration_since(*t0).as_secs_f32())
+                    .map(|f| dw.flash_ms - now.duration_since(f.t0).as_secs_f32())
                     .unwrap_or(-1.0);
                 if flash_left <= 0.0 {
                     dw.flash = None;
@@ -3220,17 +3271,26 @@ pub fn run(
                     };
                 }
                 let bubble_txt: Option<String> = if flash_left > 0.0 {
-                    dw.flash.as_ref().map(|(s, _)| s.clone())
+                    dw.flash.as_ref().map(|f| f.text.clone())
                 } else if dw.bubble_a > 0.01 {
                     hover_i.and_then(|i| cfg.dock.items.get(i).map(|it| it.name.clone()))
                 } else {
                     None
                 };
+                // 锚点：点击反馈挂在**被点的那条图标**上（指针移到别的图标 / 移出条也不换锚），
+                // 其余情况跟悬停图标；最后才退回指针位置。每帧重算 = 气泡跟着图标缩小、平移。
+                let flash_anchor = if flash_left > 0.0 {
+                    dw.flash.as_ref().and_then(|f| f.anchor)
+                } else {
+                    None
+                };
+                let (bubble_cx, bubble_icon_top) =
+                    bubble_geom(&geo, &tk, flash_anchor, hover_i, dw.px);
                 let bubble = bubble_txt.as_ref().map(|s| minicard_cards::dock::Bubble {
                     text: s.as_str(),
-                    cx: hover_i
-                        .and_then(|i| geo.cx.get(i).copied())
-                        .unwrap_or(dw.px),
+                    cx: bubble_cx,
+                    // 图标视觉顶边：图标缩小/放大时气泡跟着上下走（用户：启动中气泡定在原地）
+                    icon_top: bubble_icon_top,
                     alpha: dw.bubble_a,
                 });
 
@@ -4724,6 +4784,8 @@ fn dock_rebuild(
     dw.drag_from = None;
     dw.settle_t0 = None;
     dw.bubble_a = 0.0;
+    // 条目下标全变了：点击反馈的锚点不能再指向旧图标
+    dw.flash = None;
     dw.last_sig = 0;
     dw.region_open = false;
     dock_set_hit(&dw.t, false);
@@ -6131,5 +6193,63 @@ mod gfx_tests {
         // 极端卡顿仍夹到 50ms 上界（守恒，别让 dt 无限大）
         assert!((dock_anim_dt(2.0, step, false) - 0.05).abs() < 1e-9);
         assert!((dock_anim_dt(0.0001, step, false) - 1.0 / 240.0).abs() < 1e-9);
+    }
+
+    /// 点击反馈气泡必须**每帧**跟着被点的那条图标走：指针离开后整条从放大布局收回，
+    /// 图标视觉中心/顶边都会动，锚点写死一次就是用户报的「启动中定在原地不动」。
+    #[test]
+    fn 启动气泡跟着被点图标中心走() {
+        use minicard_cards::dock::{Geo, Tokens};
+        use minicard_core::config::{Dock, DockItem};
+        let mut d = Dock::default();
+        d.items = (0..3)
+            .map(|i| DockItem {
+                name: format!("app{i}"),
+                ..Default::default()
+            })
+            .collect();
+        d.size = 48;
+        let tk = Tokens::dock(&d);
+        let rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: 10.0,
+            bottom: 10.0,
+        };
+        let geo = Geo {
+            ks: vec![1.0, 1.5, 1.0],
+            cx: vec![100.0, 300.0, 500.0],
+            bar: rect,
+            ease: 1.0,
+            bell_cx: 0.0,
+            bell_rect: rect,
+        };
+        // 点击反馈：指针已经离开（hover=None）、最后位置 520 —— 仍然钉在被点的 [1] 上
+        let (cx, top) = bubble_geom(&geo, &tk, Some(1), None, 520.0);
+        assert_eq!(cx, 300.0);
+        assert_eq!(top, Some(tk.icon_bottom() - tk.size * 1.5));
+        // 同一图标收缩到 1×（中心 280、顶边下移）：气泡 x/顶边都跟着变（每帧重算，不是缓存值）
+        let shrunk = Geo {
+            ks: vec![1.0, 1.0, 1.0],
+            cx: vec![90.0, 280.0, 470.0],
+            ease: 0.0,
+            ..geo.clone()
+        };
+        let (cx2, top2) = bubble_geom(&shrunk, &tk, Some(1), None, 520.0);
+        assert_eq!(cx2, 280.0);
+        assert_eq!(top2, Some(tk.icon_bottom() - tk.size));
+        assert!(
+            top2.unwrap() > top.unwrap(),
+            "图标缩小时气泡顶边必须下移（{top:?} → {top2:?}）"
+        );
+        // 没有点击反馈时退回悬停图标；都没有才用指针位置（顶边 None = 设计高度）
+        let (cx3, top3) = bubble_geom(&shrunk, &tk, None, Some(2), 520.0);
+        assert_eq!(cx3, 470.0);
+        assert!(top3.is_some());
+        assert_eq!(bubble_geom(&shrunk, &tk, None, None, 520.0), (520.0, None));
+        // 重建后条目变少（锚点越界）→ 逐级退回，不 panic
+        let (cx4, _) = bubble_geom(&shrunk, &tk, Some(9), Some(0), 520.0);
+        assert_eq!(cx4, 90.0);
+        assert_eq!(bubble_geom(&shrunk, &tk, Some(9), None, 520.0), (520.0, None));
     }
 }

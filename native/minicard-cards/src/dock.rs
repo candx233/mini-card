@@ -168,6 +168,8 @@ pub struct Bubble<'a> {
     pub text: &'a str,
     /// 图标视觉中心（窗内 x）
     pub cx: f32,
+    /// 锚定图标的视觉顶边（窗内 y）；`None` = 没有锚定图标 → 用设计高度
+    pub icon_top: Option<f32>,
     /// 进场进度 0..1（`translateY(2px)` → 0，透明度同步）
     pub alpha: f32,
 }
@@ -241,12 +243,30 @@ pub fn hit_ticker(t: &Tokens, cx: f32, alpha: f32, x: f32, y: f32) -> bool {
 }
 
 
-/// 气泡的目标矩形（`alpha` 只影响那 2px 位移）
-pub fn bubble_rect(t: &Tokens, text_w: f32, cx: f32, alpha: f32) -> D2D_RECT_F {
+/// 气泡下沿距**图标视觉顶边**的目标间隙（逻辑 px）。
+/// 26 = 设计稿 `bar_h + 44` 在默认最大放大（1.55×）下量到的实际间隙；气泡跟着锚定图标走，
+/// 图标缩小时气泡一起落下来（用户 2026-11-29 报：点完图标「启动中」定在原地不动）。
+pub const BUBBLE_GAP: f32 = 26.0;
+
+/// 气泡的目标矩形（`alpha` 只影响那 2px 位移）。
+/// `icon_top` = 锚定图标的**视觉顶边**（窗内 y，随放大变化）；`None` = 没有锚定图标，
+/// 退回设计高度。气泡下沿 = `max(设计高度, 图标顶 − 26)`：
+/// 图标放大时不高于设计高度（不会压到顶出来的图标），缩小时跟着往下落。
+pub fn bubble_rect(
+    t: &Tokens,
+    text_w: f32,
+    cx: f32,
+    alpha: f32,
+    icon_top: Option<f32>,
+) -> D2D_RECT_F {
     let w = (text_w + 18.0).min(t.w * 0.9);
     let x = (cx - w / 2.0).clamp(6.0, (t.w - w - 6.0).max(6.0));
     // 玻璃条下沿就是窗口下沿：`bottom: bar-h + 44` 换算成窗内坐标
-    let bottom = t.h - (t.bar_h + 44.0) + 2.0 * (1.0 - alpha.clamp(0.0, 1.0));
+    let design = t.h - (t.bar_h + 44.0);
+    let bottom = match icon_top {
+        Some(top) => (top - BUBBLE_GAP).max(design),
+        None => design,
+    } + 2.0 * (1.0 - alpha.clamp(0.0, 1.0));
     D2D_RECT_F {
         left: x,
         top: bottom - 24.0,
@@ -1014,7 +1034,7 @@ pub fn paint(
                 let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
                 let _ = lay.GetMetrics(&mut m);
                 let tw = m.widthIncludingTrailingWhitespace;
-                let r = bubble_rect(t, tw, b.cx, b.alpha);
+                let r = bubble_rect(t, tw, b.cx, b.alpha, b.icon_top);
                 set_color(
                     g,
                     windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
@@ -1398,23 +1418,47 @@ mod tests {
         assert!((insert_mark_x(&t, &g.cx, 4) - (g.cx[3] + g.cx[4]) / 2.0).abs() < 1e-4);
     }
 
-    /// 气泡几何：高 24、条上方 44、左右夹紧在窗内、进场时下移 2px
+    /// 气泡几何：高 24、无锚点时在设计高度（条上方 44）、左右夹紧、进场时下移 2px
     #[test]
     fn 气泡位置与夹紧() {
         let d = dock_real();
         let t = Tokens::dock(&d);
-        let r = bubble_rect(&t, 60.0, t.w / 2.0, 1.0);
+        let r = bubble_rect(&t, 60.0, t.w / 2.0, 1.0, None);
         assert!((r.bottom - (t.h - t.bar_h - 44.0)).abs() < 1e-4, "{}", r.bottom);
         assert!((r.bottom - r.top - 24.0).abs() < 1e-4);
         assert!((r.right - r.left - 78.0).abs() < 1e-4); // 60 + 18
         // 进场中：底部低 2px
-        let r0 = bubble_rect(&t, 60.0, t.w / 2.0, 0.0);
+        let r0 = bubble_rect(&t, 60.0, t.w / 2.0, 0.0, None);
         assert!((r0.bottom - r.bottom - 2.0).abs() < 1e-4);
         // 靠左/靠右都不越出窗口
-        let l = bubble_rect(&t, 60.0, 0.0, 1.0);
+        let l = bubble_rect(&t, 60.0, 0.0, 1.0, None);
         assert!(l.left >= 5.99);
-        let rr = bubble_rect(&t, 60.0, t.w, 1.0);
+        let rr = bubble_rect(&t, 60.0, t.w, 1.0, None);
         assert!(rr.right <= t.w - 5.99);
+    }
+
+    /// 气泡跟着锚定图标：放大到 1.55× 时仍停在设计高度（不压图标），缩回 1× 时跟着图标落下来 26px
+    #[test]
+    fn 气泡跟着图标顶边缩放() {
+        let d = dock_real();
+        let t = Tokens::dock(&d);
+        let design = t.h - t.bar_h - 44.0;
+        let bottom = t.icon_bottom();
+        // 默认 mag=55 → 悬停图标 k=1.55：气泡仍在设计高度
+        let big = bubble_rect(&t, 60.0, t.w / 2.0, 1.0, Some(bottom - t.size * 1.55));
+        assert!((big.bottom - design).abs() < 1e-4, "放大态 {} 应贴设计高度", big.bottom);
+        // 图标缩回 1×（点完启动、指针离开）：气泡下沿 = 图标顶 − 26，比设计高度低 26
+        let small = bubble_rect(&t, 60.0, t.w / 2.0, 1.0, Some(bottom - t.size));
+        assert!(
+            (small.bottom - (design + 26.0)).abs() < 1e-4,
+            "缩回态 {} 应跟着图标下落 26",
+            small.bottom
+        );
+        // 跟着落下来以后仍然不压图标（气泡下沿在图标顶之上 26）
+        assert!((bottom - t.size - small.bottom - 26.0).abs() < 1e-4);
+        // 极端放大（1.75×）气泡也不会高过设计高度（设计高度就是防压图标的上限）
+        let huge = bubble_rect(&t, 60.0, t.w / 2.0, 1.0, Some(bottom - t.size * 1.75));
+        assert!((huge.bottom - design).abs() < 1e-4);
     }
 
     /// 临界阻尼：单步不会过冲，约 3τ 到 95%

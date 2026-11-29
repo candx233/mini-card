@@ -1,9 +1,13 @@
 //! 桌面窗口/进程的一点点 Win32 胶水（Dock 的「运行中」与点击行为用）。
 //!
-//! 口径与 `src-tauri/src/dock.rs` 的 `running_set / same_app` **保持一致**：
+//! 「运行中」的口径与 `src-tauri/src/dock.rs` 的 `running_set / same_app` **保持一致**：
 //! 只看**可见顶层窗口**（比枚举进程准：有 UI 才算「在跑」），exe 路径小写比较，
 //! 同一安装树也算同一应用（Steam 这类 launcher：条目是 Steam.exe，
 //! 真正开窗的是 bin\cef\…\steamwebhelper.exe）。
+//!
+//! ⚠️ **点击**不走可见口径：QQ 关到托盘后所有顶层窗都是 `IsWindowVisible=false`，
+//! 只看可见窗会匹配不到 → 再 ShellExecute 一个 QQ（用户报「dock 点开 QQ 还是新开 QQ」）。
+//! `click` 用 `all_windows()`（含隐藏/最小化），先激活已有窗口，真没有才启动。
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -338,6 +342,56 @@ fn ranked<'a>(wins: &'a [WinRow], keys: &[String], want_visible: bool) -> Vec<&'
     v.into_iter().map(|(w, _)| w).collect()
 }
 
+/// Dock 条目的主窗候选：**按目标 exe 路径**匹配（`same_app`：同一 exe / 同一安装树 /
+/// WindowsApps 同名），不走 `hit_keys` 的「名字包含」——Dock 的显示名可能带别的应用名
+/// （例：「QQ音乐」含「qq」），按名字包含匹配会把点击带到错误的实例上。
+/// 打分里的标题命中只用于在**同一个应用**的多个窗口里挑主窗（用 exe 主文件名当键）。
+fn pick_item<'a>(wins: &'a [WinRow], key: &str, want_visible: bool) -> Option<&'a WinRow> {
+    let stem = item_stem(key);
+    let title_keys: &[String] = if stem.is_empty() {
+        &[]
+    } else {
+        std::slice::from_ref(&stem)
+    };
+    let mut best: Option<(&WinRow, i64)> = None;
+    for w in wins {
+        if w.visible != want_visible || !usable(w) || !same_app(key, &w.exe) {
+            continue;
+        }
+        let score = score_of(w, title_keys);
+        if best.map_or(true, |(_, s)| score > s) {
+            best = Some((w, score));
+        }
+    }
+    best.map(|(w, _)| w)
+}
+
+/// 同一档里按「像主窗」从高到低排（隐藏窗要逐个试，见 `activate_item`）
+fn ranked_item<'a>(wins: &'a [WinRow], key: &str, want_visible: bool) -> Vec<&'a WinRow> {
+    let stem = item_stem(key);
+    let title_keys: &[String] = if stem.is_empty() {
+        &[]
+    } else {
+        std::slice::from_ref(&stem)
+    };
+    let mut v: Vec<(&WinRow, i64)> = wins
+        .iter()
+        .filter(|w| w.visible == want_visible && usable(w) && same_app(key, &w.exe))
+        .map(|w| (w, score_of(w, title_keys)))
+        .collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.into_iter().map(|(w, _)| w).collect()
+}
+
+/// 目标 exe 的主文件名（小写、去 `.exe`）：`E:\QQ\QQ.exe` → `qq`。
+/// 只给「同一应用多窗口里挑主窗」的**标题命中**打分用，不参与应用匹配。
+fn item_stem(key: &str) -> String {
+    base(key)
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .to_lowercase()
+}
+
 /// 抢前台四连兜底（与 `src-tauri/src/dock.rs:784-851` 同口径）：
 /// SetForegroundWindow → AttachThreadInput → 合成 ALT → SwitchToThisWindow；
 /// 全败抬到 z 顶 + 闪任务栏。返回值 = 是否真拿到前台。
@@ -442,9 +496,10 @@ fn keys_of(app: &str, aumid: &str) -> Vec<String> {
 
 /// 通知等场景：按应用名/AUMID 找到**已在运行**的窗口并切到前台。
 /// ① 可见窗（含最小化）直接用；没有才看 ② 隐藏窗（QQ 关到托盘 = 5 个 Chrome_WidgetWin_1
-/// 全 IsWindowVisible=false）。②里 QQ 的会话/子窗也会隐藏，外部 `SW_SHOW` 只能得到一个
-/// 空壳（2026-11-14 实测：720×640 只有 1 种颜色）——所以逐个拉起、验内容，空壳立刻藏回去，
-/// 一个都不像主窗就什么都不显示。只要认领到窗口就返回 true，调用方绝不能再 ShellExecute。
+/// 全 IsWindowVisible=false）。②里 QQ 的会话/子窗也会隐藏，外部拉起可能只能得到一个
+/// 空壳（2026-11-14 实测：720×640 只有 1 种颜色）——所以逐个「显示 + 抢前台 → 验内容」，
+/// 空壳立刻藏回去，一个都不像主窗就什么都不显示。只要认领到窗口就返回 true，
+/// 调用方绝不能再 ShellExecute。
 pub fn activate_app(app: &str, aumid: &str) -> bool {
     let keys = keys_of(app, aumid);
     if keys.is_empty() {
@@ -474,6 +529,9 @@ pub fn activate_app(app: &str, aumid: &str) -> bool {
             let cmd = if w.iconic { SW_RESTORE } else { SW_SHOW };
             let _ = ShowWindow(HWND(w.hwnd as *mut _), cmd);
         }
+        // ⚠️ 先抢前台、再验内容（2026-11-29 实测）：挂起的隐藏窗只 SW_SHOW 时
+        // PrintWindow 读到整块空白，会把真主窗误判成空壳；到前台后 Electron 才恢复绘制。
+        let fg = raise_window(w.hwnd);
         // 给 Electron 一帧时间把内容画出来（实测 ~100ms 足够；点击本来就在工作线程）
         std::thread::sleep(Duration::from_millis(180));
         match paints_content(w.hwnd) {
@@ -486,9 +544,11 @@ pub fn activate_app(app: &str, aumid: &str) -> bool {
                     w.hwnd
                 );
             }
-            _ => {
-                let fg = raise_window(w.hwnd);
-                minicard_shell::mlog!("通知激活：{app} 隐藏窗 hwnd={} 到前台={fg}", w.hwnd);
+            ink => {
+                minicard_shell::mlog!(
+                    "通知激活：{app} 隐藏窗 hwnd={} 到前台={fg}（墨迹 {ink:?}%）",
+                    w.hwnd
+                );
                 return true;
             }
         }
@@ -581,6 +641,11 @@ pub fn probe_content(hwnd: isize) -> Option<u32> {
 
 /// 点图标：**已在跑就切到前台**（没有前台窗口时先 restore），否则 ShellExecute 启动。
 /// 返回给日志用的一句话。
+///
+/// 枚举**全部顶层窗（含托盘隐藏）**：QQ 关到托盘时 5 个顶层窗都是 `IsWindowVisible=false`，
+/// 旧实现只看 `visible_windows()` → 匹配不到 → 再启动一个 QQ。隐藏窗先 `SW_SHOW`/`SW_RESTORE`
+/// 并抢前台（挂起窗要激活后才会恢复绘制，这时验内容才准），空壳窗藏回再换下一个；
+/// 全是空壳就什么都不显示，**绝不**借机再启动一个实例。
 pub fn click(item_path: &str, args: &str) -> String {
     // 验收钩子：模拟「打开要很久」的条目（不真启动应用），用来量点击期间帧是否还在走
     if let Ok(ms) = std::env::var("MC_DOCK_SLOW") {
@@ -590,29 +655,87 @@ pub fn click(item_path: &str, args: &str) -> String {
         }
     }
     let key = match_key(item_path);
-    let wins = visible_windows();
-    let mine: Vec<isize> = wins
-        .iter()
-        .filter(|(_, exe)| same_app(&key, exe))
-        .map(|(h, _)| *h)
-        .collect();
-    if !mine.is_empty() {
-        unsafe {
-            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-            let target = *mine.first().unwrap();
-            if fg.0 as isize == target {
-                let _ = ShowWindow(HWND(target as *mut _), SW_MINIMIZE);
-                return "minimized".into();
-            }
-            let _ = ShowWindow(HWND(target as *mut _), SW_RESTORE);
-            let _ = SetForegroundWindow(HWND(target as *mut _));
-        }
-        return "activated".into();
+    // 网址 / 文件夹 / `shell:` 这类没有可匹配的 exe：直接交给 ShellExecute
+    if key.is_empty() || key.starts_with("http") || key.contains("://") || key.starts_with("shell:")
+    {
+        return launch_result(item_path, args);
     }
+    match activate_item(&key) {
+        Some(r) => r.to_string(),
+        None => launch_result(item_path, args),
+    }
+}
+
+fn launch_result(item_path: &str, args: &str) -> String {
     match launch(item_path, args) {
         Ok(()) => "launched".into(),
         Err(e) => format!("launch-failed: {e}"),
     }
+}
+
+/// 已有窗口 → 激活它：`Some("minimized" | "activated")`；真的没有窗口才 `None`（允许启动）。
+fn activate_item(key: &str) -> Option<&'static str> {
+    let wins = all_windows();
+
+    // ① 可见窗（含最小化）：与旧行为一致 —— 已在前台就最小化，否则还原 + 抢前台
+    if let Some(w) = pick_item(&wins, key, true) {
+        let h = HWND(w.hwnd as *mut _);
+        unsafe {
+            if GetForegroundWindow() == h {
+                let _ = ShowWindow(h, SW_MINIMIZE);
+                minicard_shell::mlog!("dock 点击：{key} 已在前台 → 最小化");
+                return Some("minimized");
+            }
+            // 最小化才 SW_RESTORE；正常可见/最大化的别还原成小窗
+            let _ = ShowWindow(h, if w.iconic { SW_RESTORE } else { SW_SHOW });
+        }
+        let fg = raise_window(w.hwnd);
+        minicard_shell::mlog!(
+            "dock 点击：{key} 可见窗 hwnd={} 到前台={fg}",
+            w.hwnd
+        );
+        return Some("activated");
+    }
+
+    // ② 隐藏窗（QQ 关到托盘走这条）：按「像主窗」排序后逐个拉起、验内容
+    let cands = ranked_item(&wins, key, false);
+    if cands.is_empty() {
+        return None;
+    }
+    for w in cands {
+        unsafe {
+            let cmd = if w.iconic { SW_RESTORE } else { SW_SHOW };
+            let _ = ShowWindow(HWND(w.hwnd as *mut _), cmd);
+        }
+        // ⚠️ 先抢前台、再验内容（2026-11-29 实测）：QQ 藏到托盘后窗口是「挂起」的，
+        // 只 SW_SHOW 不激活时 PrintWindow 读到整块空白（墨迹 0%），会把它误判成空壳藏回去；
+        // 到前台后 Electron 才恢复绘制（同一窗口墨迹 63%）。顺序反了 = 点了 QQ 什么都不出来。
+        let fg = raise_window(w.hwnd);
+        // 给 Electron 一帧时间把内容画出来（与 `activate_app` 同一口径）
+        std::thread::sleep(Duration::from_millis(180));
+        let mut ink_seen = None;
+        if let Some(ink) = paints_content(w.hwnd) {
+            if ink < 3 {
+                unsafe {
+                    let _ = ShowWindow(HWND(w.hwnd as *mut _), SW_HIDE);
+                }
+                minicard_shell::mlog!(
+                    "dock 点击：{key} 隐藏窗 hwnd={} 是空壳（墨迹 {ink}%），跳过",
+                    w.hwnd
+                );
+                continue;
+            }
+            ink_seen = Some(ink);
+        }
+        minicard_shell::mlog!(
+            "dock 点击：{key} 隐藏窗 hwnd={} 已显示并到前台={fg}（墨迹 {ink_seen:?}%）",
+            w.hwnd
+        );
+        return Some("activated");
+    }
+    // 全是空壳：宁可什么都不显示，也不能借机再启动一个实例（同 `activate_app`）
+    minicard_shell::mlog!("dock 点击：{key} 只有空壳隐藏窗，放弃显示（不重开实例）");
+    Some("activated")
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -917,5 +1040,64 @@ mod tests {
         assert!(k.iter().any(|x| x == "wechat"), "{k:?}");
         assert!(k.iter().any(|x| x == "tencent.wechat"), "{k:?}");
         assert!(!keys_of("", "").iter().any(|x| x.is_empty()));
+    }
+
+    /// Dock 点击：QQ 关到托盘（顶层窗全隐藏）时按**目标 exe** 选主窗 —— 旧实现只枚举
+    /// 可见窗，匹配不到就 ShellExecute，于是「点开 QQ 还是新开 QQ」（2026-11-29 用户报）。
+    #[test]
+    fn 点图标优先激活隐藏主窗() {
+        let key = r"e:\qq\qq.exe";
+        let wins = vec![
+            row(800, r"e:\qq\qq.exe", "QQ", 560, 256, 800, 600, false, false, 0),
+            row(801, r"e:\qq\qq.exe", "QQ", 434, 199, 1054, 695, false, false, 0),
+            row(802, r"e:\qq\qq.exe", "QQ", 959, 555, 48, 39, false, false, 0),
+            row(803, r"d:\other\qq.exe", "QQ", 0, 0, 1200, 800, false, false, 0),
+        ];
+        assert!(
+            pick_item(&wins, key, true).is_none(),
+            "全隐藏时可见档必然是空的（就是旧实现的漏点）"
+        );
+        let order: Vec<isize> = ranked_item(&wins, key, false)
+            .iter()
+            .map(|w| w.hwnd)
+            .collect();
+        assert_eq!(
+            order,
+            vec![801, 800],
+            "主面板第一；小工具窗被可用性过滤；别的目录的同名 exe 不进候选"
+        );
+    }
+
+    /// Dock 点击按「同一安装树」认窗口（Steam 的 helper 在子目录），别把别的安装当成自己
+    #[test]
+    fn 点图标按安装树匹配窗口() {
+        let steam = r"g:\steam\steam.exe";
+        let wins = vec![
+            row(
+                900,
+                r"g:\steam\bin\cef\cef.win7\steamwebhelper.exe",
+                "Steam",
+                0,
+                0,
+                1200,
+                800,
+                true,
+                false,
+                0,
+            ),
+            row(901, r"d:\steam\steam.exe", "Steam", 0, 0, 1000, 700, true, false, 0),
+        ];
+        assert_eq!(
+            pick_item(&wins, steam, true).unwrap().hwnd,
+            900,
+            "同一安装树的 helper 窗要认"
+        );
+        assert!(
+            pick_item(&wins[1..], steam, true).is_none(),
+            "不同安装树的同名 exe 不算"
+        );
+        assert_eq!(item_stem(steam), "steam");
+        assert_eq!(item_stem(r"E:\QQ\QQ.EXE"), "qq", "扩展名大小写都要去掉");
+        assert_eq!(item_stem(""), "");
     }
 }
