@@ -392,6 +392,38 @@ fn item_stem(key: &str) -> String {
         .to_lowercase()
 }
 
+/// 可见窗兜底：没有「像主窗」的窗口时，按面积挑最大的可见窗 —— 保留旧行为的最小语义，
+/// 避免「应用其实在跑（只有小工具条/辅助窗）却又被启动一个」。
+fn pick_any_visible<'a>(wins: &'a [WinRow], key: &str) -> Option<&'a WinRow> {
+    wins.iter()
+        .filter(|w| w.visible && same_app(key, &w.exe))
+        .max_by_key(|w| {
+            let (ww, hh) = size_of_window(w);
+            ww.max(0) * hh.max(0)
+        })
+}
+
+/// 激活一个可见窗：已在前台就最小化（macOS 惯例），最小化的还原，其余抬到前台。
+fn activate_visible(w: &WinRow) -> &'static str {
+    let h = HWND(w.hwnd as *mut _);
+    unsafe {
+        if GetForegroundWindow() == h {
+            let _ = ShowWindow(h, SW_MINIMIZE);
+            minicard_shell::mlog!("dock 点击：{} 已在前台 → 最小化", w.exe);
+            return "minimized";
+        }
+        // 最小化才 SW_RESTORE；正常可见/最大化的别还原成小窗
+        let _ = ShowWindow(h, if w.iconic { SW_RESTORE } else { SW_SHOW });
+    }
+    let fg = raise_window(w.hwnd);
+    minicard_shell::mlog!(
+        "dock 点击：{} 可见窗 hwnd={} 到前台={fg}",
+        w.exe,
+        w.hwnd
+    );
+    "activated"
+}
+
 /// 抢前台四连兜底（与 `src-tauri/src/dock.rs:784-851` 同口径）：
 /// SetForegroundWindow → AttachThreadInput → 合成 ALT → SwitchToThisWindow；
 /// 全败抬到 z 顶 + 闪任务栏。返回值 = 是否真拿到前台。
@@ -679,22 +711,12 @@ fn activate_item(key: &str) -> Option<&'static str> {
 
     // ① 可见窗（含最小化）：与旧行为一致 —— 已在前台就最小化，否则还原 + 抢前台
     if let Some(w) = pick_item(&wins, key, true) {
-        let h = HWND(w.hwnd as *mut _);
-        unsafe {
-            if GetForegroundWindow() == h {
-                let _ = ShowWindow(h, SW_MINIMIZE);
-                minicard_shell::mlog!("dock 点击：{key} 已在前台 → 最小化");
-                return Some("minimized");
-            }
-            // 最小化才 SW_RESTORE；正常可见/最大化的别还原成小窗
-            let _ = ShowWindow(h, if w.iconic { SW_RESTORE } else { SW_SHOW });
-        }
-        let fg = raise_window(w.hwnd);
-        minicard_shell::mlog!(
-            "dock 点击：{key} 可见窗 hwnd={} 到前台={fg}",
-            w.hwnd
-        );
-        return Some("activated");
+        return Some(activate_visible(w));
+    }
+    // ①b 可见但没有「像主窗」的窗口（只有小工具条 / 无尺寸的辅助窗）：仍按旧行为激活面积最大的
+    // 那个可见窗，避免「本来在跑却因为窗口太小而再启动一个实例」。
+    if let Some(w) = pick_any_visible(&wins, key) {
+        return Some(activate_visible(w));
     }
 
     // ② 隐藏窗（QQ 关到托盘走这条）：按「像主窗」排序后逐个拉起、验内容
@@ -1099,5 +1121,27 @@ mod tests {
         assert_eq!(item_stem(steam), "steam");
         assert_eq!(item_stem(r"E:\QQ\QQ.EXE"), "qq", "扩展名大小写都要去掉");
         assert_eq!(item_stem(""), "");
+    }
+
+    /// 只有小工具窗（都过不了「像主窗」门槛）时，也要按可见兜底认领 —— 别因为窗口太小
+    /// 就判「没在跑」再启动一个实例。
+    #[test]
+    fn 只有小窗时也不误启动() {
+        let key = r"e:\tool\clip.exe";
+        let wins = vec![
+            row(950, r"e:\tool\clip.exe", "Clip", 0, 0, 48, 39, true, false, 0),
+            row(951, r"e:\tool\clip.exe", "Clip", 0, 0, 100, 80, true, false, 0),
+            row(952, r"e:\tool\clip.exe", "Clip", 0, 0, 800, 600, false, false, 0),
+        ];
+        assert!(
+            pick_item(&wins, key, true).is_none(),
+            "两个可见窗都太小，过不了可用性过滤"
+        );
+        let w = pick_any_visible(&wins, key).expect("仍有可见窗 → 不该回退启动");
+        assert_eq!(w.hwnd, 951, "兜底按面积挑最大的可见窗");
+        assert!(
+            pick_any_visible(&wins[2..], key).is_none(),
+            "只剩隐藏窗时兜底也不该命中"
+        );
     }
 }

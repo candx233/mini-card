@@ -28,7 +28,7 @@
 | AC2 | 隐藏窗候选按「像主窗」排序，空壳窗跳过、主面板最终被拉起；绝不回退 ShellExecute | 隔离 `APPDATA` 起第二份 `--live`（`MC_LIVE_INSTANCE`）+ `MC_DOCK_CLICK=12`，读日志 | 通过（见 EVIDENCE §4） |
 | AC3 | 点击反馈气泡的 x 每帧 == 被点图标的实时视觉中心；y 每帧 == `max(设计高度, 图标视觉顶边 − 26)`；指针离开后图标从 1.5× 缩回 1×，气泡跟着下移 | 逐帧 trace（x/icon_cx/icon_top/ease/px/hover）+ `MC_DOCK_DUMP_SEQ` 帧量气泡 bbox | 通过（见 EVIDENCE §5） |
 | AC4 | 气泡不压图标：图标放大（1.55×/1.75×）时气泡不高于设计高度 `h − bar_h − 44`；缩回后与图标顶边保持 26px | 单测 `气泡跟着图标顶边缩放` / `气泡位置与夹紧` | 通过 |
-| AC5 | 无回归：全部 crate 单测绿 | core 55 / cards 153 / draw 66 / bin 64 / shell 4 / src-tauri 23 | 通过 |
+| AC5 | 无回归：全部 crate 单测绿 | core 55 / cards 153 / draw 66 / bin 65 / shell 4 / src-tauri 23 | 通过 |
 
 ## 非目标
 

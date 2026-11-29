@@ -125,7 +125,7 @@ anchor=12 cx=811.80 icon_cx=811.80 ease=0.000 px=484.0 hover=None
 ## 6. 单测与全量回归
 
 ```
-cargo test --manifest-path native/minicard-bin/Cargo.toml     → 64 passed, 0 failed, 1 ignored
+cargo test --manifest-path native/minicard-bin/Cargo.toml     → 65 passed, 0 failed, 1 ignored
 cargo test --manifest-path native/minicard-cards/Cargo.toml   → 153 passed, 0 failed
 cargo test --manifest-path native/minicard-core/Cargo.toml    → 55 passed, 1 ignored
 cargo test --manifest-path native/minicard-draw/Cargo.toml    → 66 passed
@@ -138,6 +138,8 @@ cargo test --manifest-path src-tauri/Cargo.toml               → 23 passed
 - `appwin::tests::点图标优先激活隐藏主窗`：全隐藏时可见档为空（旧漏点）；`ranked_item` 选中
   1054×695 主面板、过滤 48×39 工具窗、不误认别的目录同名 exe。
 - `appwin::tests::点图标按安装树匹配窗口`：Steam helper 在子目录也算同一应用。
+- `appwin::tests::只有小窗时也不误启动`：只剩 48×39/100×80 两个可见小窗时，`pick_item`
+  为空但 `pick_any_visible` 仍认领（按面积最大的 100×80），不回退 `ShellExecute`。
 - `live::gfx_tests::启动气泡跟着被点图标中心走`：`bubble_geom` 的锚点优先级、x 跟随、
   `icon_top` 下移、越界兜底。
 - `dock::tests::气泡跟着图标顶边缩放`：1.55× 贴设计高度、1× 下落 26、1.75× 不高于设计高度。
@@ -177,17 +179,17 @@ cargo test --manifest-path src-tauri/Cargo.toml               → 23 passed
 串行重建（必须先 native，`build.rs` 会把它嵌进主 exe）：
 
 ```
-cargo build --release --manifest-path native/minicard-bin/Cargo.toml   → 1m16s，0 警告
-cargo build --release --manifest-path src-tauri/Cargo.toml            → 2m03s（先停掉正在跑的 mini-card，否则 link 时 exe 被占用）
+cargo build --release --manifest-path native/minicard-bin/Cargo.toml   → 29.6s（增量），0 警告
+cargo build --release --manifest-path src-tauri/Cargo.toml            → 54.2s（先停掉正在跑的 mini-card，否则 link 时 exe 被占用）
 ```
 
 重启后：
 
 | 项 | 值 |
 |---|---|
-| release native `minicard-bin.exe` SHA-256 | `3F0DF09979E4982758BF07C6D66E448C9ED4240CB182A4C0CF73CD31E7C83BC6` |
+| release native `minicard-bin.exe` SHA-256 | `9DF0E9FA80584735386653315C948F31FE13C6191ADFCBE69CAB8980E0339433` |
 | `%APPDATA%\mini-card\native\0.1.5\minicard-bin.exe` SHA-256 | 同上（`native_embed::ensure` 字节比较后自动覆盖） |
-| 进程 | `mini-card.exe`（21:50:10）+ `minicard-bin.exe --live --blur 5`（21:50:11） |
+| 进程 | `mini-card.exe`（21:54:37）+ `minicard-bin.exe --live --blur 5`（21:54:37） |
 | Dock 窗 | `MiniCardLive · Dock` @ (362,831) 1196×236，`IsWindowVisible=true` |
 | 部署后的 native 再跑一次 QQ 点击探针 | `主面板可见=True，进程数 4 -> 4，exit=0` |
 
