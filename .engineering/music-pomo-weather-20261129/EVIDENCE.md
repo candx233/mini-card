@@ -8,14 +8,14 @@
 
 ```text
 native/minicard-bin/target/release/minicard-bin.exe
-  sha256 F5412D309F7E4FFF70672F09912384DAC0C3802FE2D0B8487DB0D73FB73D6580
+  sha256 293098F8A370F7BA90774E508085C1A9B69E1AE7149B05E298E1ABF8422EA6F9
 %APPDATA%/mini-card/native/0.1.5/minicard-bin.exe
-  sha256 F5412D309F7E4FFF70672F09912384DAC0C3802FE2D0B8487DB0D73FB73D6580  ← 一致
+  sha256 293098F8A370F7BA90774E508085C1A9B69E1AE7149B05E298E1ABF8422EA6F9  ← 一致
 src-tauri/target/release/mini-card.exe
-  sha256 8716E79508CF983BED526DC151F2BD7A51A53289F109132165007DCE9061DC60
+  sha256 9F082DCA79138EDDFEEE229821643057A525ABC66809361F436C0566D619F246
 ```
 
-进程：`mini-card.exe` + `minicard-bin.exe --live` 已用该构建重启（2026-11-29 20:52:09）；
+进程：`mini-card.exe` + `minicard-bin.exe --live` 已用该构建重启（2026-11-29 21:00:55）；
 原生日志 `live：8 张卡窗口（磁吸 开，固定间距 15px）`、`dock 运行点：4/17`、`天气已刷新：绍兴市 10.2° 预报 3 天`。
 
 最终构建的探针 dump 与出图时的 dump 复跑对比：番茄钟（40% / 1%）与天气卡**逐字节相同**；
@@ -86,13 +86,13 @@ src-tauri       cargo build --release →  0 警告
 按钮盒（47×25 / 完成态 100×25）、行 y=82.80、`hit()` 的 id 映射全部不变；
 图标一改 18px、二改 **24px**、描边 2.2（= 音乐卡按钮同款），web 侧 `.pm-btn svg { 1.5rem }` 同理。
 
-### 6b. 二改 / 三改：图标尺寸 + 重置箭头（1× 墨迹实测，`icons_measure_v6.py`）
+### 6b. 二改 / 三改：图标尺寸 + 重置箭头（1× 墨迹实测，`icons_measure_v7.py`）
 
 | 图标 | 一改 1× 墨迹 | 二改（描边 V） | 三改（实心圆角三角头） | 按钮内中心偏移 |
 |---|---|---|---|---|
 | 设定 ▶ | 8×10 | 13×15 | **13×15** | dx +1.0 / dy −1.0（三角重心右移是刻意的光学居中） |
 | 运行 ⏸ | 7×9 | 9×15 | **9×15** | dx −0.5 / dy 0 |
-| 运行 ↺ | 12×12（钩子浮在缺口里） | 19×17（外侧分叉独大） | **17×17**（左右对称） | dx −0.5 / dy 0 |
+| 运行 ↺ | 12×12（钩子浮在缺口里） | 19×17（外侧分叉独大） | **18×17**（左右对称，四改再放大更圆） | **dx 0.0 / dy 0.0** |
 
 三个图标都落在 47×25 / 100×25 的按钮框内（最大 17×17），无裁切、不压描边。
 按钮盒、条、按钮行 y 全部未动（布局 dump 与一改逐项相同）。
@@ -167,7 +167,7 @@ src-tauri       cargo build --release →  0 警告
 | `before_*.bgra` / `after_*.bgra` / `b2_*` / `a2_*` | 1× / 2× 离屏探针原图（BGRA + 尺寸 .txt） |
 | `*_layout.txt` | 探针 `--debug-layout` 的布局 dump（改前/改后） |
 | `verify_bars.py` | 越界/墨迹/回归三项量化（本文件 §4–§5 的数字来源） |
-| `icons_measure_v3.py` / `icons_measure_v4.py` / `icons_measure_v6.py` | 图标墨迹 bbox 与按钮内居中偏移（§6b 的数字来源） |
+| `icons_measure_v3.py` / `icons_measure_v4.py` / `icons_measure_v7.py` | 图标墨迹 bbox 与按钮内居中偏移（§6b 的数字来源） |
 | `icons_v1v2.py` / `icons_zoom.py` / `buttons_zoom.py` | 图标 v1→v2 对照、10× 放大、web vs native 按钮对照 |
 | `sheet.py` / `pomo_set_sheet.py` / `grab_live.py` / `cards_geom.py` | 对照图与抓屏脚本 |
 | `lab_shot.mjs` / `web_shot2.mjs` | 无头 Edge：图标试验台截图 / card.html 四态渲染（含 computed 几何） |
@@ -184,4 +184,5 @@ src-tauri       cargo build --release →  0 警告
   （避免出现「等级良、数字 50」）。中国天气网与 Open-Meteo 的刷新节奏未改（30 分钟一刷）。
 - 旧缓存（无 `aqi` 字段）会先显示「空气{等级}」不带数字，等下一次天气刷新后补上 AQI（最多 30 分钟；
   启动时一定会拉一次，实测日志「天气已刷新」）。
+
 
