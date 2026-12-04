@@ -31,13 +31,16 @@ use windows::Win32::Graphics::Gdi::{
     FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL};
+use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmGetOpenStatus};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    VK_RETURN,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -384,6 +387,8 @@ struct NativeMain {
     te: TextEngine,
     hwnd: HWND,
     anim: Option<PageAnim>,
+    /// 已向系统登记 WM_MOUSELEAVE（离开窗口要清 hover）。
+    tracking_mouse: bool,
     dpi: f32,
     state: MainState,
     /// 上一次成功落盘后的状态；只把两者差值写回 config，避免覆盖外部改动。
@@ -488,6 +493,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         te,
         hwnd,
         anim: None,
+        tracking_mouse: false,
         dpi,
         state,
         baseline,
@@ -1771,11 +1777,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let x = (lp.0 & 0xffff) as i16 as f32 * 96.0 / dpi;
                 let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 * 96.0 / dpi;
                 nm.pressed = nm.hit_at(x, y);
+                nm.state.pressed = nm.pressed;
+                if nm.pressed.is_some() {
+                    // 抓住鼠标：拖到窗外松手也能收到 WM_LBUTTONUP，按下滑杆/按钮不会「卡住」。
+                    let _ = SetCapture(hwnd);
+                }
                 if let Some(id) = nm.pressed {
                     if !nm.begin_drag(id, x) {
                         nm.handle_hit(id);
                     }
                 }
+                let _ = nm.paint();
             }
             LRESULT(0)
         }
@@ -1783,7 +1795,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !p.is_null() {
                 let nm = &mut *p;
                 nm.pressed = None;
+                nm.state.pressed = None;
+                let _ = ReleaseCapture();
                 nm.end_drag();
+                let _ = nm.paint();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if !p.is_null() {
+                let nm = &mut *p;
+                if nm.pressed.is_some() || nm.drag.is_some() {
+                    nm.pressed = None;
+                    nm.state.pressed = None;
+                    nm.end_drag();
+                    let _ = nm.paint();
+                }
             }
             LRESULT(0)
         }
@@ -1817,6 +1844,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             if !p.is_null() {
                 let nm = &mut *p;
+                if !nm.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    nm.tracking_mouse = true;
+                }
                 let dpi = nm.dpi;
                 let x = (lp.0 & 0xffff) as i16 as f32 * 96.0 / dpi;
                 let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 * 96.0 / dpi;
@@ -1828,6 +1865,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if id != nm.hover {
                     nm.hover = id;
                     nm.state.hover = id;
+                    let _ = nm.paint();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if !p.is_null() {
+                let nm = &mut *p;
+                nm.tracking_mouse = false;
+                if nm.hover.is_some() {
+                    nm.hover = None;
+                    nm.state.hover = None;
                     let _ = nm.paint();
                 }
             }
@@ -1982,3 +2031,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
+
+
+
+

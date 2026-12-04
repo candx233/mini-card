@@ -67,6 +67,8 @@ pub struct MainState {
     pub search_query: String,
     pub city_input: String,
     pub hover: Option<u32>,
+    /// 鼠标按下中的控件 id（只影响绘制反馈，不落盘）。
+    pub pressed: Option<u32>,
     pub settings_scroll: f32,
     /// Dock 页内容高于视口时滚动（内容底 712，窗口 670 时最大 72）。
     pub dock_scroll: f32,
@@ -369,6 +371,7 @@ impl Default for MainState {
             search_query: String::new(),
             city_input: "绍兴".into(),
             hover: None,
+            pressed: None,
             settings_scroll: 0.0,
             dock_scroll: 0.0,
             update_checking: false,
@@ -451,6 +454,7 @@ mod tests {
         let mut ui = base.clone();
         ui.page = Page::Lib;
         ui.hover = Some(7);
+        ui.pressed = Some(7);
         ui.settings_scroll = 40.0;
         ui.search_query = "perf".into();
         ui.update_checking = true;

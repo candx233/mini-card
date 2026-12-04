@@ -203,20 +203,48 @@ fn stroke_a(
     g.stroke_round(d(x, y, w, h), rad, width)
 }
 
-pub(crate) fn switch(g: &Gfx, x: f32, y: f32, on: bool, accent: Rgb) -> Result<()> {
-    if on {
-        fill(g, x, y, 38.0, 23.0, 11.5, accent)?;
+pub(crate) fn switch(
+    g: &Gfx,
+    st: &MainState,
+    id: u32,
+    x: f32,
+    y: f32,
+    on: bool,
+    accent: Rgb,
+) -> Result<()> {
+    let hovered = st.hover == Some(id);
+    let pressed = st.pressed == Some(id);
+    // hover 轻提亮/加深，按下再深一档；knob 按下时朝对侧挪 1px，给一点「被按住」的手感。
+    let track = if on {
+        if pressed {
+            mix(accent, FG, 0.16)
+        } else if hovered {
+            mix(accent, (255, 255, 255), 0.10)
+        } else {
+            accent
+        }
+    } else if pressed {
+        (203, 209, 218)
+    } else if hovered {
+        (214, 219, 226)
     } else {
-        fill(g, x, y, 38.0, 23.0, 11.5, (221, 225, 230))?;
+        (221, 225, 230)
+    };
+    fill(g, x, y, 38.0, 23.0, 11.5, track)?;
+    let mut kx = if on { x + 18.0 } else { x + 3.0 };
+    if pressed {
+        kx += if on { -1.0 } else { 1.0 };
     }
-    let kx = if on { x + 18.0 } else { x + 3.0 };
     fill(g, kx, y + 3.0, 17.0, 17.0, 8.5, (255, 255, 255))?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn chip(
     g: &Gfx,
     te: &TextEngine,
+    st: &MainState,
+    id: u32,
     x: f32,
     y: f32,
     w: f32,
@@ -225,8 +253,32 @@ fn chip(
     on: bool,
     accent: Rgb,
 ) -> Result<()> {
-    fill(g, x, y, w, h, h * 0.5, PANEL)?;
-    stroke(g, x, y, w, h, h * 0.5, if on { accent } else { LINE }, 1.0)?;
+    let hovered = st.hover == Some(id);
+    let pressed = st.pressed == Some(id);
+    let bg = if pressed {
+        mix(PANEL, accent, 0.30)
+    } else if hovered {
+        mix(PANEL, accent, 0.16)
+    } else {
+        PANEL
+    };
+    fill(g, x, y, w, h, h * 0.5, bg)?;
+    stroke(
+        g,
+        x,
+        y,
+        w,
+        h,
+        h * 0.5,
+        if on {
+            accent
+        } else if hovered {
+            theme::accent_line(accent)
+        } else {
+            LINE
+        },
+        1.0,
+    )?;
     // 0.1.5 的 chip 左侧有一个小圆点（强调色）
     fill(g, x + 10.0, y + h * 0.5 - 3.0, 6.0, 6.0, 3.0, accent)?;
     text(
@@ -279,8 +331,21 @@ pub fn paint_body(
     stroke(g, 11.5, pill_y, 40.0, 40.0, 10.0, LINE, 1.0)?;
     for i in 0..5usize {
         let y = nav_y0 + i as f32 * nav_step;
-        if i != sel && st.hover == Some(ID_NAV0 + i as u32) {
-            fill(g, 11.5, y, 40.0, 40.0, 10.0, (246, 247, 249))?;
+        let nav_id = ID_NAV0 + i as u32;
+        if i != sel && st.hover == Some(nav_id) {
+            fill(
+                g,
+                11.5,
+                y,
+                40.0,
+                40.0,
+                10.0,
+                if st.pressed == Some(nav_id) {
+                    (235, 237, 241)
+                } else {
+                    (246, 247, 249)
+                },
+            )?;
         }
         let color = if i == sel {
             theme::accent_ink(accent)
@@ -320,9 +385,16 @@ pub fn paint_body(
     let tb_y = 15.0;
     let tb_x = [w - 128.0, w - 86.0, w - 44.0];
     for (i, id) in [ID_TB_MIN, ID_TB_MAX, ID_TB_CLOSE].iter().enumerate() {
-        if st.hover == Some(*id) {
+        if st.hover == Some(*id) || st.pressed == Some(*id) {
+            let pressed = st.pressed == Some(*id);
             let bg = if *id == ID_TB_CLOSE {
-                (250, 232, 232)
+                if pressed {
+                    (242, 210, 210)
+                } else {
+                    (250, 232, 232)
+                }
+            } else if pressed {
+                (226, 229, 234)
             } else {
                 (238, 240, 243)
             };
@@ -474,9 +546,14 @@ pub fn paint_body(
         theme::MUTED,
     )?;
 
-    // 添加卡片
+    // 添加卡片（hover 提亮、按下压暗）
     let add_x = l.add_btn_x();
-    fill(g, add_x, 38.9, 109.0, 34.0, 8.0, theme::primary_bg(accent))?;
+    let add_bg = match (st.hover == Some(ID_ADD), st.pressed == Some(ID_ADD)) {
+        (_, true) => mix(theme::primary_bg(accent), FG, 0.18),
+        (true, false) => mix(theme::primary_bg(accent), (255, 255, 255), 0.10),
+        _ => theme::primary_bg(accent),
+    };
+    fill(g, add_x, 38.9, 109.0, 34.0, 8.0, add_bg)?;
     icons::draw(
         g,
         Icon::Plus,
@@ -739,6 +816,8 @@ pub fn paint_body(
         chip(
             g,
             te,
+            st,
+            ID_CHIP0 + i as u32,
             x,
             130.0,
             88.0,
@@ -761,6 +840,8 @@ pub fn paint_body(
         chip(
             g,
             te,
+            st,
+            ID_CHIP0 + i as u32,
             x,
             166.0,
             111.8,
@@ -824,7 +905,7 @@ pub fn paint_body(
         18.0,
         MUTED2,
     )?;
-    switch(g, switch_x, 224.3, st.show_on_desk, accent)?;
+    switch(g, st, ID_SHOW, switch_x, 224.3, st.show_on_desk, accent)?;
     hits.push(Hit {
         id: ID_SHOW,
         rect: r(switch_x, 224.3, 38.0, 23.0),
@@ -857,7 +938,7 @@ pub fn paint_body(
         18.0,
         MUTED2,
     )?;
-    switch(g, switch_x, 279.0, st.pin, accent)?;
+    switch(g, st, ID_PIN, switch_x, 279.0, st.pin, accent)?;
     hits.push(Hit {
         id: ID_PIN,
         rect: r(switch_x, 279.0, 38.0, 23.0),
@@ -1027,14 +1108,15 @@ pub fn paint_body(
             z: 93,
         });
     }
-    // ◇ + 在桌面上高亮
+    // ◇ + 在桌面上高亮（hover/按下时整条提到 accent 墨色）
+    let locate_hot = st.hover == Some(ID_LOCATE) || st.pressed == Some(ID_LOCATE);
     icons::draw(
         g,
         Icon::Diamond,
         rx + rw - 112.0,
         616.0,
         14.0,
-        accent,
+        if locate_hot { accent } else { theme::accent_line(accent) },
         1.4,
     )?;
     text(
@@ -1048,7 +1130,11 @@ pub fn paint_body(
         614.3,
         90.0,
         theme::LH_HINT,
-        theme::MUTED,
+        if locate_hot {
+            theme::accent_ink(accent)
+        } else {
+            theme::MUTED
+        },
     )?;
     hits.push(Hit {
         id: ID_LOCATE,

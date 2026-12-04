@@ -82,9 +82,11 @@ fn bell(g: &Gfx, x: f32, y: f32) -> Result<()> {
     icons::draw(g, Icon::Bell, x, y, 20.0, (218, 226, 236), 1.6)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row(
     g: &Gfx,
     te: &TextEngine,
+    st: &MainState,
     x: f32,
     y: f32,
     title: &str,
@@ -109,7 +111,7 @@ fn row(
         18.0,
         MUTED2,
     )?;
-    switch(g, switch_x, y + 7.8, on, accent)?;
+    switch(g, st, id, switch_x, y + 7.8, on, accent)?;
     hits.push(Hit {
         id,
         rect: r(switch_x, y + 7.8, 38.0, 23.0),
@@ -149,7 +151,12 @@ pub fn paint_content(
         MUTED,
     )?;
     let add_x = l.dock_add_btn_x();
-    fill(g, add_x, 38.9, 109.0, 34.0, 8.0, theme::primary_bg(accent))?;
+    let add_bg = match (st.hover == Some(ID_DOCK_ADD), st.pressed == Some(ID_DOCK_ADD)) {
+        (_, true) => mix(theme::primary_bg(accent), (20, 26, 34), 0.18),
+        (true, false) => mix(theme::primary_bg(accent), (255, 255, 255), 0.10),
+        _ => theme::primary_bg(accent),
+    };
+    fill(g, add_x, 38.9, 109.0, 34.0, 8.0, add_bg)?;
     icons::draw(g, Icon::Plus, add_x + 12.0, 48.9, 14.0, (255, 255, 255), 1.6)?;
     text(
         g,
@@ -298,6 +305,7 @@ pub fn paint_content(
     row(
         g,
         te,
+        st,
         left_x + 16.0,
         310.0,
         "启用 Dock",
@@ -311,6 +319,7 @@ pub fn paint_content(
     row(
         g,
         te,
+        st,
         left_x + 16.0,
         365.0,
         "固定位置",
@@ -357,19 +366,24 @@ pub fn paint_content(
     .iter()
     .enumerate()
     {
-        fill(
-            g,
-            *ox,
-            424.6,
-            *w,
-            28.0,
-            6.0,
-            if *on {
-                mix(accent, (255, 255, 255), 0.86)
+        let hovered = st.hover == Some(*id);
+        let pressed = st.pressed == Some(*id);
+        let bg = if *on {
+            if pressed {
+                mix(accent, (255, 255, 255), 0.70)
+            } else if hovered {
+                mix(accent, (255, 255, 255), 0.78)
             } else {
-                (246, 247, 249)
-            },
-        )?;
+                mix(accent, (255, 255, 255), 0.86)
+            }
+        } else if pressed {
+            (232, 236, 241)
+        } else if hovered {
+            (240, 242, 246)
+        } else {
+            (246, 247, 249)
+        };
+        fill(g, *ox, 424.6, *w, 28.0, 6.0, bg)?;
         text(
             g,
             te,
@@ -394,6 +408,7 @@ pub fn paint_content(
     row(
         g,
         te,
+        st,
         left_x + 16.0,
         474.0,
         "隐藏系统桌面图标",
@@ -407,6 +422,7 @@ pub fn paint_content(
     row(
         g,
         te,
+        st,
         left_x + 16.0,
         529.0,
         "通知融合",
@@ -461,33 +477,28 @@ pub fn paint_content(
         2.0,
         accent,
     )?;
+    let size_hot = st.hover == Some(ID_SIZE) || st.pressed == Some(ID_SIZE);
     for (i, v) in [32u32, 40, 48, 56].iter().enumerate() {
         let fx = track_x + track_w * i as f32 / 3.0;
+        let selected = *v == st.dock_size;
+        let d = if selected && size_hot { 10.0 } else { 8.0 };
         fill(
             g,
-            fx - 4.0,
-            339.8 + 8.0,
-            8.0,
-            8.0,
-            4.0,
-            if *v == st.dock_size {
-                PANEL
-            } else {
-                (205, 211, 219)
-            },
+            fx - d * 0.5,
+            339.8 + 8.0 + 4.0 - d * 0.5,
+            d,
+            d,
+            d * 0.5,
+            if selected { PANEL } else { (205, 211, 219) },
         )?;
         stroke(
             g,
-            fx - 4.0,
-            339.8 + 8.0,
-            8.0,
-            8.0,
-            4.0,
-            if *v == st.dock_size {
-                accent
-            } else {
-                (205, 211, 219)
-            },
+            fx - d * 0.5,
+            339.8 + 8.0 + 4.0 - d * 0.5,
+            d,
+            d,
+            d * 0.5,
+            if selected { accent } else { (205, 211, 219) },
             1.0,
         )?;
     }
@@ -533,23 +544,18 @@ pub fn paint_content(
         2.0,
         accent,
     )?;
-    fill(
-        g,
-        track_x + track_w * st.dock_mag as f32 / 100.0 - 7.5,
-        402.5,
-        15.0,
-        15.0,
-        7.5,
-        PANEL,
-    )?;
+    let mag_hot = st.hover == Some(ID_MAG) || st.pressed == Some(ID_MAG);
+    let md = if mag_hot { 17.0 } else { 15.0 };
+    let mx = track_x + track_w * st.dock_mag as f32 / 100.0 - md * 0.5;
+    fill(g, mx, 410.0 - md * 0.5, md, md, md * 0.5, PANEL)?;
     stroke(
         g,
-        track_x + track_w * st.dock_mag as f32 / 100.0 - 7.5,
-        402.5,
-        15.0,
-        15.0,
-        7.5,
-        (201, 207, 216),
+        mx,
+        410.0 - md * 0.5,
+        md,
+        md,
+        md * 0.5,
+        if mag_hot { accent } else { (201, 207, 216) },
         1.0,
     )?;
     hits.push(Hit {
@@ -679,8 +685,33 @@ pub fn paint_content(
             .enumerate()
         {
             let x = px + dw - 134.0 + i as f32 * 30.0;
-            fill(g, x, 653.1, 28.0, 28.0, 6.0, (246, 247, 249))?;
-            icons::draw(g, icon, x + 7.0, 660.0, 14.0, MUTED, 1.5)?;
+            let act_id = ID_ROW_UP + i as u32;
+            let hovered = st.hover == Some(act_id);
+            let pressed = st.pressed == Some(act_id);
+            fill(
+                g,
+                x,
+                653.1,
+                28.0,
+                28.0,
+                6.0,
+                if pressed {
+                    (232, 235, 240)
+                } else if hovered {
+                    (242, 244, 247)
+                } else {
+                    (246, 247, 249)
+                },
+            )?;
+            icons::draw(
+                g,
+                icon,
+                x + 7.0,
+                660.0,
+                14.0,
+                if hovered || pressed { FG } else { MUTED },
+                1.5,
+            )?;
             hits.push(Hit {
                 id: ID_ROW_UP + i as u32,
                 rect: r(x, 653.1, 28.0, 28.0),

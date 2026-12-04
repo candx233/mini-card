@@ -5,7 +5,7 @@ use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable};
 use windows::core::Result;
 
-use crate::desk::{fill, r, stroke, switch, text};
+use crate::desk::{fill, mix, r, stroke, switch, text};
 use crate::layout::Layout;
 use crate::state::MainState;
 use crate::theme;
@@ -43,9 +43,12 @@ fn panel(g: &Gfx, x: f32, y: f32, w: f32, h: f32) -> Result<()> {
     stroke(g, x, y, w, h, 14.0, LINE, 1.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn opt(
     g: &Gfx,
     te: &TextEngine,
+    st: &MainState,
+    id: u32,
     x: f32,
     y: f32,
     w: f32,
@@ -53,15 +56,24 @@ fn opt(
     on: bool,
     accent: Rgb,
 ) -> Result<()> {
-    fill(
-        g,
-        x,
-        y,
-        w,
-        28.0,
-        6.0,
-        if on { PANEL } else { (246, 247, 249) },
-    )?;
+    let hovered = st.hover == Some(id);
+    let pressed = st.pressed == Some(id);
+    let bg = if on {
+        if pressed {
+            mix(PANEL, accent, 0.34)
+        } else if hovered {
+            mix(PANEL, accent, 0.18)
+        } else {
+            PANEL
+        }
+    } else if pressed {
+        (232, 236, 241)
+    } else if hovered {
+        (240, 242, 246)
+    } else {
+        (246, 247, 249)
+    };
+    fill(g, x, y, w, 28.0, 6.0, bg)?;
     if on {
         stroke(g, x, y, w, 28.0, 6.0, LINE, 1.0)?;
     }
@@ -80,8 +92,26 @@ fn opt(
     )
 }
 
-fn button(g: &Gfx, te: &TextEngine, x: f32, y: f32, w: f32, label: &str) -> Result<()> {
-    fill(g, x, y, w, 32.0, 7.0, PANEL)?;
+fn button(
+    g: &Gfx,
+    te: &TextEngine,
+    st: &MainState,
+    id: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: &str,
+) -> Result<()> {
+    let hovered = st.hover == Some(id);
+    let pressed = st.pressed == Some(id);
+    let bg = if pressed {
+        (236, 239, 243)
+    } else if hovered {
+        (250, 251, 252)
+    } else {
+        PANEL
+    };
+    fill(g, x, y, w, 32.0, 7.0, bg)?;
     stroke(g, x, y, w, 32.0, 7.0, LINE, 1.0)?;
     text(
         g,
@@ -94,7 +124,7 @@ fn button(g: &Gfx, te: &TextEngine, x: f32, y: f32, w: f32, label: &str) -> Resu
         y + 6.0,
         w - 16.0,
         20.0,
-        MUTED,
+        if hovered || pressed { FG } else { MUTED },
     )
 }
 
@@ -172,7 +202,7 @@ pub fn paint_content(
         20.0,
         MUTED2,
     )?;
-    switch(g, switch_x, 120.5, st.autostart, accent)?;
+    switch(g, st, ID_AUTOSTART, switch_x, 120.5, st.autostart, accent)?;
     hits.push(Hit {
         id: ID_AUTOSTART,
         rect: r(switch_x, 120.5, 38.0, 23.0),
@@ -211,6 +241,8 @@ pub fn paint_content(
     opt(
         g,
         te,
+        st,
+        ID_CLOSE_TRAY,
         close_x,
         185.5,
         94.5,
@@ -221,6 +253,8 @@ pub fn paint_content(
     opt(
         g,
         te,
+        st,
+        ID_CLOSE_QUIT,
         close_x + 94.5,
         185.5,
         80.0,
@@ -269,10 +303,23 @@ pub fn paint_content(
         MUTED2,
     )?;
     let z_x = right - 194.5;
-    opt(g, te, z_x, 253.0, 65.5, "桌面层", st.z_desktop, accent)?;
     opt(
         g,
         te,
+        st,
+        ID_Z_DESKTOP,
+        z_x,
+        253.0,
+        65.5,
+        "桌面层",
+        st.z_desktop,
+        accent,
+    )?;
+    opt(
+        g,
+        te,
+        st,
+        ID_Z_NORMAL,
         z_x + 65.5,
         253.0,
         51.0,
@@ -280,7 +327,18 @@ pub fn paint_content(
         !st.z_desktop && !st.z_top,
         accent,
     )?;
-    opt(g, te, z_x + 116.5, 253.0, 51.0, "置顶", st.z_top, accent)?;
+    opt(
+        g,
+        te,
+        st,
+        ID_Z_TOP,
+        z_x + 116.5,
+        253.0,
+        51.0,
+        "置顶",
+        st.z_top,
+        accent,
+    )?;
     hits.push(Hit {
         id: ID_Z_DESKTOP,
         rect: r(z_x, 253.0, 65.5, 28.0),
@@ -318,7 +376,7 @@ pub fn paint_content(
         19.0,
         MUTED2,
     )?;
-    switch(g, switch_x, 336.0, st.notify, accent)?;
+    switch(g, st, ID_NOTIFY, switch_x, 336.0, st.notify, accent)?;
     hits.push(Hit {
         id: ID_NOTIFY,
         rect: r(switch_x, 336.0, 38.0, 23.0),
@@ -353,7 +411,7 @@ pub fn paint_content(
         20.0,
         MUTED2,
     )?;
-    switch(g, switch_x, 403.5, st.notify_body, accent)?;
+    switch(g, st, ID_NOTIFY_BODY, switch_x, 403.5, st.notify_body, accent)?;
     hits.push(Hit {
         id: ID_NOTIFY_BODY,
         rect: r(switch_x, 403.5, 38.0, 23.0),
@@ -392,7 +450,18 @@ pub fn paint_content(
     for (i, n) in [1u32, 2, 3].iter().enumerate() {
         let on = *n == st.notify_per_app;
         let x = perapp_x + i as f32 * 49.3;
-        opt(g, te, x, 468.5, 49.3, &format!("{n} 条"), on, accent)?;
+        opt(
+            g,
+            te,
+            st,
+            ID_PERAPP1 + i as u32,
+            x,
+            468.5,
+            49.3,
+            &format!("{n} 条"),
+            on,
+            accent,
+        )?;
         hits.push(Hit {
             id: ID_PERAPP1 + i as u32,
             rect: r(x, 468.5, 49.3, 28.0),
@@ -465,8 +534,17 @@ pub fn paint_content(
         19.0,
         qc,
     )?;
-    button(g, te, search_btn_x, 547.0, 59.0, "搜索")?;
-    button(g, te, auto_btn_x, 547.0, 88.0, "自动检测")?;
+    button(g, te, st, ID_CITY_SEARCH, search_btn_x, 547.0, 59.0, "搜索")?;
+    button(
+        g,
+        te,
+        st,
+        ID_CITY_AUTO,
+        auto_btn_x,
+        547.0,
+        88.0,
+        "自动检测",
+    )?;
     hits.push(Hit {
         id: ID_CITY_INPUT,
         rect: r(city_x, 547.0, 160.0, 32.0),
@@ -514,7 +592,7 @@ pub fn paint_content(
         MUTED2,
     )?;
     let hotkey_switch_x = right - 306.0;
-    switch(g, hotkey_switch_x, 619.0, st.hotkey, accent)?;
+    switch(g, st, ID_HOTKEY, hotkey_switch_x, 619.0, st.hotkey, accent)?;
     hits.push(Hit {
         id: ID_HOTKEY,
         rect: r(hotkey_switch_x, 619.0, 38.0, 23.0),
@@ -550,6 +628,8 @@ pub fn paint_content(
     button(
         g,
         te,
+        st,
+        ID_HOTKEY_RESET,
         right - 113.0,
         614.5,
         88.0,
@@ -636,7 +716,7 @@ pub fn paint_content(
         MUTED2,
     )?;
     let upd_switch_x = right - 159.0;
-    switch(g, upd_switch_x, 699.5, st.update_auto, accent)?;
+    switch(g, st, ID_UPDATE_AUTO, upd_switch_x, 699.5, st.update_auto, accent)?;
     hits.push(Hit {
         id: ID_UPDATE_AUTO,
         rect: r(upd_switch_x, 699.5, 38.0, 23.0),
@@ -656,7 +736,16 @@ pub fn paint_content(
             accent,
         )?;
     } else if st.update_has_new && st.update_can_update {
-        button(g, te, right - 113.0, 695.0, 88.0, "下载更新")?;
+        button(
+            g,
+            te,
+            st,
+            ID_UPDATE_INSTALL,
+            right - 113.0,
+            695.0,
+            88.0,
+            "下载更新",
+        )?;
         hits.push(Hit {
             id: ID_UPDATE_INSTALL,
             rect: r(right - 113.0, 695.0, 88.0, 32.0),
@@ -664,7 +753,16 @@ pub fn paint_content(
             z: 90,
         });
     } else {
-        button(g, te, right - 113.0, 695.0, 88.0, "检查更新")?;
+        button(
+            g,
+            te,
+            st,
+            ID_UPDATE_CHECK,
+            right - 113.0,
+            695.0,
+            88.0,
+            "检查更新",
+        )?;
         hits.push(Hit {
             id: ID_UPDATE_CHECK,
             rect: r(right - 113.0, 695.0, 88.0, 32.0),

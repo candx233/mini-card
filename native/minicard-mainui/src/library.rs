@@ -169,8 +169,22 @@ pub fn paint_content(
 
     // 搜索
     let search_x = l.search_x();
+    let search_hot = st.hover == Some(ID_SEARCH);
     fill(g, search_x, 39.9, 190.0, 32.0, 8.0, theme::PANEL_SOFT)?;
-    stroke(g, search_x, 39.9, 190.0, 32.0, 8.0, theme::LINE, 1.0)?;
+    stroke(
+        g,
+        search_x,
+        39.9,
+        190.0,
+        32.0,
+        8.0,
+        if search_hot {
+            theme::accent_line(accent)
+        } else {
+            theme::LINE
+        },
+        1.0,
+    )?;
     let (q, qc) = if st.search_query.is_empty() {
         ("搜索卡片…", MUTED2)
     } else {
@@ -237,7 +251,27 @@ pub fn paint_content(
         }
         let y = ROWS[row];
         let exists = data.all_cards.iter().any(|c| &c.kind == kind);
-        let hovered = st.hover == Some(ID_TILE0 + kind_index(kind) as u32);
+        let tile_id = ID_TILE0 + kind_index(kind) as u32;
+        let hovered = st.hover == Some(tile_id);
+        let tile_pressed = st.pressed == Some(tile_id);
+        if hovered || tile_pressed {
+            // 悬停：整张 tile 抬起 2px + 软阴影；按下时阴影收一点，像被按住。
+            theme::shadow(
+                g,
+                d(x, y - 2.0, tw, TH),
+                12.0,
+                if tile_pressed { 1.5 } else { 2.0 },
+                if tile_pressed { 3.0 } else { 5.0 },
+                if tile_pressed { 0.07 } else { 0.10 },
+            )?;
+            // 按下再缩 1.5%（绕 tile 中心），松手回弹；只影响绘制，不影响命中。
+            g.set_anim_transform(
+                (x + tw * 0.5, y + TH * 0.5),
+                if tile_pressed { 0.985 } else { 1.0 },
+                0.0,
+                (0.0, -2.0),
+            );
+        }
         fill(g, x, y, tw, TH, 12.0, PANEL)?;
         stroke(
             g,
@@ -249,7 +283,7 @@ pub fn paint_content(
             if exists { theme::LINE } else { theme::LINE_SOFT },
             1.0,
         )?;
-        if hovered {
+        if hovered || tile_pressed {
             stroke(g, x, y, tw, TH, 12.0, accent, 1.5)?;
         }
 
@@ -306,11 +340,25 @@ pub fn paint_content(
         // 已添加/添加：同一命中，外壳按当前状态切换
         let bx = x + tw - 60.0;
         let by = y + 129.2;
-        let (label, bg, fg, border) = if exists {
+        let btn_id = ID_REMOVE0 + kind_index(kind) as u32;
+        let btn_hot = st.hover == Some(btn_id);
+        let btn_pressed = st.pressed == Some(btn_id);
+        let (label, mut bg, fg, border) = if exists {
             ("移除", soft, ink, None)
         } else {
             ("添加", PANEL, ink, Some(theme::accent_line(accent)))
         };
+        if exists {
+            bg = if btn_pressed {
+                crate::desk::mix(soft, accent, 0.18)
+            } else if btn_hot {
+                crate::desk::mix(soft, accent, 0.10)
+            } else {
+                soft
+            };
+        } else if btn_hot {
+            bg = crate::desk::mix(PANEL, accent, 0.06);
+        }
         fill(g, bx, by, 47.0, 28.0, 7.0, bg)?;
         if let Some(b) = border {
             stroke(g, bx, by, 47.0, 28.0, 7.0, b, 1.0)?;
@@ -340,6 +388,9 @@ pub fn paint_content(
             clip: None,
             z: 60,
         });
+        if hovered || tile_pressed {
+            g.reset_transform();
+        }
     }
 
     Ok(())

@@ -50,27 +50,34 @@ fn panel(g: &Gfx, x: f32, y: f32, w: f32, h: f32) -> Result<()> {
     stroke(g, x, y, w, h, 14.0, LINE, 1.0)
 }
 
-fn slider(g: &Gfx, x: f32, y: f32, w: f32, frac: f32, accent: Rgb) -> Result<()> {
+fn slider(g: &Gfx, x: f32, y: f32, w: f32, frac: f32, accent: Rgb, active: bool) -> Result<()> {
     fill(g, x, y, w, 4.0, 2.0, (229, 232, 237))?;
     let fill_w = (w * frac).clamp(4.0, w);
     fill(g, x, y, fill_w, 4.0, 2.0, accent)?;
-    fill(g, x + fill_w - 7.5, y - 5.5, 15.0, 15.0, 7.5, PANEL)?;
+    // hover/拖动时滑块放大 2px，拖动中再加深描边。
+    let d = if active { 17.0 } else { 15.0 };
+    let tx = x + fill_w - d * 0.5;
+    let ty = y - d * 0.5;
+    fill(g, tx, ty, d, d, d * 0.5, PANEL)?;
     stroke(
         g,
-        x + fill_w - 7.5,
-        y - 5.5,
-        15.0,
-        15.0,
-        7.5,
-        (201, 207, 216),
+        tx,
+        ty,
+        d,
+        d,
+        d * 0.5,
+        if active { theme::accent_line(accent) } else { (201, 207, 216) },
         1.0,
     )?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn opt(
     g: &Gfx,
     te: &TextEngine,
+    st: &MainState,
+    id: u32,
     x: f32,
     y: f32,
     w: f32,
@@ -78,15 +85,24 @@ fn opt(
     on: bool,
     accent: Rgb,
 ) -> Result<()> {
-    fill(
-        g,
-        x,
-        y,
-        w,
-        28.0,
-        6.0,
-        if on { PANEL } else { (246, 247, 249) },
-    )?;
+    let hovered = st.hover == Some(id);
+    let pressed = st.pressed == Some(id);
+    let bg = if on {
+        if pressed {
+            crate::desk::mix(PANEL, accent, 0.34)
+        } else if hovered {
+            crate::desk::mix(PANEL, accent, 0.18)
+        } else {
+            PANEL
+        }
+    } else if pressed {
+        (232, 236, 241)
+    } else if hovered {
+        (240, 242, 246)
+    } else {
+        (246, 247, 249)
+    };
+    fill(g, x, y, w, 28.0, 6.0, bg)?;
     if on {
         stroke(g, x, y, w, 28.0, 6.0, LINE, 1.0)?;
     }
@@ -156,7 +172,11 @@ pub fn paint_content(
         111.8,
         76.0,
         20.0,
-        MUTED,
+        if st.hover == Some(ID_RESET_GLASS) || st.pressed == Some(ID_RESET_GLASS) {
+            theme::accent_ink(accent)
+        } else {
+            MUTED
+        },
     )?;
     hits.push(Hit {
         id: ID_RESET_GLASS,
@@ -272,6 +292,7 @@ pub fn paint_content(
         slider_w,
         st.glass_thickness as f32 / 100.0,
         accent,
+        st.hover == Some(ID_THICKNESS) || st.pressed == Some(ID_THICKNESS),
     )?;
     text(
         g,
@@ -327,6 +348,7 @@ pub fn paint_content(
         slider_w,
         st.glass_blur as f32 / 100.0,
         accent,
+        st.hover == Some(ID_BLUR) || st.pressed == Some(ID_BLUR),
     )?;
     text(
         g,
@@ -379,8 +401,30 @@ pub fn paint_content(
     )?;
     let light_x = px + dw - 112.0;
     let dark_x = px + dw - 61.0;
-    opt(g, te, light_x, 408.5, 51.0, "浅色", !st.theme_dark, accent)?;
-    opt(g, te, dark_x, 408.5, 51.0, "深色", st.theme_dark, accent)?;
+    opt(
+        g,
+        te,
+        st,
+        ID_THEME_LIGHT,
+        light_x,
+        408.5,
+        51.0,
+        "浅色",
+        !st.theme_dark,
+        accent,
+    )?;
+    opt(
+        g,
+        te,
+        st,
+        ID_THEME_DARK,
+        dark_x,
+        408.5,
+        51.0,
+        "深色",
+        st.theme_dark,
+        accent,
+    )?;
     hits.push(Hit {
         id: ID_THEME_LIGHT,
         rect: r(light_x, 408.5, 51.0, 28.0),
@@ -420,7 +464,11 @@ pub fn paint_content(
         504.0,
         76.0,
         20.0,
-        MUTED,
+        if st.hover == Some(ID_RESET_ACCENT) || st.pressed == Some(ID_RESET_ACCENT) {
+            theme::accent_ink(accent)
+        } else {
+            MUTED
+        },
     )?;
     hits.push(Hit {
         id: ID_RESET_ACCENT,
