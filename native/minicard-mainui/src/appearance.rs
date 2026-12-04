@@ -109,10 +109,10 @@ pub fn paint_content(
         MUTED,
     )?;
 
-    // 玻璃
-    panel(g, px, 97.8, dw, 239.0)?;
+    // 玻璃（0.1.5 实测：面板 97.8..349.5，标题行下边线 157，两条滑杆行的行界 252.8）
+    panel(g, px, 97.8, dw, 251.7)?;
     text(
-        g, te, "玻璃", 15.0, 22.0, 600, inner, 108.0, 200.0, 22.0, FG,
+        g, te, "玻璃", 15.0, 22.0, 600, inner, 117.0, 200.0, 22.0, FG,
     )?;
     text(
         g,
@@ -122,7 +122,7 @@ pub fn paint_content(
         20.0,
         500,
         reset_x,
-        111.8,
+        117.8,
         76.0,
         20.0,
         crate::desk::mix(
@@ -164,13 +164,7 @@ pub fn paint_content(
         (10, 16, 24),
         0.18,
     )?;
-    theme::fill_a(
-        g,
-        d(pane_x, pane_y, pane_w, pane_h),
-        16.0,
-        (255, 255, 255),
-        st.glass_thickness as f32 / 100.0 * 0.46,
-    )?;
+    theme::fill_a(g, d(pane_x, pane_y, pane_w, pane_h), 16.0, (255, 255, 255), st.glass_thickness as f32 / 100.0 * 0.46)?;
     theme::inner_highlight(g, d(pane_x, pane_y, pane_w, pane_h), 16.0)?;
     stroke(
         g,
@@ -210,6 +204,8 @@ pub fn paint_content(
         18.0,
         MUTED2,
     )?;
+    // 标题行下边线（0.1.5 有这一条，预览/滑杆行才分开）
+    fill(g, inner, 157.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
 
     let val_x = inner + slider_w - 20.0;
     text(
@@ -220,7 +216,7 @@ pub fn paint_content(
         20.0,
         500,
         inner,
-        163.0,
+        170.0,
         240.0,
         21.0,
         FG,
@@ -233,7 +229,7 @@ pub fn paint_content(
         19.0,
         500,
         val_x,
-        164.5,
+        171.5,
         24.0,
         19.0,
         FG,
@@ -266,7 +262,7 @@ pub fn paint_content(
         clip: None,
         z: 80,
     });
-    fill(g, inner, 250.0, slider_w, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, inner, 252.8, slider_w, 1.0, 0.0, LINE_SOFT)?;
 
     text(
         g,
@@ -276,7 +272,7 @@ pub fn paint_content(
         20.0,
         500,
         inner,
-        258.0,
+        265.0,
         300.0,
         21.0,
         FG,
@@ -289,7 +285,7 @@ pub fn paint_content(
         19.0,
         500,
         val_x,
-        259.5,
+        266.5,
         24.0,
         19.0,
         FG,
@@ -323,8 +319,8 @@ pub fn paint_content(
         z: 80,
     });
 
-    // 卡片明暗
-    panel(g, px, 350.0, dw, 113.0)?;
+    // 卡片明暗（0.1.5：面板 360..454，标题行下边线 408，段落居中）
+    panel(g, px, 360.0, dw, 94.0)?;
     text(
         g,
         te,
@@ -333,12 +329,12 @@ pub fn paint_content(
         22.0,
         600,
         inner,
-        360.0,
+        373.0,
         200.0,
         22.0,
         FG,
     )?;
-    fill(g, inner, 382.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, inner, 408.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
     text(
         g,
         te,
@@ -347,7 +343,7 @@ pub fn paint_content(
         20.0,
         500,
         inner,
-        411.5,
+        418.5,
         200.0,
         21.0,
         FG,
@@ -360,7 +356,7 @@ pub fn paint_content(
         accent,
         ID_THEME_LIGHT,
         light_x,
-        408.5,
+        415.5,
         28.0,
         &[
             SegItem {
@@ -379,8 +375,8 @@ pub fn paint_content(
         hits,
     )?;
 
-    // 强调色
-    panel(g, px, 473.0, dw, 154.0)?;
+    // 强调色（0.1.5：面板 465.8..605.6，标题行下边线 524.5；恢复默认在标题行右端）
+    panel(g, px, 465.8, dw, 139.8)?;
     text(
         g,
         te,
@@ -402,7 +398,7 @@ pub fn paint_content(
         20.0,
         500,
         reset_x,
-        504.0,
+        484.5,
         76.0,
         20.0,
         crate::desk::mix(
@@ -413,11 +409,11 @@ pub fn paint_content(
     )?;
     hits.push(Hit {
         id: ID_RESET_ACCENT,
-        rect: r(reset_x, 504.0, 76.0, 34.0),
+        rect: r(reset_x, 478.5, 76.0, 34.0),
         clip: None,
         z: 90,
     });
-    fill(g, inner, 522.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, inner, 524.5, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
     for (i, c) in SWATCHES.iter().enumerate() {
         let x = inner + i as f32 * 38.0;
         let selected = *c == accent;

@@ -90,6 +90,11 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 /// 单实例锁：与 egui 版同一个锁名，迁移期两个版本互斥。
 fn ensure_single_instance() {
+    // 验收/取证专用：允许与正式实例并存（smoke.py / accept.py 一直用这个变量，
+    // 但之前没接线，用户开着正式版时隔离实例会直接 quiet exit）。
+    if std::env::var("MC_ALLOW_MULTI").as_deref() == Ok("1") {
+        return;
+    }
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 

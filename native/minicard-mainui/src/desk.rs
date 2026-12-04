@@ -57,6 +57,8 @@ pub struct Anim {
     pub nav: f32,
     /// 是否显示滚动条（滚轮后 0.8s 内、或鼠标停在右侧滚动条带里）。
     pub scroll_hot: bool,
+    /// 窗口是否最大化（最大化时画「还原」双框，且窗口四角是直角）。
+    pub maxed: bool,
 }
 
 impl Anim {
@@ -65,6 +67,7 @@ impl Anim {
             page: 1.0,
             nav: st.page.nav_index() as f32,
             scroll_hot: false,
+            maxed: false,
         }
     }
 }
@@ -75,6 +78,7 @@ impl Default for Anim {
             page: 1.0,
             nav: 0.0,
             scroll_hot: false,
+            maxed: false,
         }
     }
 }
@@ -533,8 +537,9 @@ pub fn paint_body(
     )?;
 
     // 标题栏按钮（最小化 / 最大化 / 关闭）
-    let tb_y = 15.0;
-    let tb_x = [w - 128.0, w - 86.0, w - 44.0];
+    // 位置对齐 0.1.5：三键中心 x = w−120 / w−71.5 / w−24，图标中心 y=15。
+    let tb_y = 8.0;
+    let tb_x = [w - 127.0, w - 79.0, w - 31.0];
     for (i, id) in [ID_TB_MIN, ID_TB_MAX, ID_TB_CLOSE].iter().enumerate() {
         if st.hover == Some(*id) || st.pressed == Some(*id) {
             let pressed = st.pressed == Some(*id);
@@ -549,14 +554,18 @@ pub fn paint_body(
             } else {
                 (238, 240, 243)
             };
-            fill(g, tb_x[i] - 6.0, 4.0, 28.0, 22.0, 6.0, bg)?;
+            fill(g, tb_x[i] - 7.0, 1.0, 28.0, 28.0, 6.0, bg)?;
         }
     }
-    icons::draw(g, Icon::Minimize, tb_x[0] + 1.0, tb_y, 14.0, MUTED2, 1.5)?;
+    icons::draw(g, Icon::Minimize, tb_x[0], tb_y, 14.0, MUTED2, 1.5)?;
     icons::draw(
         g,
-        Icon::Maximize,
-        tb_x[1] + 1.0,
+        if anim.maxed {
+            Icon::Restore
+        } else {
+            Icon::Maximize
+        },
+        tb_x[1],
         tb_y,
         13.0,
         MUTED2,
@@ -567,11 +576,11 @@ pub fn paint_body(
     } else {
         MUTED2
     };
-    icons::draw(g, Icon::Close, tb_x[2] + 1.0, tb_y, 14.0, close_color, 1.5)?;
+    icons::draw(g, Icon::Close, tb_x[2], tb_y, 14.0, close_color, 1.5)?;
     for (i, id) in [ID_TB_MIN, ID_TB_MAX, ID_TB_CLOSE].iter().enumerate() {
         hits.push(Hit {
             id: *id,
-            rect: r(tb_x[i] - 14.0, 0.0, 36.0, 30.0),
+            rect: r(tb_x[i] - 7.0, 1.0, 28.0, 28.0),
             clip: None,
             z: 95,
         });
@@ -890,6 +899,7 @@ pub fn paint_body(
             scale,
             st.glass_thickness as f32,
             accent,
+            st.theme_dark,
         )?;
     } else {
         text(
@@ -1045,9 +1055,10 @@ pub fn paint_body(
     }
 
     // 右侧主卡：显示/固定/刷新间隔/尺寸（一张卡，行间分隔，和 0.1.5 一致）
-    fill(g, rx, 216.0, rw, 214.0, 14.0, PANEL)?;
-    stroke(g, rx, 216.0, rw, 214.0, 14.0, LINE, 1.0)?;
-    for y in [267.0, 319.0, 379.0] {
+    // 面板与行界按 0.1.5 的实测几何：208..429.5，行界 263.5 / 317.5 / 372.5。
+    fill(g, rx, 208.0, rw, 221.5, 14.0, PANEL)?;
+    stroke(g, rx, 208.0, rw, 221.5, 14.0, LINE, 1.0)?;
+    for y in [263.5, 317.5, 372.5] {
         fill(g, rx + 1.0, y, rw - 2.0, 1.0, 0.0, LINE_SOFT)?;
     }
     text(
@@ -1058,7 +1069,7 @@ pub fn paint_body(
         20.0,
         500,
         inner_x,
-        224.0,
+        215.0,
         300.0,
         21.0,
         FG,
@@ -1071,7 +1082,7 @@ pub fn paint_body(
         20.0,
         500,
         inner_x,
-        247.0,
+        237.0,
         360.0,
         18.0,
         MUTED2,
@@ -1091,7 +1102,7 @@ pub fn paint_body(
         20.0,
         500,
         inner_x,
-        279.0,
+        270.0,
         300.0,
         21.0,
         FG,
@@ -1104,7 +1115,7 @@ pub fn paint_body(
         20.0,
         500,
         inner_x,
-        302.0,
+        292.0,
         300.0,
         18.0,
         MUTED2,
@@ -1127,7 +1138,7 @@ pub fn paint_body(
         20.0,
         500,
         inner_x,
-        326.0,
+        324.0,
         260.0,
         21.0,
         FG,
@@ -1186,7 +1197,7 @@ pub fn paint_body(
         19.0,
         500,
         inner_x,
-        407.0,
+        401.0,
         300.0,
         19.0,
         MUTED2,
@@ -1208,10 +1219,10 @@ pub fn paint_body(
         theme::MUTED,
     )?;
 
-    // 面板 3：位置
-    fill(g, rx, 446.0, rw, 194.0, 14.0, PANEL)?;
-    stroke(g, rx, 446.0, rw, 194.0, 14.0, LINE, 1.0)?;
-    fill(g, rx + 1.0, 486.0, rw - 2.0, 1.0, 0.0, LINE_SOFT)?;
+    // 面板 3：位置（0.1.5 实测 440..649.5，行界 486.5；对比度/文案位置不动）
+    fill(g, rx, 440.0, rw, 209.5, 14.0, PANEL)?;
+    stroke(g, rx, 440.0, rw, 209.5, 14.0, LINE, 1.0)?;
+    fill(g, rx + 1.0, 486.5, rw - 2.0, 1.0, 0.0, LINE_SOFT)?;
     text(
         g, te, "位置", 18.0, 27.0, 600, inner_x, 454.0, 200.0, 27.0, FG,
     )?;
@@ -1223,7 +1234,7 @@ pub fn paint_body(
         20.0,
         500,
         rx + rw - 79.0,
-        456.0,
+        454.3,
         70.0,
         20.0,
         MUTED2,

@@ -121,7 +121,8 @@ pub fn paint_content(
     let switch_x = right - 63.0;
 
     // 启动 / 窗口
-    panel(g, px, 97.8, dw, 185.0)?;
+    // 几何按 0.1.5 实测：面板 97.8..300，行界 165 / 232.6；每行文字块在行内垂直居中。
+    panel(g, px, 97.8, dw, 202.2)?;
     text(
         g,
         te,
@@ -155,7 +156,7 @@ pub fn paint_content(
         clip: None,
         z: 90,
     });
-    fill(g, inner, 152.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, inner, 165.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
 
     text(
         g,
@@ -165,7 +166,7 @@ pub fn paint_content(
         22.0,
         600,
         inner,
-        160.0,
+        177.3,
         300.0,
         22.0,
         FG,
@@ -178,7 +179,7 @@ pub fn paint_content(
         20.0,
         500,
         inner,
-        183.0,
+        200.3,
         400.0,
         20.0,
         MUTED2,
@@ -209,7 +210,7 @@ pub fn paint_content(
         ],
         hits,
     )?;
-    fill(g, inner, 222.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, inner, 232.6, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
 
     text(
         g,
@@ -219,7 +220,7 @@ pub fn paint_content(
         22.0,
         600,
         inner,
-        230.0,
+        244.8,
         300.0,
         22.0,
         FG,
@@ -232,7 +233,7 @@ pub fn paint_content(
         20.0,
         500,
         inner,
-        253.0,
+        267.8,
         400.0,
         20.0,
         MUTED2,
@@ -270,10 +271,10 @@ pub fn paint_content(
         hits,
     )?;
 
-    // 通知
-    panel(g, px, 300.0, dw, 200.0)?;
+    // 通知（面板 313.2..516.2，行界 380.8 / 448.4；文字块按 0.1.5 行内居中）
+    panel(g, px, 313.2, dw, 203.0)?;
     text(
-        g, te, "通知", 15.0, 22.0, 600, inner, 312.0, 300.0, 22.0, FG,
+        g, te, "通知", 15.0, 22.0, 600, inner, 325.5, 300.0, 22.0, FG,
     )?;
     text(
         g,
@@ -283,7 +284,7 @@ pub fn paint_content(
         19.0,
         500,
         inner,
-        335.0,
+        348.0,
         dw - 118.0,
         19.0,
         MUTED2,
@@ -295,7 +296,7 @@ pub fn paint_content(
         clip: None,
         z: 90,
     });
-    fill(g, inner, 365.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, inner, 380.8, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
 
     text(
         g,
@@ -305,7 +306,7 @@ pub fn paint_content(
         22.0,
         600,
         inner,
-        375.0,
+        393.1,
         300.0,
         22.0,
         FG,
@@ -318,7 +319,7 @@ pub fn paint_content(
         20.0,
         500,
         inner,
-        398.0,
+        415.6,
         400.0,
         20.0,
         MUTED2,
@@ -330,7 +331,7 @@ pub fn paint_content(
         clip: None,
         z: 90,
     });
-    fill(g, inner, 432.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, inner, 448.4, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
 
     text(
         g,
@@ -340,7 +341,7 @@ pub fn paint_content(
         22.0,
         600,
         inner,
-        442.0,
+        460.8,
         300.0,
         22.0,
         FG,
@@ -353,7 +354,7 @@ pub fn paint_content(
         20.0,
         500,
         inner,
-        465.0,
+        483.3,
         400.0,
         20.0,
         MUTED2,
@@ -391,8 +392,8 @@ pub fn paint_content(
         hits,
     )?;
 
-    // 天气城市 / 热键
-    panel(g, px, 516.0, dw, 154.0)?;
+    // 天气城市 / 热键（面板 529.4..663.8，行界 596.2）
+    panel(g, px, 529.4, dw, 134.4)?;
     text(
         g,
         te,
@@ -401,7 +402,7 @@ pub fn paint_content(
         22.0,
         600,
         inner,
-        524.0,
+        541.3,
         300.0,
         22.0,
         FG,
@@ -484,7 +485,7 @@ pub fn paint_content(
         clip: None,
         z: 90,
     });
-    fill(g, inner, 592.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, inner, 596.2, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
 
     text(
         g,
@@ -494,7 +495,7 @@ pub fn paint_content(
         22.0,
         600,
         inner,
-        600.0,
+        608.5,
         260.0,
         22.0,
         FG,
@@ -507,7 +508,7 @@ pub fn paint_content(
         20.0,
         500,
         inner,
-        623.0,
+        631.0,
         300.0,
         20.0,
         MUTED2,

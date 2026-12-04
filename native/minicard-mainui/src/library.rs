@@ -33,7 +33,9 @@ const MUTED2: Rgb = theme::MUTED2;
 
 const ROWS: [f32; 3] = [97.8, 285.3, 472.8];
 const TH: f32 = 175.5;
-const PREV_H: f32 = 124.0;
+/// 预览区高度：0.1.5 的实测值是 112（97.8..209.8），footer 从 y+112 开始。
+/// 之前用 124 把预览撑高 12px，标题/描述被顶到 footer 下沿、和「移除」按钮错行。
+const PREV_H: f32 = 112.0;
 
 /// 卡片库固定九项（与 0.1.5 一致；Notify 卡走 Dock 通知，不在卡片库单列）。
 pub const KINDS: [CardKind; 9] = [
@@ -315,6 +317,7 @@ pub fn paint_content(
             scale,
             st.glass_thickness as f32,
             accent,
+            st.theme_dark,
         )?;
 
         // footer 分隔线
@@ -340,7 +343,7 @@ pub fn paint_content(
             theme::LH_TINY,
             400,
             x + 14.0,
-            y + PREV_H + 31.0,
+            y + PREV_H + 32.0,
             tw - 100.0,
             theme::LH_TINY,
             MUTED,

@@ -300,19 +300,38 @@ impl Gfx {
             self.dpi = dpi;
             self.w = w_px as f32 * 96.0 / dpi;
             self.h = h_px as f32 * 96.0 / dpi;
-            let geo = self.factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: self.w,
-                    bottom: self.h,
-                },
-                radiusX: self.radius,
-                radiusY: self.radius,
-            })?;
-            self.clip = geo.cast()?;
+            self.rebuild_clip()?;
             apply_text_raster(&self.d2d, self.scale as u32);
         }
+        Ok(())
+    }
+
+    /// 改整窗圆角半径（DIP）：最大化时传 0，还原后再传回 18。
+    ///
+    /// 只重建整窗裁剪几何（`push_clip` 用），不动 swapchain / DComp，
+    /// 所以可以和 `resize` 同一拍调用。窗口圆角是「画出来的」——
+    /// 透明窗口没有 DWM 圆角可依赖，`begin()` 清成透明后由 `push_clip` 裁掉四角。
+    pub fn set_radius(&mut self, radius_dip: f32) -> Result<()> {
+        let r = radius_dip.max(0.0);
+        if (self.radius - r).abs() < 0.01 {
+            return Ok(());
+        }
+        self.radius = r;
+        unsafe { self.rebuild_clip() }
+    }
+
+    unsafe fn rebuild_clip(&mut self) -> Result<()> {
+        let geo = self.factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: self.w,
+                bottom: self.h,
+            },
+            radiusX: self.radius,
+            radiusY: self.radius,
+        })?;
+        self.clip = geo.cast()?;
         Ok(())
     }
 

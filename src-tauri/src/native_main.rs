@@ -87,6 +87,15 @@ fn default_refresh(kind: &CardKind) -> u64 {
     }
 }
 
+fn primary_monitor_size() -> (f32, f32) {
+    unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN).max(1) as f32,
+            GetSystemMetrics(SM_CYSCREEN).max(1) as f32,
+        )
+    }
+}
+
 fn downscale_image(src: &Image, max_w: u32) -> Image {
     if src.w <= max_w || src.w == 0 || src.h == 0 {
         return src.clone();
@@ -487,6 +496,9 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         (cr.bottom - cr.top).max(1) as u32,
     );
     let mut gfx = Gfx::new_scaled(hwnd, cw, ch, dpi, WIN_RADIUS, 1)?;
+    if cfg.main_maxed {
+        let _ = gfx.set_radius(0.0);
+    }
     // 动效取证开关：MC_MAINUI_DUMP_SEQ=<目录> 时逐帧读回（只用于验收，默认关闭）。
     if let Ok(dir) = std::env::var("MC_MAINUI_DUMP_SEQ") {
         gfx.dump_seq = Some(std::path::PathBuf::from(dir));
@@ -576,8 +588,11 @@ impl NativeMain {
             .is_some_and(|t| t.elapsed().as_secs_f32() < SCROLLBAR_HOT_SECS)
             || self.is_scroll_strip(self.mouse.0, self.mouse.1);
         self.gfx.begin()?;
+        // 整窗 18px 圆角：透明窗没有 DWM 圆角可借，四角由整窗几何遮罩裁出来
+        // （最大化时 WM_SIZE 会把半径设成 0，见 `set_radius`）。
+        self.gfx.push_clip()?;
         self.hits.clear();
-        desk::paint_body(
+        let paint_res = desk::paint_body(
             &self.gfx,
             &self.te,
             &self.state,
@@ -587,8 +602,11 @@ impl NativeMain {
                 page,
                 nav,
                 scroll_hot,
+                maxed: unsafe { IsZoomed(self.hwnd).as_bool() },
             },
-        )?;
+        );
+        self.gfx.pop_clip();
+        paint_res?;
         self.gfx.end()?;
         self.frame_count += 1;
         if self
@@ -690,8 +708,10 @@ impl NativeMain {
             return self.wallpaper.clone();
         }
         let img = minicard_mainui::imgcache::load_data_url(&url)?;
-        // 主界面只把壁纸当背景纹理：降到 640 宽，避免每帧把 4K 位图拷进 D2D。
-        let img = downscale_image(&img, 640);
+        // 主界面只把壁纸当背景纹理：降到 960 宽，避免每帧把 4K 位图拷进 D2D。
+        // 预览的玻璃切片也从这张取：卡片最大 240×300，960 源已够 1:1 以上，
+        // 再大的原图对模糊后的玻璃没有可见收益，却要多拷一份几十 MB。
+        let img = downscale_image(&img, 960);
         let arc = Arc::new(img);
         self.wall_key = url;
         self.wallpaper = Some(arc.clone());
@@ -715,6 +735,12 @@ impl NativeMain {
             env!("CARGO_PKG_VERSION"),
             Instant::now(),
         );
+        // 卡片预览的真玻璃：按每张卡的桌面位置从壁纸切片 + 同一档模糊。
+        if let Some(wall) = self.preview.wallpaper.clone() {
+            let mon = primary_monitor_size();
+            self.preview
+                .prepare_glass(&self.gfx, &wall, mon, self.dpi, self.state.glass_blur as f32);
+        }
         for (i, item) in self.config.dock.items.iter().enumerate() {
             if let Some(d) = self.preview.dock.get_mut(i) {
                 d.icon_path = crate::dock::ensure_icon(item);
@@ -779,7 +805,10 @@ impl NativeMain {
         // 壁纸解码可能撞在 COM/WIC 尚未就绪的第一拍；失败后继续重试，直到拿到纹理。
         if self.preview.wallpaper.is_none() {
             if let Some(w) = self.ensure_wallpaper() {
-                self.preview.wallpaper = Some(w);
+                self.preview.wallpaper = Some(w.clone());
+                let mon = primary_monitor_size();
+                self.preview
+                    .prepare_glass(&self.gfx, &w, mon, self.dpi, self.state.glass_blur as f32);
                 let _ = self.paint();
             }
         }
@@ -1744,6 +1773,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     (cr.bottom - cr.top).max(1) as u32,
                 );
                 let nm = &mut *p;
+                // 最大化：直角（和 WebView 版 CSS 一致）；还原回 18。
+                let _ = nm
+                    .gfx
+                    .set_radius(if IsZoomed(hwnd).as_bool() { 0.0 } else { WIN_RADIUS });
                 if nm.gfx.resize(w, h, dpi).is_ok() {
                     nm.dpi = dpi;
                     nm.clamp_settings_scroll();

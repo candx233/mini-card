@@ -95,6 +95,7 @@ fn row(
     accent: Rgb,
     switch_x: f32,
     id: u32,
+    sep_y: Option<f32>,
     hits: &mut HitTable,
 ) -> Result<()> {
     text(g, te, title, 14.5, 21.0, 500, x, y, 340.0, 21.0, FG)?;
@@ -106,19 +107,21 @@ fn row(
         20.0,
         500,
         x,
-        y + 23.0,
+        y + 21.0,
         360.0,
         18.0,
         MUTED2,
     )?;
-    switch(g, st, id, switch_x, y + 7.8, on, accent)?;
+    switch(g, st, id, switch_x, y + 9.0, on, accent)?;
     hits.push(Hit {
         id,
-        rect: r(switch_x, y + 7.8, 38.0, 23.0),
+        rect: r(switch_x, y + 9.0, 38.0, 23.0),
         clip: None,
         z: 100,
     });
-    fill(g, x - 16.0, y + 48.0, 392.0, 1.0, 0.0, LINE_SOFT)?;
+    if let Some(sy) = sep_y {
+        fill(g, x - 16.0, sy, 392.0, 1.0, 0.0, LINE_SOFT)?;
+    }
     Ok(())
 }
 
@@ -184,9 +187,9 @@ pub fn paint_content(
         z: 90,
     });
 
-    // 预览面板：白底 + stage + 底部 meta
-    fill(g, px, 88.0, dw, 182.0, 14.0, PANEL)?;
-    stroke(g, px, 88.0, dw, 182.0, 14.0, LINE, 1.0)?;
+    // 预览面板：0.1.5 实测 98.8..292（stage 98.8..240.8 + 底部 meta 行）。
+    fill(g, px, 98.8, dw, 193.2, 14.0, PANEL)?;
+    stroke(g, px, 98.8, dw, 193.2, 14.0, LINE, 1.0)?;
     let stage = (px, 98.8, dw, 142.0);
     if let Some(wall) = data.wallpaper.as_ref() {
         g.push_clip_round(d(stage.0, stage.1, stage.2, stage.3), 12.0)?;
@@ -281,7 +284,7 @@ pub fn paint_content(
         22.0,
         600,
         px + 16.0,
-        246.5,
+        255.5,
         80.0,
         22.0,
         FG,
@@ -297,29 +300,30 @@ pub fn paint_content(
         20.0,
         500,
         px + dw - 288.0,
-        246.5,
+        255.5,
         280.0,
         20.0,
         MUTED2,
     )?;
 
-    // 左控制卡
+    // 左控制卡（0.1.5：302..578.5；标题行 y 与分隔线全部按实测）
     let left_x = l.dock_left_x();
-    fill(g, left_x, 280.0, 424.0, 289.0, 14.0, PANEL)?;
-    stroke(g, left_x, 280.0, 424.0, 289.0, 14.0, LINE, 1.0)?;
+    fill(g, left_x, 302.0, 424.0, 276.5, 14.0, PANEL)?;
+    stroke(g, left_x, 302.0, 424.0, 276.5, 14.0, LINE, 1.0)?;
     let switch_x = left_x + 378.0;
     row(
         g,
         te,
         st,
         left_x + 16.0,
-        310.0,
+        309.0,
         "启用 Dock",
         "在桌面底部显示玻璃启动栏",
         st.dock_enabled,
         accent,
         switch_x,
         ID_ENABLE,
+        Some(356.0),
         hits,
     )?;
     row(
@@ -327,13 +331,14 @@ pub fn paint_content(
         te,
         st,
         left_x + 16.0,
-        365.0,
+        363.0,
         "固定位置",
         "固定后拖动不会移动 Dock",
         st.dock_pin,
         accent,
         switch_x,
         ID_PIN,
+        Some(411.0),
         hits,
     )?;
     text(
@@ -344,7 +349,7 @@ pub fn paint_content(
         20.0,
         500,
         left_x + 16.0,
-        410.0,
+        418.0,
         200.0,
         21.0,
         FG,
@@ -357,7 +362,7 @@ pub fn paint_content(
         20.0,
         500,
         left_x + 16.0,
-        432.0,
+        440.0,
         260.0,
         18.0,
         MUTED2,
@@ -390,18 +395,20 @@ pub fn paint_content(
         ],
         hits,
     )?;
+    fill(g, left_x + 16.0, 465.0, 392.0, 1.0, 0.0, LINE_SOFT)?;
     row(
         g,
         te,
         st,
         left_x + 16.0,
-        474.0,
+        472.0,
         "隐藏系统桌面图标",
         "让 Dock 代替桌面那堆快捷方式",
         st.dock_hide_icons,
         accent,
         switch_x,
         ID_HIDE_ICONS,
+        Some(520.0),
         hits,
     )?;
     row(
@@ -409,23 +416,24 @@ pub fn paint_content(
         te,
         st,
         left_x + 16.0,
-        529.0,
+        527.0,
         "通知融合",
         "右端常驻铃铛；新通知在 Dock 上方提示，点铃铛查看",
         st.dock_notify,
         accent,
         switch_x,
         ID_NOTIFY,
+        None,
         hits,
     )?;
 
-    // 右滑杆卡
+    // 右滑杆卡（与左卡同高 302..578.5；0.1.5 的控件 y 全部保留）
     let rx2 = l.dock_right_x();
     let rw2 = l.dock_right_w();
     let track_x = rx2 + 24.0;
     let track_w = rw2 - 40.0;
-    fill(g, rx2, 280.0, rw2, 289.0, 14.0, PANEL)?;
-    stroke(g, rx2, 280.0, rw2, 289.0, 14.0, LINE, 1.0)?;
+    fill(g, rx2, 302.0, rw2, 276.5, 14.0, PANEL)?;
+    stroke(g, rx2, 302.0, rw2, 276.5, 14.0, LINE, 1.0)?;
     text(
         g,
         te,
@@ -434,7 +442,7 @@ pub fn paint_content(
         20.0,
         500,
         track_x,
-        306.0,
+        315.0,
         200.0,
         21.0,
         FG,
@@ -493,6 +501,8 @@ pub fn paint_content(
         clip: None,
         z: 95,
     });
+    // 0.1.5 在两档滑杆之间有一条分隔线
+    fill(g, rx2 + 16.0, 362.0, rw2 - 32.0, 1.0, 0.0, LINE_SOFT)?;
     text(
         g,
         te,
@@ -501,7 +511,7 @@ pub fn paint_content(
         20.0,
         500,
         track_x,
-        366.0,
+        375.0,
         200.0,
         21.0,
         FG,
@@ -557,7 +567,7 @@ pub fn paint_content(
         20.0,
         500,
         track_x,
-        430.0,
+        425.0,
         track_w,
         18.0,
         MUTED2,
@@ -603,9 +613,9 @@ pub fn paint_content(
         )?;
     }
 
-    // 底部应用列表
-    fill(g, px, 592.0, dw, 120.0, 14.0, PANEL)?;
-    stroke(g, px, 592.0, dw, 120.0, 14.0, LINE, 1.0)?;
+    // 底部应用列表（0.1.5：588.8 起）
+    fill(g, px, 588.8, dw, 123.2, 14.0, PANEL)?;
+    stroke(g, px, 588.8, dw, 123.2, 14.0, LINE, 1.0)?;
     text(
         g,
         te,
