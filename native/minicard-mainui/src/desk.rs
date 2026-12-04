@@ -55,6 +55,8 @@ const MUTED2: Rgb = theme::MUTED2;
 pub struct Anim {
     pub page: f32,
     pub nav: f32,
+    /// 是否显示滚动条（滚轮后 0.8s 内、或鼠标停在右侧滚动条带里）。
+    pub scroll_hot: bool,
 }
 
 impl Anim {
@@ -62,13 +64,18 @@ impl Anim {
         Self {
             page: 1.0,
             nav: st.page.nav_index() as f32,
+            scroll_hot: false,
         }
     }
 }
 
 impl Default for Anim {
     fn default() -> Self {
-        Self { page: 1.0, nav: 0.0 }
+        Self {
+            page: 1.0,
+            nav: 0.0,
+            scroll_hot: false,
+        }
     }
 }
 
@@ -80,6 +87,38 @@ pub fn anim_active() -> bool {
 /// 切页时清空补间，避免旧页 hover 串到新页。
 pub fn anim_reset() {
     crate::anim::reset();
+}
+
+/// 右侧 overlay 滚动条：位置跟显示值走，显隐按 hot 补间；内容不够高时不画。
+fn scrollbar(
+    g: &Gfx,
+    viewport: Rect,
+    content_bottom: f32,
+    offset: f32,
+    hot: bool,
+    key: u32,
+) -> Result<()> {
+    let view_h = viewport.h;
+    let content_h = content_bottom - viewport.y;
+    let max = (content_h - view_h).max(0.0);
+    if max <= 0.5 || view_h <= 1.0 {
+        return Ok(());
+    }
+    let a = crate::anim::tween(key, if hot { 1.0 } else { 0.0 }, 0.20);
+    if a < 0.01 {
+        return Ok(());
+    }
+    let thumb_h = (view_h * view_h / content_h).clamp(28.0, view_h);
+    let travel = view_h - thumb_h;
+    let t = (offset / max).clamp(0.0, 1.0);
+    let x = viewport.x + viewport.w - 10.0;
+    theme::fill_a(
+        g,
+        d(x, viewport.y + travel * t, 6.0, thumb_h),
+        3.0,
+        (48, 56, 68),
+        0.30 * a,
+    )
 }
 
 /// 页面内容淡入 + 位移；只包内容，rail / 标题栏不参与。
@@ -550,9 +589,10 @@ pub fn paint_body(
     if st.page == Page::Dock {
         return page_layer(g, page_p, 0.0, || {
             let viewport = r(64.0, 30.0, w - 64.0, h - 30.0);
+            let sdisp = crate::anim::tween(crate::anim::SCROLL_NS, st.dock_scroll, 0.18);
             g.push_clip_round(d(viewport.x, viewport.y, viewport.w, viewport.h), 0.0)?;
-            g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, -st.dock_scroll + page_dy));
-            hits.set_offset(0.0, -st.dock_scroll);
+            g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, -sdisp + page_dy));
+            hits.set_offset(0.0, -sdisp);
             hits.set_clip(Some(viewport));
             let r = crate::dock::paint_content(g, te, st, data, &l, hits);
             hits.clear_offset();
@@ -565,6 +605,14 @@ pub fn paint_body(
                 let (fg, stops) = linear_two(180.0, fade, rgba(BG, 0.0), rgba(BG, 0.94));
                 grad_fill_round(g, fade, 0.0, &fg, &stops)?;
             }
+            scrollbar(
+                g,
+                viewport,
+                712.0,
+                sdisp,
+                anim.scroll_hot,
+                crate::anim::SCROLLBAR_NS,
+            )?;
             r
         });
     }
@@ -576,9 +624,10 @@ pub fn paint_body(
     if st.page == Page::Settings {
         return page_layer(g, page_p, 0.0, || {
             let viewport = r(64.0, 90.0, w - 64.0, h - 90.0);
+            let sdisp = crate::anim::tween(crate::anim::SCROLL_NS + 1, st.settings_scroll, 0.18);
             g.push_clip_round(d(viewport.x, viewport.y, viewport.w, viewport.h), 0.0)?;
-            g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, -st.settings_scroll + page_dy));
-            hits.set_offset(0.0, -st.settings_scroll);
+            g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, -sdisp + page_dy));
+            hits.set_offset(0.0, -sdisp);
             hits.set_clip(Some(viewport));
             let r = crate::settings::paint_content(g, te, st, data, &l, hits);
             hits.clear_offset();
@@ -592,6 +641,14 @@ pub fn paint_body(
             if page_dy.abs() > 0.01 {
                 g.reset_transform();
             }
+            scrollbar(
+                g,
+                viewport,
+                808.0,
+                sdisp,
+                anim.scroll_hot,
+                crate::anim::SCROLLBAR_NS + 1,
+            )?;
             r
         });
     }
@@ -1256,3 +1313,4 @@ pub fn paint_body(
     Ok(())
     })
 }
+

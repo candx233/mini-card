@@ -69,12 +69,14 @@ static UPDATE: Mutex<Option<UpdateUi>> = Mutex::new(None);
 const WIN_RADIUS: f32 = 18.0;
 const TOP_H: f32 = 30.0;
 /// 设置页内容底部（更新块 680..792 + 16px 呼吸）与视口顶部 30 的差值。
+/// 设置页内容底 = 792（软件更新面板底）+ 16 留白；视口从 y=90 开始。
 fn settings_scroll_max(h: f32) -> f32 {
-    (792.0 + 16.0 - (h - TOP_H)).max(0.0)
+    (792.0 + 16.0 - h).max(0.0)
 }
 
+/// Dock 页内容底 = 712（应用列表面板底）；视口从 y=30 开始。
 fn dock_scroll_max(h: f32) -> f32 {
-    (712.0 - (h - TOP_H)).max(0.0)
+    (712.0 - h).max(0.0)
 }
 
 fn default_refresh(kind: &CardKind) -> u64 {
@@ -376,6 +378,9 @@ struct PageAnim {
 
 const PAGE_ANIM_SECS: f32 = 0.18;
 const PAGE_TIMER: usize = 3;
+/// 滚轮停止后再等 850ms，让滚动条淡出（淡出本身由 PAGE_TIMER 的补间驱动）。
+const SCROLL_TIMER: usize = 4;
+const SCROLLBAR_HOT_SECS: f32 = 0.8;
 
 fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -391,6 +396,12 @@ struct NativeMain {
     tracking_mouse: bool,
     /// 15ms 动画 timer 是否在跑（切页 / hover 补间 / 开关补间共用）。
     ui_anim_timer_on: bool,
+    /// 最近一次滚轮时间；0.8s 内视为「正在滚动」，显示滚动条。
+    last_scroll: Option<Instant>,
+    /// 鼠标位置（DIP），用于滚动条 hover 显示。
+    mouse: (f32, f32),
+    /// 鼠标是否停在右侧滚动条带里（变化时补一帧）。
+    scroll_strip_hot: bool,
     dpi: f32,
     state: MainState,
     /// 上一次成功落盘后的状态；只把两者差值写回 config，避免覆盖外部改动。
@@ -479,7 +490,11 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     // 动效取证开关：MC_MAINUI_DUMP_SEQ=<目录> 时逐帧读回（只用于验收，默认关闭）。
     if let Ok(dir) = std::env::var("MC_MAINUI_DUMP_SEQ") {
         gfx.dump_seq = Some(std::path::PathBuf::from(dir));
-        gfx.dump_seq_left.set(60);
+        let n = std::env::var("MC_MAINUI_DUMP_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
+        gfx.dump_seq_left.set(n);
     }
     let te = TextEngine::from_system("Microsoft YaHei")?;
     let state = MainState::from_config(&cfg);
@@ -497,6 +512,9 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         anim: None,
         tracking_mouse: false,
         ui_anim_timer_on: false,
+        last_scroll: None,
+        mouse: (0.0, 0.0),
+        scroll_strip_hot: false,
         dpi,
         state,
         baseline,
@@ -553,6 +571,10 @@ impl NativeMain {
         } else {
             (1.0, self.state.page.nav_index() as f32)
         };
+        let scroll_hot = self
+            .last_scroll
+            .is_some_and(|t| t.elapsed().as_secs_f32() < SCROLLBAR_HOT_SECS)
+            || self.is_scroll_strip(self.mouse.0, self.mouse.1);
         self.gfx.begin()?;
         self.hits.clear();
         desk::paint_body(
@@ -561,7 +583,11 @@ impl NativeMain {
             &self.state,
             &self.preview,
             &mut self.hits,
-            Anim { page, nav },
+            Anim {
+                page,
+                nav,
+                scroll_hot,
+            },
         )?;
         self.gfx.end()?;
         self.frame_count += 1;
@@ -574,6 +600,7 @@ impl NativeMain {
         }
         // 切页 + 页面内补间（hover/开关/选中块）共用这一个 15ms timer；没有动画就立刻停。
         let need_timer = self.anim.is_some() || desk::anim_active();
+
         unsafe {
             if need_timer && !self.ui_anim_timer_on {
                 let _ = SetTimer(Some(self.hwnd), PAGE_TIMER, 15, None);
@@ -605,6 +632,16 @@ impl NativeMain {
 
     fn hit_at(&self, x: f32, y: f32) -> Option<u32> {
         self.hits.hit_at(x, y)
+    }
+
+    /// 鼠标是否停在右侧滚动条带（仅在页面确实可滚时算）。
+    fn is_scroll_strip(&self, x: f32, y: f32) -> bool {
+        let (top, max) = match self.state.page {
+            Page::Settings => (90.0, settings_scroll_max(self.gfx.h)),
+            Page::Dock => (30.0, dock_scroll_max(self.gfx.h)),
+            _ => (0.0, 0.0),
+        };
+        max > 0.5 && x >= self.gfx.w - 18.0 && y >= top && y <= self.gfx.h
     }
 
     fn clamp_settings_scroll(&mut self) {
@@ -1720,6 +1757,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !p.is_null() {
                 if wp.0 == PAGE_TIMER {
                     let _ = (*p).paint();
+                } else if wp.0 == SCROLL_TIMER {
+                    // 滚轮停下 850ms：补一帧让滚动条开始淡出（之后由动画 timer 接管）。
+                    let _ = KillTimer(Some(hwnd), SCROLL_TIMER);
+                    let _ = (*p).paint();
                 } else if wp.0 == 2 {
                     (*p).data_tick(hwnd);
                 }
@@ -1832,11 +1873,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let max = settings_scroll_max(nm.gfx.h);
                     nm.state.settings_scroll =
                         (nm.state.settings_scroll - delta / 120.0 * 40.0).clamp(0.0, max);
+                    nm.last_scroll = Some(Instant::now());
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), SCROLL_TIMER, 850, None);
+                    }
                     let _ = nm.paint();
                 } else if nm.state.page == Page::Dock {
                     let max = dock_scroll_max(nm.gfx.h);
                     nm.state.dock_scroll =
                         (nm.state.dock_scroll - delta / 120.0 * 40.0).clamp(0.0, max);
+                    nm.last_scroll = Some(Instant::now());
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), SCROLL_TIMER, 850, None);
+                    }
                     let _ = nm.paint();
                 } else if nm.state.page == Page::Desk && !nm.preview.cards.is_empty() {
                     let n = nm.preview.cards.len();
@@ -1867,6 +1916,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let dpi = nm.dpi;
                 let x = (lp.0 & 0xffff) as i16 as f32 * 96.0 / dpi;
                 let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 * 96.0 / dpi;
+                nm.mouse = (x, y);
+                let strip = nm.is_scroll_strip(x, y);
+                if strip != nm.scroll_strip_hot {
+                    nm.scroll_strip_hot = strip;
+                    let _ = nm.paint();
+                }
                 if nm.drag.is_some() {
                     nm.apply_drag(x);
                     return LRESULT(0);
@@ -2041,6 +2096,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
+
+
+
 
 
 

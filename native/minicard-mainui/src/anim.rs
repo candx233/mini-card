@@ -16,6 +16,10 @@ pub const TILE_NS: u32 = 3_000_000;
 pub const SEG_X_NS: u32 = 4_000_000;
 pub const SEG_W_NS: u32 = 5_000_000;
 pub const MISC_NS: u32 = 6_000_000;
+/// 滚动跟随：0=设置页，1=Dock 页。
+pub const SCROLL_NS: u32 = 7_000_000;
+/// 滚动条显隐：0=设置页，1=Dock 页。
+pub const SCROLLBAR_NS: u32 = 8_000_000;
 
 /// 时间常数：约 95% 在 220ms 内到位。
 const TAU: f32 = 0.075;
@@ -49,6 +53,64 @@ impl State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::new());
+}
+
+/// 定长补间（滚动跟随/滚动条淡入淡出用）：到点精确落在目标值，不留指数尾巴。
+/// 条目常驻（记住上次落点），`active=false` 时不计入动画。
+struct Tween {
+    from: f32,
+    to: f32,
+    value: f32,
+    t0: Instant,
+    active: bool,
+}
+
+thread_local! {
+    static TWEENS: RefCell<HashMap<u32, Tween>> = RefCell::new(HashMap::new());
+}
+
+fn ease_out(p: f32) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    1.0 - (1.0 - p).powi(3)
+}
+
+/// 定长缓出补间：`secs` 秒内从当前值走到 `target`；中途改目标会从当前显示值重新起步。
+pub fn tween(key: u32, target: f32, secs: f32) -> f32 {
+    TWEENS.with(|t| {
+        let mut m = t.borrow_mut();
+        let now = Instant::now();
+        let e = m.entry(key).or_insert(Tween {
+            from: target,
+            to: target,
+            value: target,
+            t0: now,
+            active: false,
+        });
+        if secs <= 0.0001 {
+            e.value = target;
+            e.to = target;
+            e.active = false;
+            return target;
+        }
+        if (e.to - target).abs() > f32::EPSILON || !e.active {
+            if !e.active && (e.value - target).abs() <= 1e-6 {
+                return target;
+            }
+            e.from = e.value;
+            e.to = target;
+            e.t0 = now;
+            e.active = true;
+        }
+        let p = (now - e.t0).as_secs_f32() / secs;
+        if p >= 1.0 {
+            e.value = target;
+            e.active = false;
+            target
+        } else {
+            e.value = e.from + (e.to - e.from) * ease_out(p);
+            e.value
+        }
+    })
 }
 
 /// 每帧最开始调一次：推进帧号、计算 dt、偶尔清掉久未使用的 key。
@@ -101,17 +163,19 @@ pub fn smooth(key: u32, target: f32) -> f32 {
 
 /// 本帧是否还有没收敛的补间（外壳据此决定要不要继续 15ms timer）。
 pub fn active() -> bool {
-    STATE.with(|s| {
+    let easing = STATE.with(|s| {
         let s = s.borrow();
         s.map
             .values()
             .any(|e| e.last_frame == s.frame && (e.target - e.value).abs() > 0.0008)
-    })
+    });
+    easing || TWEENS.with(|t| t.borrow().values().any(|e| e.active))
 }
 
 /// 切页时清掉所有补间：旧页的 hover 不该带到新页。
 pub fn reset() {
     STATE.with(|s| s.borrow_mut().map.clear());
+    TWEENS.with(|t| t.borrow_mut().clear());
 }
 
 /// 便捷：hover 0/1 的平滑值。
@@ -155,6 +219,21 @@ mod tests {
     }
 
     #[test]
+    fn tween_lands_exactly_after_duration() {
+        reset();
+        begin_frame();
+        assert!((tween(9, 0.0, 0.05) - 0.0).abs() < 1e-6);
+        let v = tween(9, 12.0, 0.05);
+        assert!(v >= 0.0 && v < 12.0, "v={v}");
+        assert!(active());
+        sleep(Duration::from_millis(80));
+        begin_frame();
+        let v = tween(9, 12.0, 0.05);
+        assert!((v - 12.0).abs() < 1e-6, "v={v}");
+        assert!(!active());
+    }
+
+    #[test]
     fn reset_clears() {
         reset();
         begin_frame();
@@ -168,4 +247,6 @@ mod tests {
         assert!(!active());
     }
 }
+
+
 
