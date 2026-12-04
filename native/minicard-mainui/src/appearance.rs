@@ -6,7 +6,7 @@ use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable};
 use windows::core::Result;
 
-use crate::desk::{d, fill, r, stroke, text};
+use crate::desk::{d, fill, r, segmented, stroke, text, SegItem};
 use crate::imgcache;
 use crate::layout::Layout;
 use crate::state::MainState;
@@ -72,54 +72,7 @@ fn slider(g: &Gfx, x: f32, y: f32, w: f32, frac: f32, accent: Rgb, active: bool)
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn opt(
-    g: &Gfx,
-    te: &TextEngine,
-    st: &MainState,
-    id: u32,
-    x: f32,
-    y: f32,
-    w: f32,
-    label: &str,
-    on: bool,
-    accent: Rgb,
-) -> Result<()> {
-    let hovered = st.hover == Some(id);
-    let pressed = st.pressed == Some(id);
-    let bg = if on {
-        if pressed {
-            crate::desk::mix(PANEL, accent, 0.34)
-        } else if hovered {
-            crate::desk::mix(PANEL, accent, 0.18)
-        } else {
-            PANEL
-        }
-    } else if pressed {
-        (232, 236, 241)
-    } else if hovered {
-        (240, 242, 246)
-    } else {
-        (246, 247, 249)
-    };
-    fill(g, x, y, w, 28.0, 6.0, bg)?;
-    if on {
-        stroke(g, x, y, w, 28.0, 6.0, LINE, 1.0)?;
-    }
-    text(
-        g,
-        te,
-        label,
-        13.5,
-        20.0,
-        500,
-        x + 10.0,
-        y + 3.5,
-        w - 16.0,
-        21.0,
-        if on { theme::accent_ink(accent) } else { MUTED },
-    )
-}
+
 
 pub fn paint_content(
     g: &Gfx,
@@ -172,11 +125,11 @@ pub fn paint_content(
         111.8,
         76.0,
         20.0,
-        if st.hover == Some(ID_RESET_GLASS) || st.pressed == Some(ID_RESET_GLASS) {
-            theme::accent_ink(accent)
-        } else {
-            MUTED
-        },
+        crate::desk::mix(
+            MUTED,
+            theme::accent_ink(accent),
+            crate::anim::hover(ID_RESET_GLASS, st.hover == Some(ID_RESET_GLASS)),
+        ),
     )?;
     hits.push(Hit {
         id: ID_RESET_GLASS,
@@ -400,43 +353,31 @@ pub fn paint_content(
         FG,
     )?;
     let light_x = px + dw - 112.0;
-    let dark_x = px + dw - 61.0;
-    opt(
+    segmented(
         g,
         te,
         st,
+        accent,
         ID_THEME_LIGHT,
         light_x,
         408.5,
-        51.0,
-        "浅色",
-        !st.theme_dark,
-        accent,
+        28.0,
+        &[
+            SegItem {
+                id: ID_THEME_LIGHT,
+                label: "浅色",
+                on: !st.theme_dark,
+                w: 51.0,
+            },
+            SegItem {
+                id: ID_THEME_DARK,
+                label: "深色",
+                on: st.theme_dark,
+                w: 51.0,
+            },
+        ],
+        hits,
     )?;
-    opt(
-        g,
-        te,
-        st,
-        ID_THEME_DARK,
-        dark_x,
-        408.5,
-        51.0,
-        "深色",
-        st.theme_dark,
-        accent,
-    )?;
-    hits.push(Hit {
-        id: ID_THEME_LIGHT,
-        rect: r(light_x, 408.5, 51.0, 28.0),
-        clip: None,
-        z: 90,
-    });
-    hits.push(Hit {
-        id: ID_THEME_DARK,
-        rect: r(dark_x, 408.5, 51.0, 28.0),
-        clip: None,
-        z: 90,
-    });
 
     // 强调色
     panel(g, px, 473.0, dw, 154.0)?;
@@ -464,11 +405,11 @@ pub fn paint_content(
         504.0,
         76.0,
         20.0,
-        if st.hover == Some(ID_RESET_ACCENT) || st.pressed == Some(ID_RESET_ACCENT) {
-            theme::accent_ink(accent)
-        } else {
-            MUTED
-        },
+        crate::desk::mix(
+            MUTED,
+            theme::accent_ink(accent),
+            crate::anim::hover(ID_RESET_ACCENT, st.hover == Some(ID_RESET_ACCENT)),
+        ),
     )?;
     hits.push(Hit {
         id: ID_RESET_ACCENT,

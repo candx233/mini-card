@@ -169,7 +169,7 @@ pub fn paint_content(
 
     // 搜索
     let search_x = l.search_x();
-    let search_hot = st.hover == Some(ID_SEARCH);
+    let search_v = crate::anim::hover(ID_SEARCH, st.hover == Some(ID_SEARCH));
     fill(g, search_x, 39.9, 190.0, 32.0, 8.0, theme::PANEL_SOFT)?;
     stroke(
         g,
@@ -178,11 +178,7 @@ pub fn paint_content(
         190.0,
         32.0,
         8.0,
-        if search_hot {
-            theme::accent_line(accent)
-        } else {
-            theme::LINE
-        },
+        crate::desk::mix(theme::LINE, theme::accent_line(accent), search_v),
         1.0,
     )?;
     let (q, qc) = if st.search_query.is_empty() {
@@ -254,22 +250,25 @@ pub fn paint_content(
         let tile_id = ID_TILE0 + kind_index(kind) as u32;
         let hovered = st.hover == Some(tile_id);
         let tile_pressed = st.pressed == Some(tile_id);
-        if hovered || tile_pressed {
-            // 悬停：整张 tile 抬起 2px + 软阴影；按下时阴影收一点，像被按住。
+        // 抬起 2px 也走补间：移入时缓慢浮起，移出时落回。
+        let hover_v = crate::anim::hover(tile_id, hovered);
+        let lift = 2.0 * hover_v;
+        let active = hover_v > 0.01 || tile_pressed;
+        if active {
             theme::shadow(
                 g,
-                d(x, y - 2.0, tw, TH),
+                d(x, y - lift, tw, TH),
                 12.0,
                 if tile_pressed { 1.5 } else { 2.0 },
                 if tile_pressed { 3.0 } else { 5.0 },
-                if tile_pressed { 0.07 } else { 0.10 },
+                0.10 * hover_v.max(if tile_pressed { 0.6 } else { 0.0 }),
             )?;
             // 按下再缩 1.5%（绕 tile 中心），松手回弹；只影响绘制，不影响命中。
             g.set_anim_transform(
                 (x + tw * 0.5, y + TH * 0.5),
                 if tile_pressed { 0.985 } else { 1.0 },
                 0.0,
-                (0.0, -2.0),
+                (0.0, -lift),
             );
         }
         fill(g, x, y, tw, TH, 12.0, PANEL)?;
@@ -283,8 +282,18 @@ pub fn paint_content(
             if exists { theme::LINE } else { theme::LINE_SOFT },
             1.0,
         )?;
-        if hovered || tile_pressed {
-            stroke(g, x, y, tw, TH, 12.0, accent, 1.5)?;
+        if active {
+            let edge = hover_v.max(if tile_pressed { 1.0 } else { 0.0 });
+            stroke(
+                g,
+                x,
+                y,
+                tw,
+                TH,
+                12.0,
+                crate::desk::mix(theme::LINE, accent, edge),
+                1.0 + 0.6 * edge,
+            )?;
         }
 
         preview_bg(g, data, x, y, tw, PREV_H, accent)?;
@@ -341,24 +350,19 @@ pub fn paint_content(
         let bx = x + tw - 60.0;
         let by = y + 129.2;
         let btn_id = ID_REMOVE0 + kind_index(kind) as u32;
-        let btn_hot = st.hover == Some(btn_id);
+        let btn_hot = crate::anim::hover(btn_id, st.hover == Some(btn_id));
         let btn_pressed = st.pressed == Some(btn_id);
-        let (label, mut bg, fg, border) = if exists {
-            ("移除", soft, ink, None)
+        let (label, fg, border) = if exists {
+            ("移除", ink, None)
         } else {
-            ("添加", PANEL, ink, Some(theme::accent_line(accent)))
+            ("添加", ink, Some(theme::accent_line(accent)))
         };
-        if exists {
-            bg = if btn_pressed {
-                crate::desk::mix(soft, accent, 0.18)
-            } else if btn_hot {
-                crate::desk::mix(soft, accent, 0.10)
-            } else {
-                soft
-            };
-        } else if btn_hot {
-            bg = crate::desk::mix(PANEL, accent, 0.06);
-        }
+        let bg = if exists {
+            let t = (0.10 * btn_hot).max(if btn_pressed { 0.18 } else { 0.0 });
+            crate::desk::mix(soft, accent, t)
+        } else {
+            crate::desk::mix(PANEL, accent, 0.06 * btn_hot)
+        };
         fill(g, bx, by, 47.0, 28.0, 7.0, bg)?;
         if let Some(b) = border {
             stroke(g, bx, by, 47.0, 28.0, 7.0, b, 1.0)?;
@@ -388,7 +392,7 @@ pub fn paint_content(
             clip: None,
             z: 60,
         });
-        if hovered || tile_pressed {
+        if active {
             g.reset_transform();
         }
     }

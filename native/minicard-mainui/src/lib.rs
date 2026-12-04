@@ -10,6 +10,7 @@
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
+pub mod anim;
 pub mod appearance;
 pub mod data;
 pub mod desk;

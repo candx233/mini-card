@@ -72,6 +72,16 @@ impl Default for Anim {
     }
 }
 
+/// 本帧是否还有补间在跑（外壳据此决定 15ms 动画 timer 的启停）。
+pub fn anim_active() -> bool {
+    crate::anim::active()
+}
+
+/// 切页时清空补间，避免旧页 hover 串到新页。
+pub fn anim_reset() {
+    crate::anim::reset();
+}
+
 /// 页面内容淡入 + 位移；只包内容，rail / 标题栏不参与。
 fn page_layer(
     g: &Gfx,
@@ -214,28 +224,140 @@ pub(crate) fn switch(
 ) -> Result<()> {
     let hovered = st.hover == Some(id);
     let pressed = st.pressed == Some(id);
-    // hover 轻提亮/加深，按下再深一档；knob 按下时朝对侧挪 1px，给一点「被按住」的手感。
-    let track = if on {
-        if pressed {
-            mix(accent, FG, 0.16)
-        } else if hovered {
-            mix(accent, (255, 255, 255), 0.10)
-        } else {
-            accent
-        }
-    } else if pressed {
-        (203, 209, 218)
-    } else if hovered {
-        (214, 219, 226)
-    } else {
-        (221, 225, 230)
-    };
+    // 轨道颜色和 knob 位置一起补间：0=关，1=开。
+    let t = crate::anim::smooth(id + crate::anim::SWITCH_NS, if on { 1.0 } else { 0.0 });
+    let mut track = mix((221, 225, 230), accent, t);
+    if hovered {
+        track = mix(track, (255, 255, 255), 0.10);
+    }
+    if pressed {
+        track = mix(track, FG, 0.14);
+    }
     fill(g, x, y, 38.0, 23.0, 11.5, track)?;
-    let mut kx = if on { x + 18.0 } else { x + 3.0 };
+    let mut kx = x + 3.0 + 15.0 * t;
     if pressed {
         kx += if on { -1.0 } else { 1.0 };
     }
     fill(g, kx, y + 3.0, 17.0, 17.0, 8.5, (255, 255, 255))?;
+    Ok(())
+}
+
+/// 分段控件：一个浅灰轨道 + 一块会滑动的白色选中块。
+///
+/// `group` 用首段的 id（同组内唯一），选中块位置/宽度各自补间；每段也保留独立 hit。
+pub(crate) struct SegItem<'a> {
+    pub id: u32,
+    pub label: &'a str,
+    pub on: bool,
+    pub w: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn segmented(
+    g: &Gfx,
+    te: &TextEngine,
+    st: &MainState,
+    accent: Rgb,
+    group: u32,
+    x: f32,
+    y: f32,
+    h: f32,
+    items: &[SegItem<'_>],
+    hits: &mut HitTable,
+) -> Result<()> {
+    let total: f32 = items.iter().map(|i| i.w).sum();
+    let sel = items.iter().position(|i| i.on).unwrap_or(0);
+    let off: f32 = items[..sel].iter().map(|i| i.w).sum();
+    let px = crate::anim::smooth(group + crate::anim::SEG_X_NS, x + off);
+    let pw = crate::anim::smooth(group + crate::anim::SEG_W_NS, items[sel].w);
+
+    fill(g, x, y, total, h, 6.0, (244, 246, 248))?;
+    stroke(g, x, y, total, h, 6.0, LINE_SOFT, 1.0)?;
+    // 非选中段的 hover/按下底色先画，选中白块盖在上面。
+    let mut cx = x;
+    for it in items {
+        if !it.on {
+            let f = crate::anim::hover(it.id, st.hover == Some(it.id));
+            let p = if st.pressed == Some(it.id) { 1.0 } else { 0.0 };
+            let amt = (f * 0.55).max(p);
+            if amt > 0.01 {
+                fill(
+                    g,
+                    cx + 2.0,
+                    y + 2.0,
+                    it.w - 4.0,
+                    h - 4.0,
+                    5.0,
+                    mix((244, 246, 248), accent, 0.12 * amt),
+                )?;
+            }
+        }
+        cx += it.w;
+    }
+    theme::shadow(
+        g,
+        d(px + 2.0, y + 2.0, (pw - 4.0).max(8.0), h - 4.0),
+        5.0,
+        0.6,
+        0.6,
+        0.05,
+    )?;
+    fill(
+        g,
+        px + 2.0,
+        y + 2.0,
+        (pw - 4.0).max(8.0),
+        h - 4.0,
+        5.0,
+        PANEL,
+    )?;
+    stroke(
+        g,
+        px + 2.0,
+        y + 2.0,
+        (pw - 4.0).max(8.0),
+        h - 4.0,
+        5.0,
+        LINE,
+        1.0,
+    )?;
+
+    let mut cx = x;
+    for it in items {
+        let pressed = st.pressed == Some(it.id);
+        let hovered = st.hover == Some(it.id);
+        if it.on && (pressed || hovered) {
+            fill(
+                g,
+                cx + 2.0,
+                y + 2.0,
+                it.w - 4.0,
+                h - 4.0,
+                5.0,
+                mix(PANEL, accent, if pressed { 0.22 } else { 0.10 }),
+            )?;
+        }
+        text(
+            g,
+            te,
+            it.label,
+            13.0,
+            20.0,
+            500,
+            cx + 9.0,
+            y + (h - 21.0) * 0.5 + 0.5,
+            it.w - 14.0,
+            21.0,
+            if it.on { theme::accent_ink(accent) } else { MUTED },
+        )?;
+        hits.push(Hit {
+            id: it.id,
+            rect: r(cx, y, it.w, h),
+            clip: None,
+            z: 90,
+        });
+        cx += it.w;
+    }
     Ok(())
 }
 
@@ -253,16 +375,10 @@ fn chip(
     on: bool,
     accent: Rgb,
 ) -> Result<()> {
-    let hovered = st.hover == Some(id);
     let pressed = st.pressed == Some(id);
-    let bg = if pressed {
-        mix(PANEL, accent, 0.30)
-    } else if hovered {
-        mix(PANEL, accent, 0.16)
-    } else {
-        PANEL
-    };
-    fill(g, x, y, w, h, h * 0.5, bg)?;
+    let hv = crate::anim::hover(id, st.hover == Some(id));
+    let tint = (0.16 * hv).max(if pressed { 0.30 } else { 0.0 });
+    fill(g, x, y, w, h, h * 0.5, mix(PANEL, accent, tint))?;
     stroke(
         g,
         x,
@@ -272,10 +388,8 @@ fn chip(
         h * 0.5,
         if on {
             accent
-        } else if hovered {
-            theme::accent_line(accent)
         } else {
-            LINE
+            mix(LINE, theme::accent_line(accent), hv.max(if pressed { 1.0 } else { 0.0 }))
         },
         1.0,
     )?;
@@ -306,6 +420,7 @@ pub fn paint_body(
     hits: &mut HitTable,
     anim: Anim,
 ) -> Result<()> {
+    crate::anim::begin_frame();
     let w = g.w;
     let h = g.h;
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
@@ -332,20 +447,17 @@ pub fn paint_body(
     for i in 0..5usize {
         let y = nav_y0 + i as f32 * nav_step;
         let nav_id = ID_NAV0 + i as u32;
-        if i != sel && st.hover == Some(nav_id) {
-            fill(
-                g,
-                11.5,
-                y,
-                40.0,
-                40.0,
-                10.0,
-                if st.pressed == Some(nav_id) {
-                    (235, 237, 241)
+        if i != sel {
+            let nh = crate::anim::hover(nav_id, st.hover == Some(nav_id));
+            if nh > 0.01 {
+                let bg = mix(RAIL, (246, 247, 249), nh);
+                let bg = if st.pressed == Some(nav_id) {
+                    mix(bg, (30, 34, 40), 0.05)
                 } else {
-                    (246, 247, 249)
-                },
-            )?;
+                    bg
+                };
+                fill(g, 11.5, y, 40.0, 40.0, 10.0, bg)?;
+            }
         }
         let color = if i == sel {
             theme::accent_ink(accent)
@@ -548,10 +660,12 @@ pub fn paint_body(
 
     // 添加卡片（hover 提亮、按下压暗）
     let add_x = l.add_btn_x();
-    let add_bg = match (st.hover == Some(ID_ADD), st.pressed == Some(ID_ADD)) {
-        (_, true) => mix(theme::primary_bg(accent), FG, 0.18),
-        (true, false) => mix(theme::primary_bg(accent), (255, 255, 255), 0.10),
-        _ => theme::primary_bg(accent),
+    let add_h = crate::anim::hover(ID_ADD, st.hover == Some(ID_ADD));
+    let add_bg = mix(theme::primary_bg(accent), (255, 255, 255), 0.10 * add_h);
+    let add_bg = if st.pressed == Some(ID_ADD) {
+        mix(add_bg, FG, 0.18)
+    } else {
+        add_bg
     };
     fill(g, add_x, 38.9, 109.0, 34.0, 8.0, add_bg)?;
     icons::draw(
@@ -1109,14 +1223,14 @@ pub fn paint_body(
         });
     }
     // ◇ + 在桌面上高亮（hover/按下时整条提到 accent 墨色）
-    let locate_hot = st.hover == Some(ID_LOCATE) || st.pressed == Some(ID_LOCATE);
+    let locate_h = crate::anim::hover(ID_LOCATE, st.hover == Some(ID_LOCATE));
     icons::draw(
         g,
         Icon::Diamond,
         rx + rw - 112.0,
         616.0,
         14.0,
-        if locate_hot { accent } else { theme::accent_line(accent) },
+        mix(theme::accent_line(accent), accent, locate_h),
         1.4,
     )?;
     text(
@@ -1130,11 +1244,7 @@ pub fn paint_body(
         614.3,
         90.0,
         theme::LH_HINT,
-        if locate_hot {
-            theme::accent_ink(accent)
-        } else {
-            theme::MUTED
-        },
+        mix(theme::MUTED, theme::accent_ink(accent), locate_h),
     )?;
     hits.push(Hit {
         id: ID_LOCATE,

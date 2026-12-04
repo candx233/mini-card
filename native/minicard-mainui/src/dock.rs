@@ -11,7 +11,7 @@ use minicard_ui::{Hit, HitTable};
 use windows::core::Result;
 
 use crate::data::DockView;
-use crate::desk::{d, fill, mix, r, stroke, switch, text};
+use crate::desk::{d, fill, mix, r, segmented, stroke, switch, text, SegItem};
 use crate::icons::{self, Icon};
 use crate::imgcache;
 use crate::layout::Layout;
@@ -151,10 +151,16 @@ pub fn paint_content(
         MUTED,
     )?;
     let add_x = l.dock_add_btn_x();
-    let add_bg = match (st.hover == Some(ID_DOCK_ADD), st.pressed == Some(ID_DOCK_ADD)) {
-        (_, true) => mix(theme::primary_bg(accent), (20, 26, 34), 0.18),
-        (true, false) => mix(theme::primary_bg(accent), (255, 255, 255), 0.10),
-        _ => theme::primary_bg(accent),
+    let add_h = crate::anim::hover(ID_DOCK_ADD, st.hover == Some(ID_DOCK_ADD));
+    let add_bg = mix(
+        theme::primary_bg(accent),
+        (255, 255, 255),
+        0.10 * add_h,
+    );
+    let add_bg = if st.pressed == Some(ID_DOCK_ADD) {
+        mix(add_bg, (20, 26, 34), 0.18)
+    } else {
+        add_bg
     };
     fill(g, add_x, 38.9, 109.0, 34.0, 8.0, add_bg)?;
     icons::draw(g, Icon::Plus, add_x + 12.0, 48.9, 14.0, (255, 255, 255), 1.6)?;
@@ -356,55 +362,34 @@ pub fn paint_content(
         18.0,
         MUTED2,
     )?;
-    // 层级 opts
+    // 层级：与设置页同一套分段控件（选中块会滑动）
     let top = st.dock_layer_top;
-    let (ox1, ox2) = (left_x + 297.5f32, left_x + 348.5f32);
-    for (i, (label, ox, w, on, id)) in [
-        ("置顶", ox1, 51.0, top, ID_LAYER_TOP),
-        ("桌面层", ox2, 65.5, !top, ID_LAYER_DESK),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let hovered = st.hover == Some(*id);
-        let pressed = st.pressed == Some(*id);
-        let bg = if *on {
-            if pressed {
-                mix(accent, (255, 255, 255), 0.70)
-            } else if hovered {
-                mix(accent, (255, 255, 255), 0.78)
-            } else {
-                mix(accent, (255, 255, 255), 0.86)
-            }
-        } else if pressed {
-            (232, 236, 241)
-        } else if hovered {
-            (240, 242, 246)
-        } else {
-            (246, 247, 249)
-        };
-        fill(g, *ox, 424.6, *w, 28.0, 6.0, bg)?;
-        text(
-            g,
-            te,
-            label,
-            13.5,
-        20.0,
-        500,
-            *ox + 10.0,
-            428.0,
-            *w - 16.0,
-            21.0,
-            if *on { theme::accent_ink(accent) } else { MUTED },
-        )?;
-        hits.push(Hit {
-            id: *id,
-            rect: r(*ox, 424.6, *w, 28.0),
-            clip: None,
-            z: 101,
-        });
-        let _ = i;
-    }
+    let ox1 = left_x + 297.5;
+    segmented(
+        g,
+        te,
+        st,
+        accent,
+        ID_LAYER_TOP,
+        ox1,
+        424.6,
+        28.0,
+        &[
+            SegItem {
+                id: ID_LAYER_TOP,
+                label: "置顶",
+                on: top,
+                w: 51.0,
+            },
+            SegItem {
+                id: ID_LAYER_DESK,
+                label: "桌面层",
+                on: !top,
+                w: 65.5,
+            },
+        ],
+        hits,
+    )?;
     row(
         g,
         te,
@@ -686,30 +671,18 @@ pub fn paint_content(
         {
             let x = px + dw - 134.0 + i as f32 * 30.0;
             let act_id = ID_ROW_UP + i as u32;
-            let hovered = st.hover == Some(act_id);
             let pressed = st.pressed == Some(act_id);
-            fill(
-                g,
-                x,
-                653.1,
-                28.0,
-                28.0,
-                6.0,
-                if pressed {
-                    (232, 235, 240)
-                } else if hovered {
-                    (242, 244, 247)
-                } else {
-                    (246, 247, 249)
-                },
-            )?;
+            let h = crate::anim::hover(act_id, st.hover == Some(act_id));
+            let bg = mix((246, 247, 249), (242, 244, 247), h);
+            let bg = if pressed { (232, 235, 240) } else { bg };
+            fill(g, x, 653.1, 28.0, 28.0, 6.0, bg)?;
             icons::draw(
                 g,
                 icon,
                 x + 7.0,
                 660.0,
                 14.0,
-                if hovered || pressed { FG } else { MUTED },
+                mix(MUTED, FG, if pressed { 1.0 } else { h }),
                 1.5,
             )?;
             hits.push(Hit {

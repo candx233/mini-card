@@ -5,7 +5,7 @@ use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable};
 use windows::core::Result;
 
-use crate::desk::{fill, mix, r, stroke, switch, text};
+use crate::desk::{fill, mix, r, segmented, stroke, switch, text, SegItem};
 use crate::layout::Layout;
 use crate::state::MainState;
 use crate::theme;
@@ -43,55 +43,6 @@ fn panel(g: &Gfx, x: f32, y: f32, w: f32, h: f32) -> Result<()> {
     stroke(g, x, y, w, h, 14.0, LINE, 1.0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn opt(
-    g: &Gfx,
-    te: &TextEngine,
-    st: &MainState,
-    id: u32,
-    x: f32,
-    y: f32,
-    w: f32,
-    label: &str,
-    on: bool,
-    accent: Rgb,
-) -> Result<()> {
-    let hovered = st.hover == Some(id);
-    let pressed = st.pressed == Some(id);
-    let bg = if on {
-        if pressed {
-            mix(PANEL, accent, 0.34)
-        } else if hovered {
-            mix(PANEL, accent, 0.18)
-        } else {
-            PANEL
-        }
-    } else if pressed {
-        (232, 236, 241)
-    } else if hovered {
-        (240, 242, 246)
-    } else {
-        (246, 247, 249)
-    };
-    fill(g, x, y, w, 28.0, 6.0, bg)?;
-    if on {
-        stroke(g, x, y, w, 28.0, 6.0, LINE, 1.0)?;
-    }
-    text(
-        g,
-        te,
-        label,
-        13.5,
-        20.0,
-        500,
-        x + 9.0,
-        y + 3.5,
-        w - 14.0,
-        21.0,
-        if on { theme::accent_ink(accent) } else { MUTED },
-    )
-}
-
 fn button(
     g: &Gfx,
     te: &TextEngine,
@@ -102,15 +53,10 @@ fn button(
     w: f32,
     label: &str,
 ) -> Result<()> {
-    let hovered = st.hover == Some(id);
     let pressed = st.pressed == Some(id);
-    let bg = if pressed {
-        (236, 239, 243)
-    } else if hovered {
-        (250, 251, 252)
-    } else {
-        PANEL
-    };
+    let h = crate::anim::hover(id, st.hover == Some(id));
+    let bg = mix(PANEL, (250, 251, 252), h);
+    let bg = if pressed { (236, 239, 243) } else { bg };
     fill(g, x, y, w, 32.0, 7.0, bg)?;
     stroke(g, x, y, w, 32.0, 7.0, LINE, 1.0)?;
     text(
@@ -124,7 +70,7 @@ fn button(
         y + 6.0,
         w - 16.0,
         20.0,
-        if hovered || pressed { FG } else { MUTED },
+        mix(MUTED, FG, if pressed { 1.0 } else { h }),
     )
 }
 
@@ -238,42 +184,31 @@ pub fn paint_content(
         MUTED2,
     )?;
     let close_x = right - 201.5;
-    opt(
+    segmented(
         g,
         te,
         st,
+        accent,
         ID_CLOSE_TRAY,
         close_x,
         185.5,
-        94.5,
-        "隐藏到托盘",
-        st.close_to_tray,
-        accent,
+        28.0,
+        &[
+            SegItem {
+                id: ID_CLOSE_TRAY,
+                label: "隐藏到托盘",
+                on: st.close_to_tray,
+                w: 94.5,
+            },
+            SegItem {
+                id: ID_CLOSE_QUIT,
+                label: "退出程序",
+                on: !st.close_to_tray,
+                w: 80.0,
+            },
+        ],
+        hits,
     )?;
-    opt(
-        g,
-        te,
-        st,
-        ID_CLOSE_QUIT,
-        close_x + 94.5,
-        185.5,
-        80.0,
-        "退出程序",
-        !st.close_to_tray,
-        accent,
-    )?;
-    hits.push(Hit {
-        id: ID_CLOSE_TRAY,
-        rect: r(close_x, 185.5, 94.5, 28.0),
-        clip: None,
-        z: 90,
-    });
-    hits.push(Hit {
-        id: ID_CLOSE_QUIT,
-        rect: r(close_x + 94.5, 185.5, 80.0, 28.0),
-        clip: None,
-        z: 90,
-    });
     fill(g, inner, 222.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
 
     text(
@@ -303,60 +238,37 @@ pub fn paint_content(
         MUTED2,
     )?;
     let z_x = right - 194.5;
-    opt(
+    segmented(
         g,
         te,
         st,
+        accent,
         ID_Z_DESKTOP,
         z_x,
         253.0,
-        65.5,
-        "桌面层",
-        st.z_desktop,
-        accent,
+        28.0,
+        &[
+            SegItem {
+                id: ID_Z_DESKTOP,
+                label: "桌面层",
+                on: st.z_desktop,
+                w: 65.5,
+            },
+            SegItem {
+                id: ID_Z_NORMAL,
+                label: "常规",
+                on: !st.z_desktop && !st.z_top,
+                w: 51.0,
+            },
+            SegItem {
+                id: ID_Z_TOP,
+                label: "置顶",
+                on: st.z_top,
+                w: 51.0,
+            },
+        ],
+        hits,
     )?;
-    opt(
-        g,
-        te,
-        st,
-        ID_Z_NORMAL,
-        z_x + 65.5,
-        253.0,
-        51.0,
-        "常规",
-        !st.z_desktop && !st.z_top,
-        accent,
-    )?;
-    opt(
-        g,
-        te,
-        st,
-        ID_Z_TOP,
-        z_x + 116.5,
-        253.0,
-        51.0,
-        "置顶",
-        st.z_top,
-        accent,
-    )?;
-    hits.push(Hit {
-        id: ID_Z_DESKTOP,
-        rect: r(z_x, 253.0, 65.5, 28.0),
-        clip: None,
-        z: 90,
-    });
-    hits.push(Hit {
-        id: ID_Z_NORMAL,
-        rect: r(z_x + 65.5, 253.0, 51.0, 28.0),
-        clip: None,
-        z: 90,
-    });
-    hits.push(Hit {
-        id: ID_Z_TOP,
-        rect: r(z_x + 116.5, 253.0, 51.0, 28.0),
-        clip: None,
-        z: 90,
-    });
 
     // 通知
     panel(g, px, 300.0, dw, 200.0)?;
@@ -447,28 +359,37 @@ pub fn paint_content(
         MUTED2,
     )?;
     let perapp_x = right - 174.9;
-    for (i, n) in [1u32, 2, 3].iter().enumerate() {
-        let on = *n == st.notify_per_app;
-        let x = perapp_x + i as f32 * 49.3;
-        opt(
-            g,
-            te,
-            st,
-            ID_PERAPP1 + i as u32,
-            x,
-            468.5,
-            49.3,
-            &format!("{n} 条"),
-            on,
-            accent,
-        )?;
-        hits.push(Hit {
-            id: ID_PERAPP1 + i as u32,
-            rect: r(x, 468.5, 49.3, 28.0),
-            clip: None,
-            z: 90,
-        });
-    }
+    segmented(
+        g,
+        te,
+        st,
+        accent,
+        ID_PERAPP1,
+        perapp_x,
+        468.5,
+        28.0,
+        &[
+            SegItem {
+                id: ID_PERAPP1,
+                label: "1 条",
+                on: st.notify_per_app == 1,
+                w: 49.3,
+            },
+            SegItem {
+                id: ID_PERAPP2,
+                label: "2 条",
+                on: st.notify_per_app == 2,
+                w: 49.3,
+            },
+            SegItem {
+                id: ID_PERAPP3,
+                label: "3 条",
+                on: st.notify_per_app == 3,
+                w: 49.3,
+            },
+        ],
+        hits,
+    )?;
 
     // 天气城市 / 热键
     panel(g, px, 516.0, dw, 154.0)?;

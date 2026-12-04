@@ -389,6 +389,8 @@ struct NativeMain {
     anim: Option<PageAnim>,
     /// 已向系统登记 WM_MOUSELEAVE（离开窗口要清 hover）。
     tracking_mouse: bool,
+    /// 15ms 动画 timer 是否在跑（切页 / hover 补间 / 开关补间共用）。
+    ui_anim_timer_on: bool,
     dpi: f32,
     state: MainState,
     /// 上一次成功落盘后的状态；只把两者差值写回 config，避免覆盖外部改动。
@@ -494,6 +496,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         hwnd,
         anim: None,
         tracking_mouse: false,
+        ui_anim_timer_on: false,
         dpi,
         state,
         baseline,
@@ -568,8 +571,16 @@ impl NativeMain {
             .is_some_and(|a| a.t0.elapsed().as_secs_f32() >= PAGE_ANIM_SECS)
         {
             self.anim = None;
-            unsafe {
+        }
+        // 切页 + 页面内补间（hover/开关/选中块）共用这一个 15ms timer；没有动画就立刻停。
+        let need_timer = self.anim.is_some() || desk::anim_active();
+        unsafe {
+            if need_timer && !self.ui_anim_timer_on {
+                let _ = SetTimer(Some(self.hwnd), PAGE_TIMER, 15, None);
+                self.ui_anim_timer_on = true;
+            } else if !need_timer && self.ui_anim_timer_on {
                 let _ = KillTimer(Some(self.hwnd), PAGE_TIMER);
+                self.ui_anim_timer_on = false;
             }
         }
         Ok(())
@@ -588,9 +599,8 @@ impl NativeMain {
             from,
             to,
         });
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), PAGE_TIMER, 15, None);
-        }
+        // 旧页的 hover 补间不带进新页。
+        desk::anim_reset();
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<u32> {
