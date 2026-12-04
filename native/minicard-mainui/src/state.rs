@@ -1,0 +1,542 @@
+//! 主界面状态（P1 起步）：页面、卡片数、当前选中、开关值。
+//!
+//! 现在只够画桌面卡片页；后续每页加一个 `PageData`。
+
+use minicard_core::config::{Config, Theme, ZOrder};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Desk,
+    Lib,
+    Dock,
+    Appearance,
+    Settings,
+}
+
+impl Page {
+    pub fn nav_index(self) -> usize {
+        match self {
+            Page::Desk => 0,
+            Page::Lib => 1,
+            Page::Dock => 2,
+            Page::Appearance => 3,
+            Page::Settings => 4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MainState {
+    pub page: Page,
+    pub cards_on_desk: usize,
+    pub selected_card: usize,
+    /// 选中卡的 config id；只用于把右侧面板写回正确的卡，不落盘。
+    pub selected_id: String,
+    pub show_on_desk: bool,
+    pub pin: bool,
+    pub rate_secs: u32,
+    /// 用户强调色（config.accent；默认 76,154,255，当前用户是 241,151,194）
+    pub accent: [u8; 3],
+    pub x: i32,
+    pub y: i32,
+    pub gap: i32,
+    pub dock_enabled: bool,
+    pub dock_pin: bool,
+    pub dock_layer_top: bool,
+    pub dock_hide_icons: bool,
+    pub dock_notify: bool,
+    pub dock_size: u32,
+    pub dock_mag: u32,
+    pub glass_thickness: u32,
+    pub glass_blur: u32,
+    pub theme_dark: bool,
+    pub autostart: bool,
+    pub close_to_tray: bool,
+    pub notify: bool,
+    pub notify_body: bool,
+    pub notify_per_app: u32,
+    pub z_desktop: bool,
+    /// 设置页三态：Top（置顶）；z_desktop=false 且 z_top=false = Normal。
+    pub z_top: bool,
+    pub hotkey: bool,
+    /// 正在录热键（UI 临时态，不落盘）。
+    pub hotkey_recording: bool,
+    pub update_auto: bool,
+    pub city: String,
+    pub search_query: String,
+    pub city_input: String,
+    pub hover: Option<u32>,
+    pub settings_scroll: f32,
+    /// Dock 页内容高于视口时滚动（内容底 712，窗口 670 时最大 72）。
+    pub dock_scroll: f32,
+    pub update_checking: bool,
+    pub update_checked: bool,
+    pub update_has_new: bool,
+    pub update_can_update: bool,
+    pub update_latest: String,
+    pub update_error: String,
+    pub update_progress: f32,
+    pub update_phase: String,
+}
+
+impl MainState {
+    /// 把 `config.toml` 映射成五页要用的状态。
+    ///
+    /// 注意：这里只做**读**；页面上的改动目前还没写回 config（P1 后续接 Host 命令）。
+    pub fn from_config(cfg: &Config) -> Self {
+        let mut s = Self::default();
+        let enabled: Vec<_> = cfg.cards.iter().filter(|c| c.enabled).collect();
+        s.cards_on_desk = enabled.len();
+        s.show_on_desk = !enabled.is_empty();
+        if let Some(c) = enabled.first() {
+            s.selected_id = c.id.clone();
+            s.pin = c.pinned;
+            s.x = c.pos[0].round() as i32;
+            s.y = c.pos[1].round() as i32;
+            s.rate_secs = match c.refresh_ms {
+                0..=1499 => 1,
+                1500..=3499 => 2,
+                _ => 5,
+            };
+        } else {
+            s.x = cfg.main_window[0].round() as i32;
+            s.y = cfg.main_window[1].round() as i32;
+        }
+        s.gap = cfg.settings.card_gap.round() as i32;
+        s.accent = cfg.settings.accent;
+
+        s.dock_enabled = cfg.dock.enabled;
+        s.dock_pin = cfg.dock.pinned;
+        s.dock_layer_top = cfg.dock.z == ZOrder::Top;
+        s.dock_hide_icons = cfg.dock.hide_desktop_icons;
+        s.dock_notify = cfg.dock.notify;
+        s.dock_size = cfg.dock.size as u32;
+        s.dock_mag = cfg.dock.mag as u32;
+
+        s.glass_thickness = cfg.settings.glass_alpha as u32;
+        s.glass_blur = cfg.settings.glass_blur as u32;
+        s.theme_dark = cfg.settings.theme == Theme::Dark;
+        s.autostart = cfg.settings.autostart;
+        s.close_to_tray = cfg.settings.close_to_tray;
+        s.notify = cfg.settings.notify_card;
+        s.notify_body = cfg.settings.notify_show_body;
+        s.notify_per_app = cfg.settings.notify_max_per_app.clamp(1, 3);
+        s.z_desktop = cfg.settings.z_order == ZOrder::Desktop;
+        s.z_top = cfg.settings.z_order == ZOrder::Top;
+        s.hotkey = cfg.settings.hotkey_on;
+        s.update_auto = cfg.settings.update_auto;
+        s.city = if cfg.settings.weather_city.trim().is_empty() {
+            "自动检测".into()
+        } else {
+            cfg.settings.weather_city.clone()
+        };
+        s.city_input = s.city.clone();
+        s
+    }
+
+    /// 页面改动 → `Config`。只写五页真正持有的字段，不碰其余配置。
+    pub fn apply_to_config(&self, cfg: &mut Config) {
+        cfg.settings.accent = self.accent;
+        cfg.settings.glass_alpha = self.glass_thickness.min(255) as u8;
+        cfg.settings.glass_blur = self.glass_blur.min(100) as u8;
+        cfg.settings.theme = if self.theme_dark {
+            Theme::Dark
+        } else {
+            Theme::Light
+        };
+        cfg.settings.autostart = self.autostart;
+        cfg.settings.close_to_tray = self.close_to_tray;
+        cfg.settings.notify_card = self.notify;
+        cfg.settings.notify_show_body = self.notify_body;
+        cfg.settings.notify_max_per_app = self.notify_per_app.clamp(1, 3);
+        cfg.settings.z_order = if self.z_top {
+            ZOrder::Top
+        } else if self.z_desktop {
+            ZOrder::Desktop
+        } else {
+            ZOrder::Normal
+        };
+        cfg.settings.hotkey_on = self.hotkey;
+        cfg.settings.update_auto = self.update_auto;
+        cfg.settings.card_gap = self.gap as f32;
+        if !self.city.trim().is_empty() && self.city != "自动检测" {
+            cfg.settings.weather_city = self.city.clone();
+        }
+
+        cfg.dock.enabled = self.dock_enabled;
+        cfg.dock.pinned = self.dock_pin;
+        cfg.dock.z = if self.dock_layer_top {
+            ZOrder::Top
+        } else {
+            ZOrder::Desktop
+        };
+        cfg.dock.hide_desktop_icons = self.dock_hide_icons;
+        cfg.dock.notify = self.dock_notify;
+        cfg.dock.size = self.dock_size.clamp(32, 56) as u8;
+        cfg.dock.mag = self.dock_mag.min(100) as u8;
+
+        if let Some(card) = cfg.cards.iter_mut().find(|c| c.enabled) {
+            card.pinned = self.pin;
+            card.pos = [self.x as f32, self.y as f32];
+            card.refresh_ms = self.rate_secs as u64 * 1000;
+        }
+    }
+    /// 只写「本界面真正改过」的字段。
+    ///
+    /// 主窗是**长生命周期**的：打开期间卡片可能被拖到新位置、Dock 可能被重新排序，
+    /// 这些改动由卡片进程直接写 config。若每次点击都把整份 `MainState` 盖回去，
+    /// 就会把外部改动打回打开时的快照。这里用 `base`（上一次保存后的状态）做差分：
+    /// 只有值真的变了的字段才写，且卡片位置/固定/刷新只写变了的那个。
+    pub fn apply_diff_to_config(&self, base: &MainState, cfg: &mut Config) {
+        if self.accent != base.accent {
+            cfg.settings.accent = self.accent;
+        }
+        if self.glass_thickness != base.glass_thickness {
+            cfg.settings.glass_alpha = self.glass_thickness.min(255) as u8;
+        }
+        if self.glass_blur != base.glass_blur {
+            cfg.settings.glass_blur = self.glass_blur.min(100) as u8;
+        }
+        if self.theme_dark != base.theme_dark {
+            cfg.settings.theme = if self.theme_dark {
+                Theme::Dark
+            } else {
+                Theme::Light
+            };
+        }
+        if self.autostart != base.autostart {
+            cfg.settings.autostart = self.autostart;
+        }
+        if self.close_to_tray != base.close_to_tray {
+            cfg.settings.close_to_tray = self.close_to_tray;
+        }
+        if self.notify != base.notify {
+            cfg.settings.notify_card = self.notify;
+        }
+        if self.notify_body != base.notify_body {
+            cfg.settings.notify_show_body = self.notify_body;
+        }
+        if self.notify_per_app != base.notify_per_app {
+            cfg.settings.notify_max_per_app = self.notify_per_app.clamp(1, 3);
+        }
+        if self.z_desktop != base.z_desktop || self.z_top != base.z_top {
+            cfg.settings.z_order = if self.z_top {
+                ZOrder::Top
+            } else if self.z_desktop {
+                ZOrder::Desktop
+            } else {
+                ZOrder::Normal
+            };
+        }
+        if self.hotkey != base.hotkey {
+            cfg.settings.hotkey_on = self.hotkey;
+        }
+        if self.update_auto != base.update_auto {
+            cfg.settings.update_auto = self.update_auto;
+        }
+        if self.gap != base.gap {
+            cfg.settings.card_gap = self.gap as f32;
+        }
+        if self.city != base.city && !self.city.trim().is_empty() && self.city != "自动检测" {
+            cfg.settings.weather_city = self.city.clone();
+        }
+
+        if self.dock_enabled != base.dock_enabled {
+            cfg.dock.enabled = self.dock_enabled;
+        }
+        if self.dock_pin != base.dock_pin {
+            cfg.dock.pinned = self.dock_pin;
+        }
+        if self.dock_layer_top != base.dock_layer_top {
+            cfg.dock.z = if self.dock_layer_top {
+                ZOrder::Top
+            } else {
+                ZOrder::Desktop
+            };
+        }
+        if self.dock_hide_icons != base.dock_hide_icons {
+            cfg.dock.hide_desktop_icons = self.dock_hide_icons;
+        }
+        if self.dock_notify != base.dock_notify {
+            cfg.dock.notify = self.dock_notify;
+        }
+        if self.dock_size != base.dock_size {
+            cfg.dock.size = self.dock_size.clamp(32, 56) as u8;
+        }
+        if self.dock_mag != base.dock_mag {
+            cfg.dock.mag = self.dock_mag.min(100) as u8;
+        }
+
+        let show_changed = self.show_on_desk != base.show_on_desk;
+        let pos_changed = self.x != base.x || self.y != base.y;
+        let pin_changed = self.pin != base.pin;
+        let rate_changed = self.rate_secs != base.rate_secs;
+        if show_changed || pos_changed || pin_changed || rate_changed {
+            let idx = cfg
+                .cards
+                .iter()
+                .position(|c| !self.selected_id.is_empty() && c.id == self.selected_id)
+                .or_else(|| cfg.cards.iter().position(|c| c.enabled));
+            if let Some(i) = idx {
+                let card = &mut cfg.cards[i];
+                if show_changed {
+                    card.enabled = self.show_on_desk;
+                }
+                if pin_changed {
+                    card.pinned = self.pin;
+                }
+                if self.x != base.x {
+                    card.pos[0] = self.x as f32;
+                }
+                if self.y != base.y {
+                    card.pos[1] = self.y as f32;
+                }
+                if rate_changed {
+                    card.refresh_ms = self.rate_secs as u64 * 1000;
+                }
+            }
+        }
+    }
+
+    /// 是否有可能需要落盘的字段发生了变化（UI 临时状态不算）。
+    pub fn persisted_diff(&self, base: &MainState) -> bool {
+        self.accent != base.accent
+            || self.glass_thickness != base.glass_thickness
+            || self.glass_blur != base.glass_blur
+            || self.theme_dark != base.theme_dark
+            || self.autostart != base.autostart
+            || self.close_to_tray != base.close_to_tray
+            || self.notify != base.notify
+            || self.notify_body != base.notify_body
+            || self.notify_per_app != base.notify_per_app
+            || self.z_desktop != base.z_desktop
+            || self.z_top != base.z_top
+            || self.hotkey != base.hotkey
+            || self.update_auto != base.update_auto
+            || self.gap != base.gap
+            || self.city != base.city
+            || self.dock_enabled != base.dock_enabled
+            || self.dock_pin != base.dock_pin
+            || self.dock_layer_top != base.dock_layer_top
+            || self.dock_hide_icons != base.dock_hide_icons
+            || self.dock_notify != base.dock_notify
+            || self.dock_size != base.dock_size
+            || self.dock_mag != base.dock_mag
+            || self.show_on_desk != base.show_on_desk
+            || self.pin != base.pin
+            || self.x != base.x
+            || self.y != base.y
+            || self.rate_secs != base.rate_secs
+    }
+}
+
+impl Default for MainState {
+    fn default() -> Self {
+        Self {
+            page: Page::Desk,
+            cards_on_desk: 9,
+            selected_card: 0,
+            selected_id: String::new(),
+            show_on_desk: true,
+            pin: false,
+            rate_secs: 1,
+            accent: [241, 151, 194],
+            x: 1662,
+            y: 240,
+            gap: 15,
+            dock_enabled: true,
+            dock_pin: true,
+            dock_layer_top: false,
+            dock_hide_icons: true,
+            dock_notify: true,
+            dock_size: 48,
+            dock_mag: 50,
+            glass_thickness: 45,
+            glass_blur: 5,
+            theme_dark: false,
+            autostart: true,
+            close_to_tray: true,
+            notify: true,
+            notify_body: true,
+            notify_per_app: 2,
+            z_desktop: true,
+            z_top: false,
+            hotkey: false,
+            hotkey_recording: false,
+            update_auto: true,
+            city: "绍兴".into(),
+            search_query: String::new(),
+            city_input: "绍兴".into(),
+            hover: None,
+            settings_scroll: 0.0,
+            dock_scroll: 0.0,
+            update_checking: false,
+            update_checked: false,
+            update_has_new: false,
+            update_can_update: false,
+            update_latest: String::new(),
+            update_error: String::new(),
+            update_progress: 0.0,
+            update_phase: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_config_maps_real_fields() {
+        let mut cfg = Config::default();
+        cfg.settings.accent = [241, 151, 194];
+        cfg.settings.theme = Theme::Dark;
+        cfg.settings.glass_alpha = 45;
+        cfg.settings.glass_blur = 5;
+        cfg.settings.card_gap = 15.0;
+        cfg.settings.notify_card = true;
+        cfg.settings.notify_max_per_app = 2;
+        cfg.settings.hotkey_on = false;
+        cfg.dock.enabled = true;
+        cfg.dock.pinned = true;
+        cfg.dock.size = 48;
+        cfg.dock.mag = 50;
+        cfg.dock.notify = true;
+        cfg.dock.hide_desktop_icons = true;
+        cfg.dock.z = ZOrder::Desktop;
+        let s = MainState::from_config(&cfg);
+        assert_eq!(s.accent, [241, 151, 194]);
+        assert!(s.theme_dark);
+        assert_eq!((s.glass_thickness, s.glass_blur), (45, 5));
+        assert_eq!(s.gap, 15);
+        assert!(s.dock_enabled && s.dock_pin && !s.dock_layer_top);
+        assert_eq!((s.dock_size, s.dock_mag), (48, 50));
+        assert_eq!(s.notify_per_app, 2);
+        assert!(!s.hotkey);
+    }
+
+    #[test]
+    fn apply_to_config_round_trips_page_fields() {
+        let mut cfg = Config::default();
+        let mut s = MainState::from_config(&cfg);
+        s.accent = [63, 169, 122];
+        s.glass_thickness = 30;
+        s.glass_blur = 12;
+        s.theme_dark = true;
+        s.autostart = true;
+        s.notify_per_app = 3;
+        s.dock_enabled = true;
+        s.dock_pin = true;
+        s.dock_size = 56;
+        s.dock_mag = 70;
+        s.z_desktop = false;
+        s.apply_to_config(&mut cfg);
+        assert_eq!(cfg.settings.accent, [63, 169, 122]);
+        assert_eq!(cfg.settings.glass_alpha, 30);
+        assert_eq!(cfg.settings.glass_blur, 12);
+        assert_eq!(cfg.settings.theme, Theme::Dark);
+        assert!(cfg.settings.autostart);
+        assert_eq!(cfg.settings.notify_max_per_app, 3);
+        assert!(cfg.dock.enabled);
+        assert_eq!(cfg.dock.size, 56);
+        assert_eq!(cfg.dock.mag, 70);
+        assert_eq!(cfg.settings.z_order, ZOrder::Normal);
+    }
+
+    #[test]
+    fn diff_ignores_ui_only_changes() {
+        let cfg = Config::default();
+        let base = MainState::from_config(&cfg);
+        let mut ui = base.clone();
+        ui.page = Page::Lib;
+        ui.hover = Some(7);
+        ui.settings_scroll = 40.0;
+        ui.search_query = "perf".into();
+        ui.update_checking = true;
+        assert!(!ui.persisted_diff(&base));
+    }
+
+    #[test]
+    fn diff_only_writes_changed_fields_and_keeps_live_card_pos() {
+        let mut live = Config::default();
+        if live.cards.is_empty() {
+            return;
+        }
+        live.cards[0].enabled = true;
+        live.cards[0].pos = [100.0, 200.0];
+        live.cards[0].pinned = false;
+        live.cards[0].refresh_ms = 1000;
+        let base = MainState::from_config(&live);
+        let mut ui = base.clone();
+        ui.x = 42; // 只改 X
+        ui.accent = [1, 2, 3];
+        assert!(ui.persisted_diff(&base));
+
+        // 外部把卡片拖到 (500,600)：Y 和固定状态不能被主界面的旧快照覆盖
+        live.cards[0].pos = [500.0, 600.0];
+        live.cards[0].pinned = true;
+        ui.apply_diff_to_config(&base, &mut live);
+        assert_eq!(live.cards[0].pos[0], 42.0);
+        assert_eq!(live.cards[0].pos[1], 600.0);
+        assert!(live.cards[0].pinned);
+        assert_eq!(live.settings.accent, [1, 2, 3]);
+    }
+
+    #[test]
+    fn show_toggle_writes_only_selected_card() {
+        let mut cfg = Config::default();
+        cfg.cards[0].enabled = true;
+        cfg.cards[1].enabled = true;
+        let base = MainState::from_config(&cfg);
+        let mut ui = base.clone();
+        ui.selected_id = cfg.cards[1].id.clone();
+        ui.selected_card = 1;
+        ui.show_on_desk = false;
+        assert!(ui.persisted_diff(&base));
+        ui.apply_diff_to_config(&base, &mut cfg);
+        assert!(cfg.cards[0].enabled, "第一张不能被误关");
+        assert!(!cfg.cards[1].enabled, "只关当前选中的第二张");
+    }
+
+    #[test]
+    fn z_order_three_state_round_trips() {
+        let mut cfg = Config::default();
+        let base = MainState::from_config(&cfg);
+        let mut ui = base.clone();
+        ui.z_desktop = false;
+        ui.z_top = true;
+        ui.apply_diff_to_config(&base, &mut cfg);
+        assert_eq!(cfg.settings.z_order, ZOrder::Top);
+
+        let base2 = MainState::from_config(&cfg);
+        let mut ui2 = base2.clone();
+        ui2.z_desktop = false;
+        ui2.z_top = false;
+        ui2.apply_diff_to_config(&base2, &mut cfg);
+        assert_eq!(cfg.settings.z_order, ZOrder::Normal);
+
+        let base3 = MainState::from_config(&cfg);
+        let mut ui3 = base3.clone();
+        ui3.z_desktop = true;
+        ui3.z_top = false;
+        ui3.apply_diff_to_config(&base3, &mut cfg);
+        assert_eq!(cfg.settings.z_order, ZOrder::Desktop);
+    }
+
+    #[test]
+    fn diff_writes_card_position_when_ui_changed() {
+        let mut cfg = Config::default();
+        if cfg.cards.is_empty() {
+            return;
+        }
+        cfg.cards[0].enabled = true;
+        cfg.cards[0].pos = [10.0, 20.0];
+        let base = MainState::from_config(&cfg);
+        let mut ui = base.clone();
+        ui.x = 300;
+        ui.y = 400;
+        ui.apply_diff_to_config(&base, &mut cfg);
+        assert_eq!(cfg.cards[0].pos, [300.0, 400.0]);
+    }
+}

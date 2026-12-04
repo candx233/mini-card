@@ -91,13 +91,28 @@ pub fn paint(
     glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
     snap_text: bool,
 ) -> Result<()> {
+    g.begin()?;
+    paint_body(g, te, pal, t, rows, glass, snap_text)?;
+    g.end()
+}
+
+/// 只画内容，**假设帧已经 begin**。主界面预览要在同一帧里画多张卡，用它。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_body(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &Palette,
+    t: &Tokens,
+    rows: &[Row],
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
+    snap_text: bool,
+) -> Result<()> {
     // ① 场景树 → 布局（几何由 B1 算，不再手写 row_geom 那套公式）
     let tree = tree(t, rows);
     let mut m: &TextEngine = te; // `impl Measurer for &TextEngine`：本地绑定要可变
     let placed = layout(&tree, (t.w, t.h), &mut m);
 
     unsafe {
-        g.begin()?;
         g.push_clip()?;
 
         // ② 背景：磨砂层 / 白纱 / 描边（是「卡的皮」，不是内容，不进树）
@@ -156,7 +171,6 @@ pub fn paint(
         }
 
         g.pop_clip();
-        g.end()?;
         Ok(())
     }
 }

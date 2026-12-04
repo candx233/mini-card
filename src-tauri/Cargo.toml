@@ -8,6 +8,10 @@ license = "GPL-3.0-only"
 [dependencies]
 # 卡片端共享内核（config / data）；自绘卡进程也用它，见 docs/TODO-012-renderer.md A 段
 minicard-core = { path = "../native/minicard-core" }
+minicard-draw = { path = "../native/minicard-draw" }
+minicard-mainui = { path = "../native/minicard-mainui" }
+minicard-shell = { path = "../native/minicard-shell" }
+minicard-ui = { path = "../native/minicard-ui" }
 tauri = { version = "2", features = ["tray-icon", "image-png", "protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -22,7 +26,10 @@ ed25519-dalek = "2"
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tauri-plugin-global-shortcut = "2.3.2"
-windows = { version = "0.62.2", default-features = false, features = ["Media_Control", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem"] }
+windows = { version = "0.62.2", default-features = false, features = ["Media_Control", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Controls",
+  "Win32_UI_Input_Ime",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem"] }
 # dock 图标缓存（HICON → PNG；见 docs/dock-plan.md）
 image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "bmp"] }
 # Dock 的 OLE 拖放目标也走上面这个 windows crate（见 src/dock_drop.rs）
@@ -33,3 +40,5 @@ tauri-plugin-dialog = "2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+

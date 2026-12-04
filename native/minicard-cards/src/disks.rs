@@ -147,12 +147,28 @@ pub fn paint(
     warn90: bool,
     dim: bool,
 ) -> Result<()> {
+    g.begin()?;
+    paint_body(g, te, pal, t, disks, glass, warn90, dim)?;
+    g.end()
+}
+
+/// 只画内容，假设帧已经 begin。主界面预览用。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_body(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &Palette,
+    t: &Tokens,
+    disks: &[Disk],
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
+    warn90: bool,
+    dim: bool,
+) -> Result<()> {
     let tree = tree(t, disks, warn90, dim);
     let mut m: &TextEngine = te;
     let placed = layout(&tree, (t.w, t.h), &mut m);
 
     unsafe {
-        g.begin()?;
         g.push_clip()?;
 
         if let Some((bmp, rect)) = glass {
@@ -196,7 +212,6 @@ pub fn paint(
         paint_tree(g, te, pal, t, disks, &placed, placed.rect, warn90)?;
 
         g.pop_clip();
-        g.end()?;
         Ok(())
     }
 }

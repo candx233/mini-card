@@ -67,21 +67,25 @@ mod display;
 mod dock;
 mod dock_drop;
 mod guide;
+#[cfg(debug_assertions)]
+mod mainui_spike;
 mod media;
+mod native_main;
 mod tray_menu;
 mod update;
 mod weather;
 
-use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::Mutex;
 
 use config::{CardInstance, CardKind, Config, ZOrder};
 use data::{DataSnapshot, SharedSnap};
 use raw_window_handle::HasWindowHandle;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow,
-            WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 /// 单实例锁：与 egui 版同一个锁名，迁移期两个版本互斥。
@@ -131,9 +135,15 @@ fn card_label(id: &str) -> String {
 const POS_FLUSH_MS: u64 = 250;
 
 enum PosUpdate {
-    Card { id: String, pos: [f32; 2] },
+    Card {
+        id: String,
+        pos: [f32; 2],
+    },
     /// Dock：已经换算成 config 口径（cx = 条中心 x / y = 虚拟 92 框上沿）
-    Dock { cx: f32, y: f32 },
+    Dock {
+        cx: f32,
+        y: f32,
+    },
 }
 
 static POS_Q: Mutex<Vec<PosUpdate>> = Mutex::new(Vec::new());
@@ -214,7 +224,12 @@ static DISK_STALE: AtomicBool = AtomicBool::new(true);
 /// config 里的 size 只当「默认档」——算出来的高度是**派生值，绝不写回 config**
 /// （写回去就会变成「3 盘机器上跑一次，5 盘机器就按 3 盘的高度显示」）。
 /// 采样未到（stale）时回默认档，避免卡片启动瞬间先缩成空态再弹回来。
-fn effective_size(kind: CardKind, cfg_size: [f32; 2], disk_count: usize, disk_stale: bool) -> [f32; 2] {
+fn effective_size(
+    kind: CardKind,
+    cfg_size: [f32; 2],
+    disk_count: usize,
+    disk_stale: bool,
+) -> [f32; 2] {
     if !matches!(kind, CardKind::Disks) || disk_stale {
         return cfg_size;
     }
@@ -234,7 +249,11 @@ fn sync_disk_height(app: &AppHandle, count: usize, stale: bool) {
         return; // 这一轮的盘数已经存下，等拖动结束后的下一轮再改高度
     }
     let cfg = Config::load();
-    for card in cfg.cards.iter().filter(|c| matches!(c.kind, CardKind::Disks)) {
+    for card in cfg
+        .cards
+        .iter()
+        .filter(|c| matches!(c.kind, CardKind::Disks))
+    {
         let want = config::disk_height_px(count);
         let Some(w) = app.get_webview_window(&card_label(&card.id)) else {
             continue;
@@ -420,7 +439,7 @@ fn wallpaper_path() -> Option<String> {
 /// 缓存后只在「换壁纸」（路径或 mtime 变）时重读。data URL 140KB+，也不适合频繁重发。
 static WALL_CACHE: Mutex<Option<(String, u64, String)>> = Mutex::new(None);
 
-fn wallpaper_data_url_cached() -> Option<String> {
+pub(crate) fn wallpaper_data_url_cached() -> Option<String> {
     let path = wallpaper_path()?;
     let mtime = std::fs::metadata(&path)
         .and_then(|m| m.modified())
@@ -436,7 +455,11 @@ fn wallpaper_data_url_cached() -> Option<String> {
         }
     }
     let bytes = std::fs::read(&path).ok()?;
-    let ext = path.rsplit('.').next().unwrap_or("jpg").to_ascii_lowercase();
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
     let mime = match ext.as_str() {
         "png" => "image/png",
         "bmp" => "image/bmp",
@@ -482,7 +505,10 @@ fn window_glass_payload(app: &AppHandle, label: &str) -> Option<serde_json::Valu
         // 兜底（拿不到显示器句柄的罕见场景）：回退主屏口径 —— 单屏下与正式路径等价
         (_, Some(p)) => {
             let (sw, sh) = screen_size();
-            ([(sw as f64) / s, (sh as f64) / s], [(p.x as f64) / s, (p.y as f64) / s])
+            (
+                [(sw as f64) / s, (sh as f64) / s],
+                [(p.x as f64) / s, (p.y as f64) / s],
+            )
         }
         _ => return None,
     };
@@ -530,8 +556,8 @@ fn get_snapshot(snap: tauri::State<SharedSnap>) -> DataSnapshot {
 #[tauri::command]
 async fn save_config(app: AppHandle, cfg: Config) -> Result<(), String> {
     let mut cfg = cfg;
-    let _cfg_guard = dock_cfg_lock();   // 与 dock_* 的读改写串行（见 DOCK_CFG_LOCK）
-    // 页面持有的是旧值：以活窗口为准盖回去，防止拖动/移动被旧数据覆盖
+    let _cfg_guard = dock_cfg_lock(); // 与 dock_* 的读改写串行（见 DOCK_CFG_LOCK）
+                                      // 页面持有的是旧值：以活窗口为准盖回去，防止拖动/移动被旧数据覆盖
     overlay_card_positions(&app, &mut cfg);
     overlay_dock_pos(&app, &mut cfg);
     // Dock 条目**只认盘上活值**：增删排序一律走 dock_add / dock_remove / dock_reorder / dock_item_update，
@@ -544,7 +570,8 @@ async fn save_config(app: AppHandle, cfg: Config) -> Result<(), String> {
         }
     }
     cfg.save()?;
-    drop(_cfg_guard);   // 落盘完就放锁：下面的窗口同步不碰配置文件
+    drop(_cfg_guard); // 落盘完就放锁：下面的窗口同步不碰配置文件
+    native_main::refresh();
     sync_cards(&app, &cfg);
     sync_dock(&app, &cfg);
     // 层级档切了就对所有活卡重放（设置页那个选项以前只存 config、不生效）
@@ -699,7 +726,9 @@ fn native_live_hwnd(kind: CardKind) -> Option<*mut core::ffi::c_void> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
     let pid = NATIVE_CHILD.lock().unwrap().as_ref().map(|c| c.id())?;
     let class: Vec<u16> = "MiniCardNativeLive\0".encode_utf16().collect();
-    let title: Vec<u16> = format!("MiniCardLive · {kind:?}\0").encode_utf16().collect();
+    let title: Vec<u16> = format!("MiniCardLive · {kind:?}\0")
+        .encode_utf16()
+        .collect();
     let h = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
     if h.is_null() {
         return None;
@@ -802,7 +831,12 @@ fn card_locate(app: AppHandle, id: String) -> bool {
         return false;
     };
     if let (Ok(pos), Ok(size)) = (w.outer_position(), w.outer_size()) {
-        let rect = (pos.x, pos.y, pos.x + size.width as i32, pos.y + size.height as i32);
+        let rect = (
+            pos.x,
+            pos.y,
+            pos.x + size.width as i32,
+            pos.y + size.height as i32,
+        );
         let full: Vec<display::R4> = display::monitors().into_iter().map(|(m, _)| m).collect();
         // 判据 = 「任意显示器上至少露得出 32×32」：副屏上摆得好好的卡不再被误判成越屏
         //（旧版按主屏尺寸判，会把副屏的卡拽回主屏）。落点 = 最近显示器工作区里夹回、
@@ -810,7 +844,9 @@ fn card_locate(app: AppHandle, id: String) -> bool {
         if !full.is_empty() && !display::visible_enough(rect, &full, 32) {
             if let Some(work) = display::nearest_work(rect) {
                 let (nx, ny) = display::clamp_into(rect, work, 40);
-                let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(nx, ny)));
+                let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                    nx, ny,
+                )));
                 let s = w.scale_factor().unwrap_or(1.0);
                 let mut cfg = Config::load();
                 if let Some(c) = cfg.cards.iter_mut().find(|c| c.id == id) {
@@ -858,7 +894,7 @@ fn card_locate(app: AppHandle, id: String) -> bool {
 }
 
 /* 位置不再有「对齐桌面」命令（2026-09-28 用户：先不做吸到格点，位置自由拖动）。
-   拖动对齐改成拖动时的辅助线 + 磁吸边，见 src/guide.rs。 */
+拖动对齐改成拖动时的辅助线 + 磁吸边，见 src/guide.rs。 */
 
 /// 待办卡：勾选/取消一条（卡片内点击，`data-idx` = config.todo 原数组下标）。
 /// 落盘后回传最新列表（卡片以响应为准重绘）。
@@ -903,8 +939,8 @@ fn todo_set(
 }
 
 /* ───────────── 天气（Open-Meteo，免 key）─────────────
-   注意：Tauri 的**同步**命令跑在主线程上 → 网络请求必须走 async + spawn_blocking，
-   否则一次卡住的 DNS/TLS 会把整个 App（界面、卡片、热键）冻住（实测踩过）。 */
+注意：Tauri 的**同步**命令跑在主线程上 → 网络请求必须走 async + spawn_blocking，
+否则一次卡住的 DNS/TLS 会把整个 App（界面、卡片、热键）冻住（实测踩过）。 */
 
 /// 当前天气快照（卡片/主界面取数；未取到 = None → 卡片停在「等待数据…」）
 #[tauri::command]
@@ -952,8 +988,7 @@ async fn weather_set_place(
         cfg.settings.weather_wxid = None;
     } else {
         // 实况要走中国天气网就得先有城市代码；查不到存 None，实况自动回退 Open-Meteo
-        cfg.settings.weather_wxid =
-            weather::wx_resolve(&city, region.as_deref().unwrap_or(""));
+        cfg.settings.weather_wxid = weather::wx_resolve(&city, region.as_deref().unwrap_or(""));
         cfg.settings.weather_city = city;
         cfg.settings.weather_lat = Some(lat);
         cfg.settings.weather_lon = Some(lon);
@@ -1005,8 +1040,8 @@ fn toggle_native_card_windows(hide: bool) {
         // 绝不能把它一起放出来；隐藏时跟着一起收掉（避免孤儿面板浮在桌面上）。
         let mut tbuf = [0u16; 128];
         let tn = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
-        let is_panel = tn > 0
-            && String::from_utf16_lossy(&tbuf[..tn as usize]).contains("DockNotifyPanel");
+        let is_panel =
+            tn > 0 && String::from_utf16_lossy(&tbuf[..tn as usize]).contains("DockNotifyPanel");
         if ctx.hide {
             if visible {
                 ShowWindow(hwnd, SW_HIDE);
@@ -1306,9 +1341,20 @@ fn autostart_state() -> bool {
 /// 把「有新版 / 没有」写回 config：主窗是「用时建、闲时销毁」，自动检查的事件只在主窗
 /// 活着时能收到 → 落盘后在 `ensure_main` 重建主窗时补发一次（0.1.3）。
 fn persist_pending_update(info: &serde_json::Value) {
-    let has_new = info.get("has_new").and_then(|x| x.as_bool()).unwrap_or(false);
-    let latest = info.get("latest").and_then(|x| x.as_str()).unwrap_or("").to_owned();
-    let want = if has_new && !latest.is_empty() { Some(latest) } else { None };
+    let has_new = info
+        .get("has_new")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let latest = info
+        .get("latest")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let want = if has_new && !latest.is_empty() {
+        Some(latest)
+    } else {
+        None
+    };
     let mut cfg = Config::load();
     if cfg.settings.pending_update != want {
         cfg.settings.pending_update = want;
@@ -1386,15 +1432,15 @@ unsafe extern "system" fn card_wnd_proc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        STYLESTRUCT, WINDOWPOS, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, WS_EX_NOACTIVATE,
+        GWL_EXSTYLE, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS,
+        WS_EX_NOACTIVATE,
     };
 
     match msg {
         // wParam!=0: rgrc[0] 即候选矩形，不改它 → 客户区=窗口矩形，NC=0
-        0x0083 => return 0, // WM_NCCALCSIZE
-        0x0086 => return 1, // WM_NCACTIVATE：自己处理，不回原 proc → 不重画标题栏
-        0x0085 => return 0, // WM_NCPAINT：无 NC 区，无需绘制
+        0x0083 => return 0,          // WM_NCCALCSIZE
+        0x0086 => return 1,          // WM_NCACTIVATE：自己处理，不回原 proc → 不重画标题栏
+        0x0085 => return 0,          // WM_NCPAINT：无 NC 区，无需绘制
         0x00AE | 0x00AF => return 0, // WM_NCUAHDRAWCAPTION / WM_NCUAHDRAWFRAME
 
         /* ── 桌面层锁（只在 Desktop 档、且没被「定位」临时放行时生效）── */
@@ -1479,9 +1525,9 @@ unsafe extern "system" fn card_wnd_proc(
         Some(p) => windows_sys::Win32::UI::WindowsAndMessaging::CallWindowProcW(
             p, hwnd, msg, wparam, lparam,
         ),
-        None => windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(
-            hwnd, msg, wparam, lparam,
-        ),
+        None => {
+            windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -1501,13 +1547,10 @@ struct WcaData {
 }
 
 /// 未公开 API，user32.lib 里没有 → 动态 GetProcAddress 取。
-type WcaFn = unsafe extern "system" fn(
-    *mut core::ffi::c_void,
-    *mut WcaData,
-) -> i32;
+type WcaFn = unsafe extern "system" fn(*mut core::ffi::c_void, *mut WcaData) -> i32;
 
 fn wca_fn() -> Option<WcaFn> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, GetModuleHandleW};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     unsafe {
         let name = b"SetWindowCompositionAttribute\0";
         let m = GetModuleHandleW(core::ptr::null());
@@ -1547,17 +1590,17 @@ fn apply_wca_glass(hwnd: *mut core::ffi::c_void, glass_alpha: u8) {
 
 /* ───────────── 桌面层锁：卡片永远待在「壁纸上、普通窗口下」─────────────
 
-   历史坑（实测）：tao 0.35.3 的 `WindowState::set_window_flags()` 在任一 flag 变化时
-   用 `to_window_styles()` **整份重写** GWL_STYLE + GWL_EXSTYLE（window_state.rs:437-441），
-   而它只在 `!FOCUSABLE` 时才带 WS_EX_NOACTIVATE（window_state.rs:296-298）。
-   建卡顺序（chrome → 手加 NOACTIVATE → set_size 1px 抖动 → show()）里，
-   set_inner_size / set_visible 都走 set_window_flags → 手加的位必掉
-   （实测活卡 exstyle = 0x00040110，没有 0x08000000）→ 点卡片被系统激活 → 抬到普通窗口之上。
-   四道锁缺一不可（方案与验收见 docs/desktop-layer-lock.md）：
-     A 样式：set_focusable(false)（tao 自己算风格就带 NOACTIVATE）+ WM_STYLECHANGING 兜底
-     B 点不激活：WM_MOUSEACTIVATE → MA_NOACTIVATE（微软文档点名的做法）
-     C z 序总闸：WM_WINDOWPOSCHANGING 里把 hwndInsertAfter 钉回桌面锚点
-     D 重锚：巡检线程 + WM_DISPLAYCHANGE/SETTINGCHANGE 自愈（锚点会死） */
+历史坑（实测）：tao 0.35.3 的 `WindowState::set_window_flags()` 在任一 flag 变化时
+用 `to_window_styles()` **整份重写** GWL_STYLE + GWL_EXSTYLE（window_state.rs:437-441），
+而它只在 `!FOCUSABLE` 时才带 WS_EX_NOACTIVATE（window_state.rs:296-298）。
+建卡顺序（chrome → 手加 NOACTIVATE → set_size 1px 抖动 → show()）里，
+set_inner_size / set_visible 都走 set_window_flags → 手加的位必掉
+（实测活卡 exstyle = 0x00040110，没有 0x08000000）→ 点卡片被系统激活 → 抬到普通窗口之上。
+四道锁缺一不可（方案与验收见 docs/desktop-layer-lock.md）：
+  A 样式：set_focusable(false)（tao 自己算风格就带 NOACTIVATE）+ WM_STYLECHANGING 兜底
+  B 点不激活：WM_MOUSEACTIVATE → MA_NOACTIVATE（微软文档点名的做法）
+  C z 序总闸：WM_WINDOWPOSCHANGING 里把 hwndInsertAfter 钉回桌面锚点
+  D 重锚：巡检线程 + WM_DISPLAYCHANGE/SETTINGCHANGE 自愈（锚点会死） */
 
 /// 桌面锚点 = 含 SHELLDLL_DefView 的桌面壳窗口（Win11 24H2+ 就是 Progman）；0 = 待解析
 static ANCHOR: AtomicIsize = AtomicIsize::new(0);
@@ -1695,7 +1738,9 @@ fn is_desktop_shell(hwnd: *mut core::ffi::c_void) -> bool {
 /// （触发条件：ANCHOR 被 WM_SETTINGCHANGE/WM_DISPLAYCHANGE 清掉后的下一轮重解析、
 /// 冷启动时资源管理器排在最前、Explorer 重启）。加窗口类判据后锚点恒为 Progman/WorkerW。
 fn find_desktop_anchor() -> *mut core::ffi::c_void {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumChildWindows, EnumWindows, GetClassNameW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, EnumWindows, GetClassNameW,
+    };
 
     struct FindShell {
         hwnd: *mut core::ffi::c_void,
@@ -1920,7 +1965,12 @@ fn rescue_offscreen(app: &AppHandle) {
         let (Ok(pos), Ok(sz)) = (w.outer_position(), w.outer_size()) else {
             continue;
         };
-        let rect = (pos.x, pos.y, pos.x + sz.width as i32, pos.y + sz.height as i32);
+        let rect = (
+            pos.x,
+            pos.y,
+            pos.x + sz.width as i32,
+            pos.y + sz.height as i32,
+        );
         if display::visible_enough(rect, &full, 32) {
             continue;
         }
@@ -1928,7 +1978,9 @@ fn rescue_offscreen(app: &AppHandle) {
             continue;
         };
         let (nx, ny) = display::clamp_into(rect, work, 8);
-        let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(nx, ny)));
+        let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            nx, ny,
+        )));
         let s = w.scale_factor().unwrap_or(1.0);
         card.pos = [nx as f32 / s as f32, ny as f32 / s as f32];
         dirty = true;
@@ -1941,7 +1993,12 @@ fn rescue_offscreen(app: &AppHandle) {
             .unwrap_or(false);
         if !iconic {
             if let (Ok(pos), Ok(sz)) = (w.outer_position(), w.outer_size()) {
-                let rect = (pos.x, pos.y, pos.x + sz.width as i32, pos.y + sz.height as i32);
+                let rect = (
+                    pos.x,
+                    pos.y,
+                    pos.x + sz.width as i32,
+                    pos.y + sz.height as i32,
+                );
                 if !display::visible_enough(rect, &full, 32) {
                     if let Some(work) = display::nearest_work(rect) {
                         let (nx, ny) = display::clamp_into(rect, work, 8);
@@ -1969,9 +2026,7 @@ fn refresh_glass_all(app: &AppHandle) {
             continue;
         };
         if let Some(w) = app.get_webview_window(&card_label(&card.id)) {
-            let _ = w.eval(&format!(
-                "window.__setWall && window.__setWall({payload});"
-            ));
+            let _ = w.eval(&format!("window.__setWall && window.__setWall({payload});"));
         }
     }
     if cfg.dock.enabled {
@@ -2069,8 +2124,10 @@ fn apply_glass_chrome(w: &WebviewWindow, size: [f32; 2], s: &config::Settings) {
         //    否则 DWM 的 8px 圆角会把卡片的 16px 圆角切掉一圈。
         let pref: u32 = 1; // DWMWCP_DONOTROUND
         windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd, 33,
-            &pref as *const _ as *const core::ffi::c_void, 4,
+            hwnd,
+            33,
+            &pref as *const _ as *const core::ffi::c_void,
+            4,
         );
         // ③ 玻璃材质：38 = DWMWA_SYSTEMBACKDROP_TYPE（1=NONE / 2=MICA / 3=ACRYLIC），
         // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE（材质的明暗变体）。实测 DWM 材质在「永不聚焦的桌面层卡片」
@@ -2081,25 +2138,30 @@ fn apply_glass_chrome(w: &WebviewWindow, size: [f32; 2], s: &config::Settings) {
             _ => (1, 0), // wca / off：关掉 DWM 背景，由 WCA（或无玻璃）兜底
         };
         windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd, 20,
-            &dark as *const _ as *const core::ffi::c_void, 4,
+            hwnd,
+            20,
+            &dark as *const _ as *const core::ffi::c_void,
+            4,
         );
         windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd, 38,
-            &backdrop as *const _ as *const core::ffi::c_void, 4,
+            hwnd,
+            38,
+            &backdrop as *const _ as *const core::ffi::c_void,
+            4,
         );
         // DWM 默认窗口边框会画在窗口最外沿（= 卡面外 6px 处），浅色壁纸下就是「卡片外面那个小框」→ 显式关掉
         let noborder: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
         windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd, 34,
-            &noborder as *const _ as *const core::ffi::c_void, 4,
+            hwnd,
+            34,
+            &noborder as *const _ as *const core::ffi::c_void,
+            4,
         );
 
         // ② 剥框架样式（tao 会无条件加回，故再叠子类化兜底）
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-            GWL_STYLE, GWLP_WNDPROC, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, GWLP_WNDPROC,
+            GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         };
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let stripped = (style
@@ -2122,7 +2184,12 @@ fn apply_glass_chrome(w: &WebviewWindow, size: [f32; 2], s: &config::Settings) {
         drop(origs);
 
         SetWindowPos(
-            hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
@@ -2163,8 +2230,7 @@ fn create_card(app: &AppHandle, cfg: &Config, card: &CardInstance) {
         DISK_N.load(Ordering::Relaxed),
         DISK_STALE.load(Ordering::Relaxed),
     );
-    let kind = serde_json::to_string(&card.kind)
-        .unwrap_or_else(|_| "\"Performance\"".into());
+    let kind = serde_json::to_string(&card.kind).unwrap_or_else(|_| "\"Performance\"".into());
     let url = format!(
         "card.html?kind={}&id={}&glass={}&blur={}&dark={}&pinned={}&gpu={}&warn={}&rate={}&accent={},{},{}",
         kind.trim_matches('"'),
@@ -2193,7 +2259,7 @@ fn create_card(app: &AppHandle, cfg: &Config, card: &CardInstance) {
         .skip_taskbar(true)
         .focused(false)
         .always_on_top(matches!(cfg.settings.z_order, ZOrder::Top))
-        .visible(false)   // 先隐藏：chrome 处理 + 1px 抖动在隐藏时做，用户看不到未处理的裸窗和白条
+        .visible(false) // 先隐藏：chrome 处理 + 1px 抖动在隐藏时做，用户看不到未处理的裸窗和白条
         .build()
     {
         Ok(w) => w,
@@ -2254,7 +2320,6 @@ fn create_card(app: &AppHandle, cfg: &Config, card: &CardInstance) {
     });
 }
 
-
 /// 原生自绘进程（`minicard-bin --live`）：一个进程画全部卡片。
 /// 主窗只负责持有句柄，配置仍以 config.toml 为唯一真源。
 static NATIVE_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
@@ -2284,7 +2349,11 @@ fn native_cards_exe() -> Option<PathBuf> {
 fn spawn_log(msg: &str) {
     use std::io::Write;
     let p = std::env::temp_dir().join("minicard-spawn.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+    {
         let _ = writeln!(f, "{msg}");
     }
 }
@@ -2294,7 +2363,10 @@ fn ensure_native_cards(app: &AppHandle, cfg: &Config) {
         return;
     }
     let Some(exe) = native_embed::ensure().or_else(native_cards_exe) else {
-        spawn_log(&format!("找不到绘制进程，exe_dir={:?}", std::env::current_exe()));
+        spawn_log(&format!(
+            "找不到绘制进程，exe_dir={:?}",
+            std::env::current_exe()
+        ));
         let _ = app.emit("native-cards-missing", ());
         return;
     };
@@ -2384,8 +2456,17 @@ fn sync_cards(app: &AppHandle, cfg: &Config) {
     }
 }
 
-/* ───────────── Dock（玻璃启动栏，0.1.2）：窗口 / 落盘 / 同步 / 命令 ───────────── */
+/// 主界面改外观（强调色/玻璃/主题/模糊）后，自绘卡进程只在启动时读这些值；
+/// 这里重启一次，保证滑杆松手就生效。
+pub(crate) fn restart_native_cards_style(app: &AppHandle, cfg: &Config) {
+    if !cfg.settings.native_cards {
+        return;
+    }
+    stop_native_cards();
+    ensure_native_cards(app, cfg);
+}
 
+/* ───────────── Dock（玻璃启动栏，0.1.2）：窗口 / 落盘 / 同步 / 命令 ───────────── */
 /// 1px 尺寸抖动逼 WebView2 重算表面 bounds，再 show()（卡片与 Dock 共用，原因见 create_card 注释）
 fn nudge_and_show(w: &WebviewWindow, sz: [f32; 2]) {
     use tauri::{LogicalSize, Size};
@@ -2404,7 +2485,11 @@ fn dock_pos(app: &AppHandle, d: &config::Dock, sz: [f32; 2]) -> (f32, f32) {
         return (d.cx - sz[0] / 2.0, d.y);
     }
     let (sw, sh, s) = match app.primary_monitor() {
-        Ok(Some(m)) => (m.size().width as f64, m.size().height as f64, m.scale_factor()),
+        Ok(Some(m)) => (
+            m.size().width as f64,
+            m.size().height as f64,
+            m.scale_factor(),
+        ),
         _ => {
             let (w, h) = screen_size();
             (w as f64, h as f64, 1.0)
@@ -2463,7 +2548,11 @@ fn dock_drop_index(w: &WebviewWindow, pos: tauri::PhysicalPosition<f64>) -> usiz
 /// 0 = 常态（窗口只有玻璃条那么高，上方那 28px 不归我们）。
 fn dock_extra() -> f32 {
     // 悬停要放开的高度 = 放大图标 + 名字气泡（DOCK_HOVER_EXTRA，比几何余量 DOCK_MARGIN 大）
-    let hover = if DOCK_GROWN.load(Ordering::Relaxed) { DOCK_HOVER_EXTRA } else { 0.0 };
+    let hover = if DOCK_GROWN.load(Ordering::Relaxed) {
+        DOCK_HOVER_EXTRA
+    } else {
+        0.0
+    };
     hover.max(DOCK_MENU_EXTRA.load(Ordering::Relaxed) as f32)
 }
 
@@ -2490,7 +2579,11 @@ fn dock_bar_rect_px(
     let win_w = (win.right - win.left) as f32;
     let win_h = (win.bottom - win.top) as f32;
     let logical_h = d.bar_height() + dock_top_reserve();
-    let s = if logical_h > 0.0 { win_h / logical_h } else { 1.0 };
+    let s = if logical_h > 0.0 {
+        win_h / logical_h
+    } else {
+        1.0
+    };
     let bar_w = d.bar_width() * s;
     let bar_h = d.bar_height() * s;
     let top = win.top as f32 + dock_top_reserve() * s;
@@ -2510,7 +2603,12 @@ fn dock_window_rect(d: &config::Dock) -> (f32, f32, f32, f32) {
     let side = dock_side_reserve(d);
     let w = d.bar_width() + 2.0 * side;
     let bar_top = d.y + DOCK_MARGIN;
-    (d.cx - w / 2.0, bar_top - dock_top_reserve(), w, d.bar_height() + dock_top_reserve())
+    (
+        d.cx - w / 2.0,
+        bar_top - dock_top_reserve(),
+        w,
+        d.bar_height() + dock_top_reserve(),
+    )
 }
 
 /// 玻璃条左上角在**窗口内**的常态位置（逻辑 px）——悬停时条会向两侧外扩，这是「常态」值。
@@ -2624,7 +2722,7 @@ fn dock_region_write(w: &WebviewWindow, r: [f32; 4]) {
     {
         let mut wr = DOCK_REGION_WRITTEN.lock().unwrap();
         if *wr == rounded {
-            return;    // 像素级没变就别再 SetWindowRgn（省重绘）
+            return; // 像素级没变就别再 SetWindowRgn（省重绘）
         }
         *wr = rounded;
     }
@@ -2669,7 +2767,7 @@ fn dock_apply_geom(w: &WebviewWindow, d: &config::Dock) {
         (cw * s).round() as i32,
         (ch * s).round() as i32,
     );
-    *DOCK_SELF_RECT.lock().unwrap() = [px, py, pw, ph];   // Moved 处理器据此跳过自摆位移
+    *DOCK_SELF_RECT.lock().unwrap() = [px, py, pw, ph]; // Moved 处理器据此跳过自摆位移
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
@@ -2685,7 +2783,7 @@ fn dock_apply_geom(w: &WebviewWindow, d: &config::Dock) {
         );
     }
     let _ = w.eval("window.__onResize && window.__onResize()");
-    dock_apply_region_snap(w, d);   // 几何固定，但条宽/档位/余量变了区域要跟着重摆（这类切换直接落位）
+    dock_apply_region_snap(w, d); // 几何固定，但条宽/档位/余量变了区域要跟着重摆（这类切换直接落位）
 }
 
 /// E3/F+2：鼠标压到玻璃条上（grown=true）/ 离开条与放大图标（false）→ 切换窗口**区域**。
@@ -2706,7 +2804,11 @@ async fn dock_hover(app: AppHandle, grown: bool) -> Result<(), String> {
 #[tauri::command]
 async fn dock_menu(app: AppHandle, open: bool, extra: f32) -> Result<(), String> {
     // 夹在预留内：区域不能越出窗口（越出部分不生效 → 菜单会被裁）
-    let want = if open { extra.clamp(0.0, DOCK_MENU_RESERVE - 8.0).round() as i32 } else { 0 };
+    let want = if open {
+        extra.clamp(0.0, DOCK_MENU_RESERVE - 8.0).round() as i32
+    } else {
+        0
+    };
     DOCK_MENU_EXTRA.store(want, Ordering::Relaxed);
     let cfg = Config::load();
     if let Some(w) = app.get_webview_window(dock_label()) {
@@ -2728,7 +2830,10 @@ fn dock_drop_hooks(win: WebviewWindow) -> dock_drop::Hooks {
     dock_drop::Hooks {
         enter: Box::new(move |x, y, paths| {
             let idx = dock_drop_index(&w1, tauri::PhysicalPosition::new(x as f64, y as f64));
-            mlog(&format!("dock drop(own): enter idx={idx} n={}", paths.len()));
+            mlog(&format!(
+                "dock drop(own): enter idx={idx} n={}",
+                paths.len()
+            ));
             push_dock_drop(&w1, Some(idx));
         }),
         over: Box::new(move |x, y| {
@@ -2766,7 +2871,11 @@ fn dock_url(d: &config::Dock, s: &config::Settings) -> String {
         d.mag,
         s.glass_alpha,
         s.glass_blur,
-        if matches!(s.theme, config::Theme::Light) { 0 } else { 1 },
+        if matches!(s.theme, config::Theme::Light) {
+            0
+        } else {
+            1
+        },
         if d.pinned { 1 } else { 0 },
         s.accent[0],
         s.accent[1],
@@ -2812,8 +2921,8 @@ fn create_dock(app: &AppHandle, cfg: &Config) {
         return;
     }
     let d = &cfg.dock;
-    let sz = d.window_size();                    // 虚拟 92 框（cx/y 的口径不变）
-    let (x, vy) = dock_pos(app, d, sz);           // 顺带把未设置的 cx/y 写回 config
+    let sz = d.window_size(); // 虚拟 92 框（cx/y 的口径不变）
+    let (x, vy) = dock_pos(app, d, sz); // 顺带把未设置的 cx/y 写回 config
     let mut dcur = d.clone();
     dcur.cx = x + sz[0] / 2.0;
     dcur.y = vy;
@@ -2855,7 +2964,7 @@ fn create_dock(app: &AppHandle, cfg: &Config) {
             apply_desktop_zorder(h);
         }
     }
-    dock_apply_region_snap(&win, &cfg.dock);   // 初始区域 = 常态（只有玻璃条，上方预留不吃点击）
+    dock_apply_region_snap(&win, &cfg.dock); // 初始区域 = 常态（只有玻璃条，上方预留不吃点击）
     nudge_and_show(&win, [ww, wh]);
     // 文件拖入：wry 的 WindowEvent::DragDrop 在本机 WebView2 上收不到（见 dock_drop.rs 头注释），
     // 自注册 IDropTarget 兜住 —— 与上面 DragDrop 分支同一套落点判位。
@@ -2900,7 +3009,11 @@ fn create_dock(app: &AppHandle, cfg: &Config) {
             {
                 let self_rect = *DOCK_SELF_RECT.lock().unwrap();
                 let h = win_ev.outer_size().map(|z| z.height as i32).unwrap_or(0);
-                if self_rect != [0, 0, 0, 0] && p.x == self_rect[0] && p.y == self_rect[1] && h == self_rect[3] {
+                if self_rect != [0, 0, 0, 0]
+                    && p.x == self_rect[0]
+                    && p.y == self_rect[1]
+                    && h == self_rect[3]
+                {
                     return;
                 }
             }
@@ -2984,9 +3097,8 @@ fn sync_dock(app: &AppHandle, cfg: &Config) {
     DOCK_DESKTOP_LOCK.store(desk, Ordering::Relaxed);
     let set_top = w.set_always_on_top(matches!(cfg.dock.z, ZOrder::Top));
     if let Some(h) = hwnd_of(&w) {
-        let ex = unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongW(h, -20) as u32
-        };
+        let ex =
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongW(h, -20) as u32 };
         mlog(&format!(
             "dock z: cfg={:?} desk={desk} set_top={set_top:?} ex=0x{ex:08x} TOPMOST={}",
             cfg.dock.z,
@@ -3013,7 +3125,11 @@ async fn get_dock() -> Result<serde_json::Value, String> {
         let run = dock::running_set();
         if let Some(items) = p.get_mut("items").and_then(|v| v.as_array_mut()) {
             for it in items.iter_mut() {
-                let path = it.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let path = it
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let key = dock::match_key(&path);
                 let on = !key.is_empty() && !dock::is_url(&path) && dock::item_running(&key, &run);
                 if let Some(o) = it.as_object_mut() {
@@ -3061,10 +3177,7 @@ fn dock_glass_virtual(app: &AppHandle) -> Option<serde_json::Value> {
         .into_iter()
         .map(|(m, _)| m)
         .find(|m| px >= m.0 as f64 && px < m.2 as f64 && py >= m.1 as f64 && py < m.3 as f64)?;
-    let mon_logical = [
-        (mon.2 - mon.0) as f64 / s,
-        (mon.3 - mon.1) as f64 / s,
-    ];
+    let mon_logical = [(mon.2 - mon.0) as f64 / s, (mon.3 - mon.1) as f64 / s];
     let pos = [x as f64 - mon.0 as f64 / s, y as f64 - mon.1 as f64 / s];
     // 预览的 iframe 只比玻璃条高 28px（index.html 的窗口公式：条高 + 28），没有真窗上方
     // 172px 的放大预留。真窗 payload 的 `pos` 是**窗口**位置，照它铺壁纸会整体偏上 ~144px
@@ -3086,9 +3199,12 @@ fn dock_glass_virtual(app: &AppHandle) -> Option<serde_json::Value> {
 /// Dock 配置改动后的统一收尾：同步 Dock 窗 + 把同一份 payload 推给主界面 Dock 页
 fn dock_after_change(app: &AppHandle, cfg: &Config) {
     sync_dock(app, cfg);
+    native_main::refresh();
     let payload = dock_payload(cfg);
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.eval(&format!("window.__setDockPage && window.__setDockPage({payload});"));
+        let _ = w.eval(&format!(
+            "window.__setDockPage && window.__setDockPage({payload});"
+        ));
     }
 }
 
@@ -3108,7 +3224,13 @@ async fn dock_add(
         let mut n = 0usize;
         for raw in paths {
             let p = raw.trim().to_string();
-            if p.is_empty() || cfg.dock.items.iter().any(|it| it.path.eq_ignore_ascii_case(&p)) {
+            if p.is_empty()
+                || cfg
+                    .dock
+                    .items
+                    .iter()
+                    .any(|it| it.path.eq_ignore_ascii_case(&p))
+            {
                 continue;
             }
             let mut id = dock::short_id();
@@ -3266,7 +3388,10 @@ async fn dock_click(id: String) -> Result<String, String> {
         .clone();
     tauri::async_runtime::spawn_blocking(move || {
         let key = dock::match_key(&item.path);
-        if !key.is_empty() && !dock::is_url(&item.path) && dock::item_running(&key, &dock::running_set()) {
+        if !key.is_empty()
+            && !dock::is_url(&item.path)
+            && dock::item_running(&key, &dock::running_set())
+        {
             match dock::activate_or_minimize(&key) {
                 Ok(s) => Ok(s),
                 Err(e) => {
@@ -3319,6 +3444,10 @@ if(p&&!p.classList.contains('active')&&window.__gotoDockPage){window.__gotoDockP
 #[tauri::command]
 async fn dock_open_settings(app: AppHandle) -> Result<(), String> {
     show_main(&app);
+    if native_main::enabled() && native_main::is_open() {
+        native_main::show_page(minicard_mainui::Page::Settings);
+        return Ok(());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         for _ in 0..10 {
             std::thread::sleep(std::time::Duration::from_millis(150));
@@ -3353,6 +3482,10 @@ async fn dock_desktop_icons_state() -> Result<bool, String> {
 /// 把主窗口叫回来。托盘左键单击与菜单「显示主窗口」共用这一条，
 /// 免得两处各写一遍 show/unminimize/set_focus。
 fn show_main(app: &AppHandle) {
+    if native_main::enabled() && native_main::is_open() {
+        native_main::show();
+        return;
+    }
     if let Some(w) = ensure_main(app) {
         let _ = w.show();
         let _ = w.unminimize();
@@ -3506,6 +3639,10 @@ pub(crate) fn mlog(s: &str) {
 /// 以前隐藏/最小化都保活 —— 一个不显示的主窗常驻 153MB 工作集 / 108MB 提交（实测）。
 /// 唤回统一走 show_main → ensure_main 重建；托盘图标是唯一回家路，不受影响。
 fn sleep_main(app: &AppHandle) {
+    if native_main::enabled() && native_main::is_open() {
+        native_main::hide();
+        return;
+    }
     if let Some(w) = app.get_webview_window("main") {
         persist_bounds(&w);
         if let Err(e) = w.destroy() {
@@ -3565,7 +3702,7 @@ fn build_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 /// 四角还留着上一版硬边帧的阶梯缺口。把窗口临时标成 WS_EX_TOOLWINDOW（任务栏移除按钮）
 /// 再标回来，按钮会重新创建并重取窗口当前的 HICON。
 /// 必须在窗口已显示、按钮已建好之后再调用，所以放到线程里延迟执行。
-unsafe fn refresh_taskbar_button(hwnd: windows_sys::Win32::Foundation::HWND) {
+pub(crate) unsafe fn refresh_taskbar_button(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
     };
@@ -3574,7 +3711,7 @@ unsafe fn refresh_taskbar_button(hwnd: windows_sys::Win32::Foundation::HWND) {
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
 }
 
-unsafe fn set_exact_window_icons(hwnd: windows_sys::Win32::Foundation::HWND) {
+pub(crate) unsafe fn set_exact_window_icons(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateIconFromResourceEx, SendMessageW, ICON_BIG, ICON_SMALL, WM_SETICON,
     };
@@ -3586,8 +3723,24 @@ unsafe fn set_exact_window_icons(hwnd: windows_sys::Win32::Foundation::HWND) {
     // 描边 2px），给 20px 会被放大 1.2 倍反而更糊。所以 SMALL 用 24px，BIG 给 Alt+Tab 用 32px。
     let small = &include_bytes!("../icons/icon24.ico")[22..]; // 任务栏按钮（实测绘制 24px）
     let big = &include_bytes!("../icons/icon32.ico")[22..]; // Alt+Tab / 任务视图
-    let h_small = CreateIconFromResourceEx(small.as_ptr(), small.len() as u32, 1, VER, 0, 0, LR_DEFAULTCOLOR);
-    let h_big = CreateIconFromResourceEx(big.as_ptr(), big.len() as u32, 1, VER, 0, 0, LR_DEFAULTCOLOR);
+    let h_small = CreateIconFromResourceEx(
+        small.as_ptr(),
+        small.len() as u32,
+        1,
+        VER,
+        0,
+        0,
+        LR_DEFAULTCOLOR,
+    );
+    let h_big = CreateIconFromResourceEx(
+        big.as_ptr(),
+        big.len() as u32,
+        1,
+        VER,
+        0,
+        0,
+        LR_DEFAULTCOLOR,
+    );
     if !h_small.is_null() {
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, h_small as isize);
     }
@@ -3612,10 +3765,9 @@ fn main() {
     std::env::remove_var("ELECTRON_RUN_AS_NODE");
 
     ensure_single_instance();
-    update::cleanup_old_exes();   // 清掉上一轮自更新留下的 mini-card.old*.exe
+    update::cleanup_old_exes(); // 清掉上一轮自更新留下的 mini-card.old*.exe
     let snap = data::spawn_sampler();
-    let weather_snap: weather::SharedWeather =
-        std::sync::Arc::new(std::sync::RwLock::new(None));
+    let weather_snap: weather::SharedWeather = std::sync::Arc::new(std::sync::RwLock::new(None));
     let weather_seed = weather_snap.clone();
 
     let app = tauri::Builder::default()
@@ -3712,6 +3864,18 @@ fn main() {
             menu_close
         ])
         .setup(move |app| {
+            #[cfg(debug_assertions)]
+            mainui_spike::maybe_spawn(app.handle()); // P0 S2/S6：MC_UI_SPIKE=1 时验证 Tauri 主线程托管 native 窗 + 命令桥（仅 debug）
+            // P0-2：debug 构建可强制拉起主窗，配合 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 抓 CDP rect
+            #[cfg(debug_assertions)]
+            if std::env::var("MC_SHOW_MAIN").is_ok() {
+                let h = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                    let h2 = h.clone();
+                    let _ = h.run_on_main_thread(move || show_main(&h2));
+                });
+            }
             guide::prepare(); // 先备好拖动辅助线窗口（隐藏）
             let handle = app.handle().clone();
             let cfg = Config::load();
@@ -3727,7 +3891,10 @@ fn main() {
             // 主窗按需创建（tauri.conf.json 声明 `"create": false`）：启动这拍直接走 show_main，
             // 与托盘唤回同一条路 —— 建窗、chrome（不圆角 + 24px HICON）、位置/尺寸全在 ensure_main 里。
             // 「图标必须在首次显示前设好」这条顺序约束也收在 ensure_main 内部。
-            show_main(&handle);
+            // 正式主窗：native DComp 在 Tauri 主线程；失败才回退 WebView 主窗。
+            if !native_main::start(&handle) {
+                show_main(&handle);
+            }
             build_tray(app)?;
             // G 段（0.1.2）：托盘菜单「用时建、闲时回收」—— 隐藏 30s 后由回收线程销毁窗口
             tray_menu::spawn_reaper(handle.clone());
@@ -3994,10 +4161,16 @@ mod tests {
 
         // 六图标（用户那台就是 6 个）：窗口固定 = 条宽 + 两侧侧向量
         d.items = (0..6)
-            .map(|i| super::config::DockItem { id: format!("i{i}"), ..Default::default() })
+            .map(|i| super::config::DockItem {
+                id: format!("i{i}"),
+                ..Default::default()
+            })
             .collect();
         let side = super::dock_side_reserve(&d);
-        assert!(side >= 24.0, "侧向量要盖住悬停外扩（实测最坏 24.3）：{side}");
+        assert!(
+            side >= 24.0,
+            "侧向量要盖住悬停外扩（实测最坏 24.3）：{side}"
+        );
         let wr = super::dock_window_rect(&d);
         assert_eq!(wr.0 + wr.2 / 2.0, d.cx, "窗口仍以 cx 为中心");
         assert_eq!(wr.2, d.bar_width() + 2.0 * side);
@@ -4008,14 +4181,21 @@ mod tests {
         // 悬停 / 菜单都不动窗口几何（这是 F+2 的全部意义）
         super::DOCK_GROWN.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(super::dock_window_rect(&d), wr, "悬停不改几何");
-        super::DOCK_MENU_EXTRA.store(super::DOCK_MENU_RESERVE as i32, std::sync::atomic::Ordering::Relaxed);
+        super::DOCK_MENU_EXTRA.store(
+            super::DOCK_MENU_RESERVE as i32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         assert_eq!(super::dock_window_rect(&d), wr, "开菜单不改几何");
 
         // 区域：常态只有条；悬停向上放开；菜单再放开到菜单段 —— 底边都不动、都不越出窗口
         super::DOCK_MENU_EXTRA.store(0, std::sync::atomic::Ordering::Relaxed);
         super::DOCK_GROWN.store(false, std::sync::atomic::Ordering::Relaxed);
         let r0 = super::dock_region_rect(&d);
-        assert_eq!((r0.1, r0.3), (super::dock_top_reserve(), 64.0), "常态区域 = 只有玻璃条");
+        assert_eq!(
+            (r0.1, r0.3),
+            (super::dock_top_reserve(), 64.0),
+            "常态区域 = 只有玻璃条"
+        );
         assert_eq!(
             r0.2,
             d.bar_width() + 2.0 * super::DOCK_REGION_SLACK,
@@ -4025,12 +4205,21 @@ mod tests {
         let r1 = super::dock_region_rect(&d);
         assert!(r1.1 < r0.1 && r1.3 > r0.3, "悬停区域向上放开");
         assert_eq!(r1.1 + r1.3, r0.1 + r0.3, "区域底边（= 条底边）不动");
-        super::DOCK_MENU_EXTRA.store(super::DOCK_MENU_RESERVE as i32, std::sync::atomic::Ordering::Relaxed);
+        super::DOCK_MENU_EXTRA.store(
+            super::DOCK_MENU_RESERVE as i32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let r2 = super::dock_region_rect(&d);
         assert!(r2.1 < r1.1, "菜单区域比悬停更高");
         assert_eq!(r2.1 + r2.3, r0.1 + r0.3);
-        assert!(r2.1 >= 0.0 && r2.1 + r2.3 <= wr.3 + 0.5, "区域不越出窗口（顶部预留是最后一道闸门）");
-        assert_eq!(r2.1, 0.0, "菜单要的高度 = 预留 → 夹满（顶上到 0；生产路径 dock_menu 先夹一次）");
+        assert!(
+            r2.1 >= 0.0 && r2.1 + r2.3 <= wr.3 + 0.5,
+            "区域不越出窗口（顶部预留是最后一道闸门）"
+        );
+        assert_eq!(
+            r2.1, 0.0,
+            "菜单要的高度 = 预留 → 夹满（顶上到 0；生产路径 dock_menu 先夹一次）"
+        );
         super::DOCK_MENU_EXTRA.store(0, std::sync::atomic::Ordering::Relaxed);
         super::DOCK_GROWN.store(false, std::sync::atomic::Ordering::Relaxed);
 
@@ -4040,12 +4229,21 @@ mod tests {
 
         // 档位跟着走：56 档条高 72；图标数改宽度后仍以 cx 为中心
         d.size = 56;
-        assert_eq!(super::dock_window_rect(&d).3, 72.0 + super::dock_top_reserve());
+        assert_eq!(
+            super::dock_window_rect(&d).3,
+            72.0 + super::dock_top_reserve()
+        );
         d.items = (0..5)
-            .map(|i| super::config::DockItem { id: format!("i{i}"), ..Default::default() })
+            .map(|i| super::config::DockItem {
+                id: format!("i{i}"),
+                ..Default::default()
+            })
             .collect();
         let g5 = super::dock_window_rect(&d);
-        assert_eq!(g5.2, 5.0 * (56.0 + 12.0) + 24.0 + 2.0 * super::dock_side_reserve(&d));
+        assert_eq!(
+            g5.2,
+            5.0 * (56.0 + 12.0) + 24.0 + 2.0 * super::dock_side_reserve(&d)
+        );
         assert_eq!(g5.0 + g5.2 / 2.0, d.cx);
     }
 
@@ -4055,7 +4253,10 @@ mod tests {
     fn main_bounds_only_persisted_when_normal() {
         assert!(super::bounds_usable(false, false), "正常窗口：写");
         assert!(!super::bounds_usable(true, false), "最小化：残影几何不能写");
-        assert!(!super::bounds_usable(false, true), "最大化：满屏外框不能当还原几何");
+        assert!(
+            !super::bounds_usable(false, true),
+            "最大化：满屏外框不能当还原几何"
+        );
         assert!(!super::bounds_usable(true, true), "最小化 + 最大化：都不写");
     }
 }

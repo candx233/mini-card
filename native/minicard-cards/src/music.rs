@@ -597,7 +597,27 @@ fn draw_flip(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &Palette,
+    t: &Tokens,
+    m: &Music,
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
+    // 真专辑封面（圆角已烘进 alpha）；None = 渐变 + 音符占位
+    cover: Option<&ID2D1Bitmap1>,
+    // 切歌翻转（None = 静止）
+    flip: Option<&CoverFlip<'_>>,
+) -> Result<()> {
+    g.begin()?;
+    paint_body(g, te, pal, t, m, glass, cover, flip)?;
+    g.end()
+}
+
+/// 只画内容，假设帧已经 begin。主界面预览用。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_body(
     g: &Gfx,
     te: &TextEngine,
     pal: &Palette,
@@ -615,7 +635,6 @@ pub fn paint(
     MQ_ACTIVE.with(|c| c.set(false));
 
     unsafe {
-        g.begin()?;
         g.push_clip()?;
         if let Some((bmp, rect)) = glass {
             g.d2d.DrawBitmap(
@@ -656,7 +675,6 @@ pub fn paint(
         )?;
         paint_tree(g, te, pal, t, m, &placed, cover, flip)?;
         g.pop_clip();
-        g.end()?;
         Ok(())
     }
 }

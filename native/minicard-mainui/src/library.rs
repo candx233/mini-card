@@ -1,0 +1,356 @@
+//! 卡片库页（S1 接真数据 + 搜索/增删；S2 统一视觉）。
+//!
+//! 几何仍按 992 基线：3 列 tile 284.7×175.5，x=84/381.7/679.3，
+//! y=97.8/285.3/472.8；搜索框 774,39.9,190×32。
+//! 预览直接复用 `preview::paint_card`（与桌面上大卡同一份数据/绘制）。
+
+use minicard_core::config::CardKind;
+use minicard_draw::color::srgb8;
+use minicard_draw::gradient::{fill_round as grad_fill_round, linear_two, Grad, Radial, Stop};
+use minicard_draw::text::TextEngine;
+use minicard_shell::gfx::Gfx;
+use minicard_ui::{Hit, HitTable};
+use windows::core::Result;
+
+use crate::data::{kind_desc, CardView, PreviewData};
+use crate::desk::{d, fill, r, stroke, text};
+use crate::icons::{self, Icon};
+use crate::layout::Layout;
+use crate::preview;
+use crate::state::MainState;
+use crate::theme;
+
+pub const ID_SEARCH: u32 = 70;
+pub const ID_TILE0: u32 = 80;
+pub const ID_REMOVE0: u32 = 90;
+
+type Rgb = (u8, u8, u8);
+const PANEL: Rgb = theme::PANEL;
+const LINE_SOFT: Rgb = theme::LINE_SOFT;
+const FG: Rgb = theme::FG;
+const MUTED: Rgb = theme::MUTED;
+const MUTED2: Rgb = theme::MUTED2;
+
+const ROWS: [f32; 3] = [97.8, 285.3, 472.8];
+const TH: f32 = 175.5;
+const PREV_H: f32 = 124.0;
+
+/// 卡片库固定九项（与 0.1.5 一致；Notify 卡走 Dock 通知，不在卡片库单列）。
+pub const KINDS: [CardKind; 9] = [
+    CardKind::Performance,
+    CardKind::Disks,
+    CardKind::Clock,
+    CardKind::Weather,
+    CardKind::NetRate,
+    CardKind::Pomodoro,
+    CardKind::Music,
+    CardKind::Calendar,
+    CardKind::Todo,
+];
+
+fn preview_bg(
+    g: &Gfx,
+    data: &PreviewData,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    accent: Rgb,
+) -> Result<()> {
+    if let Some(wall) = data.wallpaper.as_ref() {
+        g.push_clip_round(d(x, y, w, h), 12.0)?;
+        let _ = crate::imgcache::draw_cover(g, wall, d(x, y, w, h), 12.0);
+        theme::fill_a(g, d(x, y, w, h), 12.0, (12, 18, 26), 0.56)?;
+        g.pop_clip_round();
+    } else {
+        let (grad, stops) = linear_two(160.0, d(x, y, w, h), srgb8(38, 50, 66), srgb8(15, 21, 30));
+        grad_fill_round(g, d(x, y, w, h), 12.0, &grad, &stops)?;
+    }
+    let mut a = srgb8(accent.0, accent.1, accent.2);
+    a.a = 0.16;
+    let mut z = a;
+    z.a = 0.0;
+    let rg = Grad::Radial(Radial {
+        cx: x + w - 24.0,
+        cy: y + 6.0,
+        rx: 150.0,
+        ry: 110.0,
+        fx: 0.0,
+        fy: 0.0,
+    });
+    let gs = [Stop { pos: 0.0, color: a }, Stop { pos: 1.0, color: z }];
+    // 强调色光晕只留在预览内部：之前画到 tile 外面，浅底上会变成一圈粉白光斑。
+    g.push_clip_round(d(x, y, w, h), 12.0)?;
+    grad_fill_round(
+        g,
+        d(x + w - 174.0, y - 104.0, 220.0, 220.0),
+        110.0,
+        &rg,
+        &gs,
+    )?;
+    g.pop_clip_round();
+    Ok(())
+}
+
+fn synthetic(kind: &CardKind) -> CardView {
+    CardView {
+        config_index: usize::MAX,
+        id: String::new(),
+        kind: kind.clone(),
+        title: kind.display_name().to_string(),
+        desc: kind_desc(kind).to_string(),
+        size: kind.default_size(),
+        enabled: false,
+        pinned: false,
+        pos: [0.0, 0.0],
+        refresh_ms: 1000,
+        show_gpu: true,
+        warn90: true,
+        todo: Vec::new(),
+    }
+}
+
+fn visible_kinds(st: &MainState) -> Vec<CardKind> {
+    let q = st.search_query.trim().to_lowercase();
+    KINDS
+        .iter()
+        .filter(|k| {
+            if q.is_empty() {
+                return true;
+            }
+            k.display_name().to_lowercase().contains(&q)
+                || kind_desc(k).to_lowercase().contains(&q)
+        })
+        .cloned()
+        .collect()
+}
+
+/// 只画内容；rail/标题栏已由 `desk::paint_body` 画好。
+pub fn paint_content(
+    g: &Gfx,
+    te: &TextEngine,
+    st: &MainState,
+    data: &PreviewData,
+    l: &Layout,
+    hits: &mut HitTable,
+) -> Result<()> {
+    let accent = (st.accent[0], st.accent[1], st.accent[2]);
+    let ink = theme::accent_ink(accent);
+    let soft = theme::accent_soft(accent);
+
+    // 标题 / 副标题
+    text(
+        g,
+        te,
+        "卡片库",
+        theme::FS_PAGE_TITLE,
+        theme::LH_PAGE_TITLE,
+        600,
+        l.x,
+        30.0,
+        300.0,
+        theme::LH_PAGE_TITLE,
+        theme::FG,
+    )?;
+    let enabled_count = data.cards.len();
+    text(
+        g,
+        te,
+        &format!("九种桌面卡片 · 已添加 {enabled_count} 张"),
+        theme::FS_SECTION,
+        theme::LH_SECTION,
+        500,
+        l.x,
+        60.0,
+        360.0,
+        theme::LH_SECTION,
+        theme::MUTED,
+    )?;
+
+    // 搜索
+    let search_x = l.search_x();
+    fill(g, search_x, 39.9, 190.0, 32.0, 8.0, theme::PANEL_SOFT)?;
+    stroke(g, search_x, 39.9, 190.0, 32.0, 8.0, theme::LINE, 1.0)?;
+    let (q, qc) = if st.search_query.is_empty() {
+        ("搜索卡片…", MUTED2)
+    } else {
+        (st.search_query.as_str(), FG)
+    };
+    icons::draw(g, Icon::Search, search_x + 11.0, 48.0, 15.0, MUTED2, 1.5)?;
+    text(
+        g,
+        te,
+        q,
+        theme::FS_LABEL,
+        theme::LH_LABEL,
+        400,
+        search_x + 32.0,
+        46.0,
+        150.0,
+        theme::LH_LABEL,
+        qc,
+    )?;
+    hits.push(Hit {
+        id: ID_SEARCH,
+        rect: r(search_x, 39.9, 190.0, 32.0),
+        clip: None,
+        z: 50,
+    });
+
+    let kinds = visible_kinds(st);
+    if kinds.is_empty() {
+        text(
+            g,
+            te,
+            "没有匹配的卡片",
+            theme::FS_SECTION,
+            theme::LH_SECTION,
+            500,
+            l.x,
+            180.0,
+            l.cw,
+            theme::LH_SECTION,
+            theme::MUTED2,
+        )?;
+        text(
+            g,
+            te,
+            "换个关键词，或清空搜索框",
+            theme::FS_HINT,
+            theme::LH_HINT,
+            400,
+            l.x,
+            204.0,
+            l.cw,
+            theme::LH_HINT,
+            theme::MUTED2,
+        )?;
+        return Ok(());
+    }
+
+    let tw = l.tile_w();
+    for (i, kind) in kinds.iter().enumerate() {
+        let x = l.tile_x(i);
+        let row = l.tile_row(i);
+        if row >= ROWS.len() {
+            break;
+        }
+        let y = ROWS[row];
+        let exists = data.all_cards.iter().any(|c| &c.kind == kind);
+        let hovered = st.hover == Some(ID_TILE0 + kind_index(kind) as u32);
+        fill(g, x, y, tw, TH, 12.0, PANEL)?;
+        stroke(
+            g,
+            x,
+            y,
+            tw,
+            TH,
+            12.0,
+            if exists { theme::LINE } else { theme::LINE_SOFT },
+            1.0,
+        )?;
+        if hovered {
+            stroke(g, x, y, tw, TH, 12.0, accent, 1.5)?;
+        }
+
+        preview_bg(g, data, x, y, tw, PREV_H, accent)?;
+        let meta = data
+            .first_enabled(kind)
+            .cloned()
+            .unwrap_or_else(|| synthetic(kind));
+        let (cx, cy, cw, ch, scale) = preview::fit(&meta, x, y, tw, PREV_H, 1.0);
+        preview::paint_card(
+            g,
+            te,
+            kind,
+            data,
+            Some(&meta),
+            cx,
+            cy,
+            cw,
+            ch,
+            scale,
+            st.glass_thickness as f32,
+            accent,
+        )?;
+
+        // footer 分隔线
+        fill(g, x + 1.0, y + PREV_H, tw - 2.0, 1.0, 0.0, LINE_SOFT)?;
+        text(
+            g,
+            te,
+            kind.display_name(),
+            theme::FS_TILE_TITLE,
+            theme::LH_TILE_TITLE,
+            600,
+            x + 14.0,
+            y + PREV_H + 10.0,
+            tw - 100.0,
+            theme::LH_TILE_TITLE,
+            FG,
+        )?;
+        text(
+            g,
+            te,
+            kind_desc(kind),
+            theme::FS_TINY,
+            theme::LH_TINY,
+            400,
+            x + 14.0,
+            y + PREV_H + 31.0,
+            tw - 100.0,
+            theme::LH_TINY,
+            MUTED,
+        )?;
+
+        // 已添加/添加：同一命中，外壳按当前状态切换
+        let bx = x + tw - 60.0;
+        let by = y + 129.2;
+        let (label, bg, fg, border) = if exists {
+            ("移除", soft, ink, None)
+        } else {
+            ("添加", PANEL, ink, Some(theme::accent_line(accent)))
+        };
+        fill(g, bx, by, 47.0, 28.0, 7.0, bg)?;
+        if let Some(b) = border {
+            stroke(g, bx, by, 47.0, 28.0, 7.0, b, 1.0)?;
+        }
+        text(
+            g,
+            te,
+            label,
+            theme::FS_TINY,
+            theme::LH_TINY,
+            500,
+            bx + 8.0,
+            by + 5.0,
+            34.0,
+            theme::LH_TINY,
+            fg,
+        )?;
+        hits.push(Hit {
+            id: ID_REMOVE0 + kind_index(kind) as u32,
+            rect: r(bx, by, 47.0, 28.0),
+            clip: None,
+            z: 80,
+        });
+        hits.push(Hit {
+            id: ID_TILE0 + kind_index(kind) as u32,
+            rect: r(x, y, tw, TH),
+            clip: None,
+            z: 60,
+        });
+    }
+
+    Ok(())
+}
+
+/// 固定 kind 的顺序号（0..8），与 ID_TILE0/ID_REMOVE0 对齐；搜索过滤后仍按原号发 hit。
+pub fn kind_index(kind: &CardKind) -> usize {
+    KINDS.iter().position(|k| k == kind).unwrap_or(0)
+}
+
+/// 供外壳按 ID 找 kind。
+pub fn kind_at(idx: usize) -> Option<CardKind> {
+    KINDS.get(idx).cloned()
+}

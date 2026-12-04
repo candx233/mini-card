@@ -1,0 +1,14 @@
+[package]
+name = "minicard-mainui"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "主界面视图层（P0 骨架）：页面/状态与命令桥 trait，不依赖 tauri"
+
+[dependencies]
+minicard-core = { path = "../minicard-core" }
+minicard-draw = { path = "../minicard-draw" }
+minicard-shell = { path = "../minicard-shell" }
+minicard-cards = { path = "../minicard-cards" }
+minicard-ui = { path = "../minicard-ui" }
+windows = { version = "0.62.2", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct2D_Common", "Win32_System_SystemInformation"] }

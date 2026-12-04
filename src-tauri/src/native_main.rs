@@ -1,0 +1,1984 @@
+//! 正式主窗：Tauri 进程内的 native DComp 主界面。
+//!
+//! 与 `native/ui-spike` 的区别：这里不带 P0 样张，只跑 `minicard-mainui` 五页；
+//! 窗口生命周期/位置落盘/托盘唤回/Tauri 退出都走产品路径。
+//!
+//! 开关：默认启用；设 `MC_WEBVIEW_MAIN=1` 可回退旧 WebView 主窗（发版兜底）。
+
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use minicard_core::config::{CardInstance, CardKind, Config};
+use minicard_core::data::{DataSnapshot, SharedSnap};
+use minicard_core::media::MusicSnap;
+use minicard_core::weather::WeatherSnap;
+use minicard_draw::image::Image;
+use minicard_draw::text::TextEngine;
+use minicard_mainui::{
+    appearance, desk, dock, library, settings, Layout, MainState, Page, PreviewData,
+};
+use minicard_mainui::desk::Anim;
+use minicard_shell::gfx::Gfx;
+use minicard_ui::HitTable;
+use tauri::{AppHandle, Listener, Manager};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, SetWindowRgn,
+    ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmGetOpenStatus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_APP_SHOW: u32 = WM_APP + 0x202;
+const WM_APP_HIDE: u32 = WM_APP + 0x203;
+const WM_APP_PAGE: u32 = WM_APP + 0x204;
+const WM_APP_REFRESH: u32 = WM_APP + 0x205;
+const WM_APP_CLOSE_EDIT: u32 = WM_APP + 0x206;
+const WM_APP_SAVE: u32 = WM_APP + 0x207;
+const WM_APP_UPDATE: u32 = WM_APP + 0x208;
+
+#[derive(Clone, Default)]
+struct UpdateUi {
+    checking: bool,
+    checked: bool,
+    has_new: bool,
+    can_update: bool,
+    latest: String,
+    error: String,
+    progress: f32,
+    phase: String,
+}
+
+static UPDATE: Mutex<Option<UpdateUi>> = Mutex::new(None);
+
+const WIN_RADIUS: f32 = 18.0;
+const TOP_H: f32 = 30.0;
+/// 设置页内容底部（更新块 680..792 + 16px 呼吸）与视口顶部 30 的差值。
+fn settings_scroll_max(h: f32) -> f32 {
+    (792.0 + 16.0 - (h - TOP_H)).max(0.0)
+}
+
+fn dock_scroll_max(h: f32) -> f32 {
+    (712.0 - (h - TOP_H)).max(0.0)
+}
+
+fn default_refresh(kind: &CardKind) -> u64 {
+    match kind {
+        CardKind::Disks => 5000,
+        CardKind::Weather | CardKind::Calendar => 60_000,
+        _ => 1000,
+    }
+}
+
+fn downscale_image(src: &Image, max_w: u32) -> Image {
+    if src.w <= max_w || src.w == 0 || src.h == 0 {
+        return src.clone();
+    }
+    let scale = src.w as f32 / max_w as f32;
+    let w = max_w.max(1);
+    let h = ((src.h as f32 / scale).round() as u32).max(1);
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let sy = ((y as f32 + 0.5) * scale) as u32;
+        let sy = sy.min(src.h - 1);
+        for x in 0..w {
+            let sx = (((x as f32 + 0.5) * scale) as u32).min(src.w - 1);
+            let so = ((sy * src.w + sx) * 4) as usize;
+            let o = ((y * w + x) * 4) as usize;
+            bgra[o..o + 4].copy_from_slice(&src.bgra[so..so + 4]);
+        }
+    }
+    Image { w, h, bgra }
+}
+
+static APP: OnceLock<AppHandle> = OnceLock::new();
+static HWND_MAIN: AtomicIsize = AtomicIsize::new(0);
+static T0: OnceLock<Instant> = OnceLock::new();
+
+pub fn enabled() -> bool {
+    std::env::var("MC_WEBVIEW_MAIN").is_err()
+}
+
+fn log(s: &str) {
+    use std::io::Write;
+    let p = std::env::temp_dir().join("minicard-native-main.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+    {
+        let ms = T0.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0;
+        let _ = writeln!(f, "[{ms:>8.1}] {s}");
+    }
+}
+
+/// 在 Tauri 主线程创建 native 主窗。返回 false 时调用方应回退 WebView 主窗。
+pub fn start(app: &AppHandle) -> bool {
+    if !enabled() {
+        return false;
+    }
+    if HWND_MAIN.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
+    let _ = APP.set(app.clone());
+    install_update_listeners(app);
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        match create_window() {
+            Ok(hwnd) => {
+                HWND_MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
+                log(&format!("主窗已建 hwnd={hwnd:?}"));
+                true
+            }
+            Err(e) => {
+                log(&format!("建窗失败：{e:?}，回退 WebView"));
+                false
+            }
+        }
+    }
+}
+
+pub fn show() {
+    let h = HWND_MAIN.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(h as *mut core::ffi::c_void)),
+                WM_APP_SHOW,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+pub fn hide() {
+    let h = HWND_MAIN.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(h as *mut core::ffi::c_void)),
+                WM_APP_HIDE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+pub fn show_page(page: Page) {
+    let h = HWND_MAIN.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(h as *mut core::ffi::c_void)),
+                WM_APP_PAGE,
+                WPARAM(page as usize),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn refresh() {
+    let h = HWND_MAIN.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(h as *mut core::ffi::c_void)),
+                WM_APP_REFRESH,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+pub fn is_open() -> bool {
+    HWND_MAIN.load(Ordering::Relaxed) != 0
+}
+
+fn post_update() {
+    let h = HWND_MAIN.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(h as *mut core::ffi::c_void)),
+                WM_APP_UPDATE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn begin_update_check() {
+    {
+        let mut u = UPDATE.lock().unwrap();
+        let x = u.get_or_insert_with(UpdateUi::default);
+        x.checking = true;
+        x.error.clear();
+        x.phase = "正在检查更新…".into();
+        x.progress = 0.0;
+    }
+    post_update();
+    let Some(app) = APP.get().cloned() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let res = crate::check_update(app).await;
+        {
+            let mut u = UPDATE.lock().unwrap();
+            let x = u.get_or_insert_with(UpdateUi::default);
+            x.checking = false;
+            x.checked = true;
+            match res {
+                Ok(v) => {
+                    x.has_new = v.get("has_new").and_then(|x| x.as_bool()).unwrap_or(false);
+                    x.can_update = v
+                        .get("can_update")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    x.latest = v
+                        .get("latest")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    x.error.clear();
+                    x.phase = if x.has_new {
+                        "发现新版本".into()
+                    } else {
+                        "已是最新版本".into()
+                    };
+                }
+                Err(e) => {
+                    x.error = e;
+                    x.phase = "检查更新失败".into();
+                }
+            }
+        }
+        post_update();
+    });
+}
+
+fn begin_update_install() {
+    {
+        let mut u = UPDATE.lock().unwrap();
+        let x = u.get_or_insert_with(UpdateUi::default);
+        x.checking = true;
+        x.error.clear();
+        x.phase = "正在下载并安装更新…".into();
+        x.progress = 0.0;
+    }
+    post_update();
+    let Some(app) = APP.get().cloned() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let res = crate::update_install(app).await;
+        if let Err(e) = res {
+            let mut u = UPDATE.lock().unwrap();
+            let x = u.get_or_insert_with(UpdateUi::default);
+            x.checking = false;
+            x.error = e;
+            x.phase = "更新失败".into();
+            post_update();
+        }
+    });
+}
+
+fn install_update_listeners(app: &AppHandle) {
+    let a = app.clone();
+    let _ = a.listen("update_progress", move |ev| {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
+            let mut u = UPDATE.lock().unwrap();
+            let x = u.get_or_insert_with(UpdateUi::default);
+            x.checking = true;
+            x.phase = v
+                .get("text")
+                .and_then(|x| x.as_str())
+                .unwrap_or("正在更新…")
+                .to_string();
+            x.progress = v.get("pct").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        }
+        post_update();
+    });
+    let a = app.clone();
+    let _ = a.listen("update_available", move |ev| {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
+            let mut u = UPDATE.lock().unwrap();
+            let x = u.get_or_insert_with(UpdateUi::default);
+            x.checking = false;
+            x.checked = true;
+            x.has_new = v.get("has_new").and_then(|x| x.as_bool()).unwrap_or(false);
+            x.can_update = v
+                .get("can_update")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            x.latest = v
+                .get("latest")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        post_update();
+    });
+}
+
+struct EditCtx {
+    popup: HWND,
+    edit: HWND,
+    font: HFONT,
+    brush: HBRUSH,
+    target: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragKind {
+    DeskX,
+    DeskY,
+    Gap,
+    Thickness,
+    Blur,
+    DockSize,
+    DockMag,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    kind: DragKind,
+    track_x: f32,
+    track_w: f32,
+}
+
+/// 切页过渡：0.18s 内同时做「新页淡入 + 6px 上移」和「侧栏选中块滑动」。
+struct PageAnim {
+    t0: Instant,
+    from: f32,
+    to: f32,
+}
+
+const PAGE_ANIM_SECS: f32 = 0.18;
+const PAGE_TIMER: usize = 3;
+
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+struct NativeMain {
+    gfx: Gfx,
+    te: TextEngine,
+    hwnd: HWND,
+    anim: Option<PageAnim>,
+    dpi: f32,
+    state: MainState,
+    /// 上一次成功落盘后的状态；只把两者差值写回 config，避免覆盖外部改动。
+    baseline: MainState,
+    drag: Option<Drag>,
+    /// 当前 config + 真实快照；页面绘制与交互都读这一份。
+    config: Config,
+    preview: PreviewData,
+    cover_key: String,
+    /// 壁纸 data URL 的 key，变了才重新解码。
+    wall_key: String,
+    cover: Option<Arc<Image>>,
+    wallpaper: Option<Arc<Image>>,
+    last_data_hash: u64,
+    hits: HitTable,
+    hover: Option<u32>,
+    pressed: Option<u32>,
+    edit: Option<EditCtx>,
+    edit_rect: D2D_RECT_F,
+    field_text: String,
+    last_bounds_save: Instant,
+    frame_count: u64,
+}
+
+unsafe fn create_window() -> windows::core::Result<HWND> {
+    let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+    let main_class = w!("MiniCardNativeMain");
+    let edit_class = w!("MiniCardNativeMainEdit");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(wndproc),
+        hInstance: hinst,
+        lpszClassName: main_class,
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        ..Default::default()
+    };
+    let wc2 = WNDCLASSW {
+        lpfnWndProc: Some(edit_popup_wndproc),
+        hInstance: hinst,
+        lpszClassName: edit_class,
+        hCursor: LoadCursorW(None, IDC_IBEAM)?,
+        ..Default::default()
+    };
+    let _ = RegisterClassW(&wc);
+    let _ = RegisterClassW(&wc2);
+
+    let cfg = Config::load();
+    let b = cfg.main_window;
+    let dpi = GetDpiForSystem().max(96) as f32;
+    let (x, y, lw, lh) = (
+        (b[0] * dpi / 96.0).round() as i32,
+        (b[1] * dpi / 96.0).round() as i32,
+        (b[2].max(992.0) * dpi / 96.0).round() as i32,
+        (b[3].max(670.0) * dpi / 96.0).round() as i32,
+    );
+    let hwnd = CreateWindowExW(
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW,
+        main_class,
+        w!("Mini Card"),
+        WS_OVERLAPPEDWINDOW,
+        x,
+        y,
+        lw,
+        lh,
+        None,
+        None,
+        Some(hinst),
+        None,
+    )?;
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        x,
+        y,
+        lw,
+        lh,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+    let mut cr = RECT::default();
+    let _ = GetClientRect(hwnd, &mut cr);
+    let (cw, ch) = (
+        (cr.right - cr.left).max(1) as u32,
+        (cr.bottom - cr.top).max(1) as u32,
+    );
+    let mut gfx = Gfx::new_scaled(hwnd, cw, ch, dpi, WIN_RADIUS, 1)?;
+    // 动效取证开关：MC_MAINUI_DUMP_SEQ=<目录> 时逐帧读回（只用于验收，默认关闭）。
+    if let Ok(dir) = std::env::var("MC_MAINUI_DUMP_SEQ") {
+        gfx.dump_seq = Some(std::path::PathBuf::from(dir));
+        gfx.dump_seq_left.set(60);
+    }
+    let te = TextEngine::from_system("Microsoft YaHei")?;
+    let state = MainState::from_config(&cfg);
+    let mut state = state;
+    if let Some(latest) = cfg.settings.pending_update.clone() {
+        state.update_checked = true;
+        state.update_has_new = true;
+        state.update_latest = latest;
+    }
+    let baseline = state.clone();
+    let me = Box::new(NativeMain {
+        gfx,
+        te,
+        hwnd,
+        anim: None,
+        dpi,
+        state,
+        baseline,
+        drag: None,
+        config: cfg.clone(),
+        preview: PreviewData::default(),
+        cover_key: String::new(),
+        wall_key: String::new(),
+        cover: None,
+        wallpaper: None,
+        last_data_hash: 0,
+        hits: HitTable::default(),
+        hover: None,
+        pressed: None,
+        edit: None,
+        edit_rect: D2D_RECT_F::default(),
+        field_text: String::new(),
+        last_bounds_save: Instant::now(),
+        frame_count: 0,
+    });
+    let ptr = Box::into_raw(me);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+    (*ptr).rebuild_preview();
+    let _ = SetTimer(Some(hwnd), 2, 1000, None);
+    crate::set_exact_window_icons(hwnd.0 as windows_sys::Win32::Foundation::HWND);
+    if cfg.main_maxed {
+        let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    let _ = SetForegroundWindow(hwnd);
+    let _ = (*ptr).paint();
+    log(&format!(
+        "client={cw}x{ch} dpi={dpi} bounds={b:?} maxed={}",
+        cfg.main_maxed
+    ));
+    Ok(hwnd)
+}
+
+fn ptr(hwnd: HWND) -> *mut NativeMain {
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NativeMain }
+}
+
+impl NativeMain {
+    fn paint(&mut self) -> windows::core::Result<()> {
+        let (page, nav) = if let Some(a) = &self.anim {
+            let t = a.t0.elapsed().as_secs_f32() / PAGE_ANIM_SECS;
+            if t >= 1.0 {
+                (1.0, a.to)
+            } else {
+                let e = ease_out(t);
+                (e, a.from + (a.to - a.from) * e)
+            }
+        } else {
+            (1.0, self.state.page.nav_index() as f32)
+        };
+        self.gfx.begin()?;
+        self.hits.clear();
+        desk::paint_body(
+            &self.gfx,
+            &self.te,
+            &self.state,
+            &self.preview,
+            &mut self.hits,
+            Anim { page, nav },
+        )?;
+        self.gfx.end()?;
+        self.frame_count += 1;
+        if self
+            .anim
+            .as_ref()
+            .is_some_and(|a| a.t0.elapsed().as_secs_f32() >= PAGE_ANIM_SECS)
+        {
+            self.anim = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), PAGE_TIMER);
+            }
+        }
+        Ok(())
+    }
+
+    /// 切页（带动画）；同页重复点击不重播。导航、卡片库「添加」、托盘切页都走这里。
+    fn go_page(&mut self, page: Page) {
+        if self.state.page == page {
+            return;
+        }
+        let from = self.state.page.nav_index() as f32;
+        self.state.page = page;
+        let to = page.nav_index() as f32;
+        self.anim = Some(PageAnim {
+            t0: Instant::now(),
+            from,
+            to,
+        });
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), PAGE_TIMER, 15, None);
+        }
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<u32> {
+        self.hits.hit_at(x, y)
+    }
+
+    fn clamp_settings_scroll(&mut self) {
+        let max = settings_scroll_max(self.gfx.h);
+        self.state.settings_scroll = self.state.settings_scroll.clamp(0.0, max);
+        let dmax = dock_scroll_max(self.gfx.h);
+        self.state.dock_scroll = self.state.dock_scroll.clamp(0.0, dmax);
+    }
+
+    fn snapshot() -> DataSnapshot {
+        let Some(app) = APP.get() else {
+            return DataSnapshot::default();
+        };
+        let Some(st) = app.try_state::<SharedSnap>() else {
+            return DataSnapshot::default();
+        };
+        st.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn weather_snap() -> Option<WeatherSnap> {
+        let app = APP.get()?;
+        let st = app.try_state::<crate::weather::SharedWeather>()?;
+        st.read().ok().and_then(|g| g.clone())
+    }
+
+    fn ensure_cover(&mut self, music: Option<&MusicSnap>) -> Option<Arc<Image>> {
+        let url = music.map(|m| m.cover.as_str()).filter(|s| !s.is_empty());
+        let Some(url) = url else {
+            self.cover_key.clear();
+            self.cover = None;
+            return None;
+        };
+        if url == self.cover_key {
+            return self.cover.clone();
+        }
+        let img = minicard_mainui::imgcache::load_data_url(url)?;
+        let arc = Arc::new(img);
+        self.cover_key = url.to_string();
+        self.cover = Some(arc.clone());
+        Some(arc)
+    }
+
+    fn ensure_wallpaper(&mut self) -> Option<Arc<Image>> {
+        let url = crate::wallpaper_data_url_cached()?;
+        if url == self.wall_key {
+            return self.wallpaper.clone();
+        }
+        let img = minicard_mainui::imgcache::load_data_url(&url)?;
+        // 主界面只把壁纸当背景纹理：降到 640 宽，避免每帧把 4K 位图拷进 D2D。
+        let img = downscale_image(&img, 640);
+        let arc = Arc::new(img);
+        self.wall_key = url;
+        self.wallpaper = Some(arc.clone());
+        Some(arc)
+    }
+
+    /// 全量重建：config / 壁纸 / 封面变了才走；1s tick 只更新动态字段。
+    fn rebuild_preview(&mut self) {
+        let snap = Self::snapshot();
+        let weather = Self::weather_snap();
+        let music = crate::media::music_state();
+        let cover = self.ensure_cover(music.as_ref());
+        let wallpaper = self.ensure_wallpaper();
+        self.preview = PreviewData::build(
+            &self.config,
+            &snap,
+            weather.as_ref(),
+            music.as_ref(),
+            cover,
+            wallpaper,
+            env!("CARGO_PKG_VERSION"),
+            Instant::now(),
+        );
+        for (i, item) in self.config.dock.items.iter().enumerate() {
+            if let Some(d) = self.preview.dock.get_mut(i) {
+                d.icon_path = crate::dock::ensure_icon(item);
+            }
+        }
+        self.state.cards_on_desk = self.preview.cards.len();
+        self.sync_selected();
+        self.last_data_hash = self.preview.dynamic_hash();
+    }
+
+    /// 把当前选中卡的字段搬到 MainState（右侧面板/命中写回都读它）。
+    fn sync_selected(&mut self) {
+        let n = self.preview.cards.len();
+        if n == 0 {
+            self.state.selected_card = 0;
+            self.state.show_on_desk = false;
+            self.preview.selected = 0;
+            return;
+        }
+        let idx = self.state.selected_card.min(n - 1);
+        self.state.selected_card = idx;
+        self.preview.select(idx);
+        if let Some(c) = self.preview.selected_card() {
+            let (pin, pos, refresh, id) = (c.pinned, c.pos, c.refresh_ms, c.id.clone());
+            self.state.selected_id = id;
+            self.state.show_on_desk = true;
+            self.state.pin = pin;
+            self.state.x = pos[0].round() as i32;
+            self.state.y = pos[1].round() as i32;
+            self.state.rate_secs = match refresh {
+                0..=1499 => 1,
+                1500..=3499 => 2,
+                _ => 5,
+            };
+        }
+    }
+
+    /// 切选中卡：同步右侧面板字段，不写盘。
+    fn select_card(&mut self, idx: usize) {
+        if self.preview.cards.is_empty() {
+            return;
+        }
+        self.state.selected_card = idx.min(self.preview.cards.len() - 1);
+        self.sync_selected();
+        // 选卡是 UI 操作：把卡片字段同步进 baseline，避免下一次点击把它当成「用户改了位置」回写。
+        self.baseline.selected_card = self.state.selected_card;
+        self.baseline.selected_id = self.state.selected_id.clone();
+        self.baseline.cards_on_desk = self.state.cards_on_desk;
+        self.baseline.show_on_desk = self.state.show_on_desk;
+        self.baseline.pin = self.state.pin;
+        self.baseline.rate_secs = self.state.rate_secs;
+        self.baseline.x = self.state.x;
+        self.baseline.y = self.state.y;
+        let _ = self.paint();
+    }
+
+    fn data_tick(&mut self, hwnd: HWND) {
+        let visible = unsafe { !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() };
+        if !visible {
+            return;
+        }
+        // 壁纸解码可能撞在 COM/WIC 尚未就绪的第一拍；失败后继续重试，直到拿到纹理。
+        if self.preview.wallpaper.is_none() {
+            if let Some(w) = self.ensure_wallpaper() {
+                self.preview.wallpaper = Some(w);
+                let _ = self.paint();
+            }
+        }
+        let snap = Self::snapshot();
+        let weather = Self::weather_snap();
+        let music = crate::media::music_state();
+        if let Some(m) = music.as_ref() {
+            if !m.cover.is_empty() && m.cover != self.cover_key {
+                self.cover = self.ensure_cover(Some(m));
+                self.preview.cover = self.cover.clone();
+            } else if m.cover.is_empty() && self.cover.is_some() {
+                self.cover = None;
+                self.cover_key.clear();
+                self.preview.cover = None;
+            }
+        }
+        self.preview.tick(&snap, weather.as_ref(), music.as_ref());
+        let h = self.preview.dynamic_hash();
+        if h != self.last_data_hash {
+            self.last_data_hash = h;
+            let _ = self.paint();
+        }
+    }
+
+    fn launch_dock(&self, idx: usize) {
+        let Some(d) = self.preview.dock.get(idx) else {
+            return;
+        };
+        let id = d.id.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = crate::dock_launch(id).await {
+                log(&format!("dock launch ERR {e}"));
+            }
+        });
+    }
+
+    fn add_dock_path(&mut self, text: &str) {
+        let path = text.trim();
+        if path.is_empty() {
+            return;
+        }
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.to_string());
+        let id = format!(
+            "dock-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let mut cfg = Config::load();
+        cfg.dock.items.push(minicard_core::config::DockItem {
+            id,
+            name,
+            path: path.to_string(),
+            args: String::new(),
+            icon: String::new(),
+            divider_before: false,
+        });
+        match cfg.save() {
+            Ok(()) => {
+                if let Some(app) = APP.get() {
+                    crate::dock_after_change(app, &cfg);
+                }
+                self.config = cfg;
+                self.rebuild_preview();
+                let _ = self.paint();
+            }
+            Err(e) => log(&format!("dock add ERR {e}")),
+        }
+    }
+
+    fn remove_dock_first(&mut self) {
+        if self.config.dock.items.is_empty() {
+            return;
+        }
+        let mut cfg = Config::load();
+        let removed = cfg.dock.items.remove(0);
+        match cfg.save() {
+            Ok(()) => {
+                if let Some(app) = APP.get() {
+                    crate::dock_after_change(app, &cfg);
+                }
+                self.config = cfg;
+                self.rebuild_preview();
+                log(&format!("dock remove {}", removed.name));
+                let _ = self.paint();
+            }
+            Err(e) => log(&format!("dock remove ERR {e}")),
+        }
+    }
+
+    fn move_dock_first(&mut self, up: bool) {
+        if self.config.dock.items.len() < 2 {
+            return;
+        }
+        let mut cfg = Config::load();
+        if up {
+            cfg.dock.items.swap(0, 1);
+        } else {
+            let first = cfg.dock.items.remove(0);
+            cfg.dock.items.push(first);
+        }
+        if cfg.save().is_ok() {
+            if let Some(app) = APP.get() {
+                crate::dock_after_change(app, &cfg);
+            }
+            self.config = cfg;
+            self.rebuild_preview();
+            let _ = self.paint();
+        }
+    }
+
+    fn toggle_kind(&mut self, kind: &CardKind) {
+        let mut cfg = Config::load();
+        let had = cfg.cards.iter().any(|c| &c.kind == kind);
+        if had {
+            cfg.cards.retain(|c| &c.kind != kind);
+        } else {
+            let n = cfg.cards.len() as f32;
+            let slug = format!("{kind:?}").to_lowercase();
+            let id = format!(
+                "{slug}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            );
+            let c = CardInstance {
+                id,
+                kind: kind.clone(),
+                enabled: true,
+                size: kind.default_size(),
+                pos: [80.0 + n * 26.0, 80.0 + n * 26.0],
+                refresh_ms: default_refresh(kind),
+                pinned: false,
+                show_gpu: true,
+                warn90: true,
+                todo: Vec::new(),
+            };
+            cfg.cards.push(c);
+        }
+        match cfg.save() {
+            Ok(()) => {
+                if let Some(app) = APP.get() {
+                    crate::sync_cards(app, &cfg);
+                }
+                self.config = cfg;
+                self.rebuild_preview();
+                self.baseline = self.state.clone();
+                let _ = self.paint();
+            }
+            Err(e) => log(&format!("toggle_kind ERR {e}")),
+        }
+    }
+
+    fn set_z_order(&mut self, mode: u8) {
+        self.state.z_desktop = mode == 0;
+        self.state.z_top = mode == 2;
+    }
+
+    fn commit_city(&mut self, city: Option<String>) {
+        let mut cfg = Config::load();
+        match city {
+            Some(c) if !c.trim().is_empty() && c != "自动检测" => {
+                cfg.settings.weather_city = c.trim().to_string();
+                self.state.city = c.trim().to_string();
+                self.state.city_input = self.state.city.clone();
+            }
+            _ => {
+                cfg.settings.weather_city.clear();
+                self.state.city = "自动检测".into();
+                self.state.city_input = "自动检测".into();
+            }
+        }
+        match cfg.save() {
+            Ok(()) => {
+                self.config = cfg;
+                self.baseline.city = self.state.city.clone();
+                self.refresh_weather_async();
+                let _ = self.paint();
+            }
+            Err(e) => log(&format!("commit_city ERR {e}")),
+        }
+    }
+
+    fn refresh_weather_async(&self) {
+        let Some(app) = APP.get() else { return };
+        let Some(shared) = app.try_state::<crate::weather::SharedWeather>() else {
+            return;
+        };
+        let shared = shared.inner().clone();
+        std::thread::spawn(move || {
+            let _ = minicard_core::weather::refresh_local(&shared);
+        });
+    }
+
+    fn city_search(&mut self) {
+        let q = self.state.city_input.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let Some(app) = APP.get().cloned() else { return };
+        log(&format!("city: 搜索 {q}…"));
+        std::thread::spawn(move || {
+            let places = minicard_core::weather::search(&q);
+            let Some(p) = places.first() else {
+                log(&format!("city: 未找到 {q}"));
+                return;
+            };
+            let mut cfg = Config::load();
+            cfg.settings.weather_city = p.city.clone();
+            let _ = cfg.save();
+            if let Some(shared) = app.try_state::<crate::weather::SharedWeather>() {
+                let shared = shared.inner().clone();
+                let _ = minicard_core::weather::refresh_local(&shared);
+            }
+            refresh();
+        });
+    }
+
+    fn city_auto(&mut self) {
+        self.commit_city(None);
+    }
+
+    fn record_hotkey(&mut self, vk: u32) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+        };
+        let state = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+            (GetKeyState(vk.0 as i32) as u16 & 0x8000) != 0
+        };
+        let ctrl = state(VK_CONTROL);
+        let alt = state(VK_MENU);
+        let shift = state(VK_SHIFT);
+        let key = match vk {
+            0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).map(|c| c.to_string()),
+            0x70..=0x87 => Some(format!("F{}", vk - 0x6F)),
+            _ => None,
+        };
+        let Some(key) = key else { return };
+        let mut combo = Vec::new();
+        if ctrl {
+            combo.push("Ctrl".to_string());
+        }
+        if alt {
+            combo.push("Alt".to_string());
+        }
+        if shift {
+            combo.push("Shift".to_string());
+        }
+        combo.push(key);
+        let combo = combo.join("+");
+        self.state.hotkey = true;
+        self.state.hotkey_recording = false;
+        if let Some(app) = APP.get() {
+            match crate::hotkey_set(app.clone(), combo.clone()) {
+                Ok(()) => log(&format!("hotkey: {combo}")),
+                Err(e) => log(&format!("hotkey ERR {e}")),
+            }
+        }
+        self.baseline.hotkey = true;
+        let _ = self.paint();
+    }
+
+    fn save_state(&mut self) {
+        // 页面/悬停/滚动等 UI 字段不落盘；没有真正变更时连 Config::load 都不做。
+        if !self.state.persisted_diff(&self.baseline) {
+            return;
+        }
+        let mut cfg = Config::load();
+        self.state.apply_diff_to_config(&self.baseline, &mut cfg);
+        let dock_changed = self.state.dock_enabled != self.baseline.dock_enabled
+            || self.state.dock_pin != self.baseline.dock_pin
+            || self.state.dock_layer_top != self.baseline.dock_layer_top
+            || self.state.dock_hide_icons != self.baseline.dock_hide_icons
+            || self.state.dock_notify != self.baseline.dock_notify
+            || self.state.dock_size != self.baseline.dock_size
+            || self.state.dock_mag != self.baseline.dock_mag;
+        let card_changed = self.state.show_on_desk != self.baseline.show_on_desk
+            || self.state.pin != self.baseline.pin
+            || self.state.x != self.baseline.x
+            || self.state.y != self.baseline.y
+            || self.state.rate_secs != self.baseline.rate_secs
+            || self.state.gap != self.baseline.gap;
+        let style_changed = self.state.accent != self.baseline.accent
+            || self.state.glass_thickness != self.baseline.glass_thickness
+            || self.state.glass_blur != self.baseline.glass_blur
+            || self.state.theme_dark != self.baseline.theme_dark
+            || self.state.z_desktop != self.baseline.z_desktop
+            || self.state.z_top != self.baseline.z_top
+            || self.state.notify != self.baseline.notify
+            || self.state.notify_body != self.baseline.notify_body
+            || self.state.notify_per_app != self.baseline.notify_per_app;
+        match cfg.save() {
+            Ok(()) => {
+                self.config = cfg;
+                self.rebuild_preview();
+                self.baseline = self.state.clone();
+                if let Some(app) = APP.get() {
+                    if dock_changed {
+                        crate::sync_dock(app, &self.config);
+                    }
+                    if card_changed {
+                        crate::sync_cards(app, &self.config);
+                    }
+                    if style_changed {
+                        crate::restart_native_cards_style(app, &self.config);
+                    }
+                }
+            }
+            Err(e) => log(&format!("save_state ERR {e}")),
+        }
+    }
+
+    fn save_bounds(&mut self) {
+        if self.last_bounds_save.elapsed().as_millis() < 250 {
+            return;
+        }
+        self.last_bounds_save = Instant::now();
+        let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                return;
+            }
+            let maxed = IsZoomed(hwnd).as_bool();
+            let mut cfg = Config::load();
+            cfg.main_maxed = maxed;
+            if !maxed {
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut wr);
+                let s = self.dpi / 96.0;
+                cfg.main_window = [
+                    (wr.left as f32 / s).round(),
+                    (wr.top as f32 / s).round(),
+                    ((wr.right - wr.left) as f32 / s).round(),
+                    ((wr.bottom - wr.top) as f32 / s).round(),
+                ];
+            }
+            let _ = cfg.save();
+        }
+    }
+
+    fn open_edit(&mut self, target: u32, initial: &str, rect: D2D_RECT_F) {
+        if self.edit.is_some() {
+            return;
+        }
+        let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+        self.field_text = initial.to_string();
+        self.edit_rect = rect;
+        unsafe {
+            let hinst: HINSTANCE = match GetModuleHandleW(None) {
+                Ok(h) => h.into(),
+                Err(_) => return,
+            };
+            let mut tl = POINT {
+                x: rect.left.round() as i32,
+                y: rect.top.round() as i32,
+            };
+            let _ = ClientToScreen(hwnd, &mut tl);
+            let (x, y) = (tl.x + 1, tl.y + 1);
+            let (w, h) = (
+                (rect.right - rect.left).round() as i32 - 2,
+                (rect.bottom - rect.top).round() as i32 - 2,
+            );
+            let popup = match CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("MiniCardNativeMainEdit"),
+                w!(""),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                Some(hwnd),
+                None,
+                Some(hinst),
+                None,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    log(&format!("EDIT popup ERR {e:?}"));
+                    return;
+                }
+            };
+            let edit = match CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
+                    | WINDOW_STYLE(ES_LEFT as u32),
+                0,
+                0,
+                w,
+                h,
+                Some(popup),
+                None,
+                Some(hinst),
+                None,
+            ) {
+                Ok(e) => e,
+                Err(e) => {
+                    log(&format!("EDIT child ERR {e:?}"));
+                    let _ = DestroyWindow(popup);
+                    return;
+                }
+            };
+            let font = CreateFontW(
+                -((13.5 * self.dpi / 96.0).round() as i32),
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
+                w!("Microsoft YaHei"),
+            );
+            let brush = CreateSolidBrush(COLORREF(0x00FF_FFFF));
+            let _ = SendMessageW(
+                edit,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            if !initial.is_empty() {
+                let wide: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = SetWindowTextW(edit, PCWSTR(wide.as_ptr()));
+            }
+            let _ = SendMessageW(
+                edit,
+                EM_SETMARGINS,
+                Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)),
+                Some(LPARAM(0x0008_0008)),
+            );
+            let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            let _ = SetWindowLongPtrW(popup, GWLP_USERDATA, self as *mut NativeMain as isize);
+            let _ = SetWindowSubclass(
+                edit,
+                Some(edit_subclass),
+                1,
+                self as *mut NativeMain as usize,
+            );
+            let _ = SetWindowRgn(
+                popup,
+                Some(CreateRoundRectRgn(0, 0, w + 1, h + 1, 7, 7)),
+                true,
+            );
+            self.edit = Some(EditCtx {
+                popup,
+                edit,
+                font,
+                brush,
+                target,
+            });
+            let _ = ShowWindow(popup, SW_SHOW);
+            let _ = SetForegroundWindow(popup);
+            let _ = SetFocus(Some(edit));
+            let ime = ImmGetContext(edit);
+            log(&format!(
+                "EDIT open target={target} popup={popup:?} edit={edit:?} rect=({x},{y},{w},{h}) ime_open={}",
+                ImmGetOpenStatus(ime).as_bool()
+            ));
+        }
+        let _ = self.paint();
+    }
+
+    fn close_edit(&mut self, commit: bool) {
+        let Some(e) = self.edit.take() else { return };
+        if commit {
+            let n = unsafe { GetWindowTextLengthW(e.edit) };
+            let mut buf = vec![0u16; n as usize + 1];
+            unsafe {
+                let _ = GetWindowTextW(e.edit, &mut buf);
+            }
+            let text = String::from_utf16_lossy(&buf[..n as usize]);
+            match e.target {
+                library::ID_SEARCH => {
+                    if !text.is_empty() {
+                        self.state.search_query = text;
+                    }
+                }
+                settings::ID_CITY_INPUT => {
+                    if !text.is_empty() {
+                        self.state.city_input = text.clone();
+                        self.state.city = text;
+                    }
+                }
+                dock::ID_DOCK_ADD => {
+                    self.add_dock_path(&text);
+                }
+                desk::ID_X => {
+                    if let Ok(v) = text.trim().parse::<i32>() {
+                        self.state.x = v;
+                    }
+                }
+                desk::ID_Y => {
+                    if let Ok(v) = text.trim().parse::<i32>() {
+                        self.state.y = v;
+                    }
+                }
+                desk::ID_GAP => {
+                    if let Ok(v) = text.trim().parse::<i32>() {
+                        self.state.gap = v.clamp(0, 100);
+                    }
+                }
+                _ => {}
+            }
+            self.save_state();
+            if e.target == settings::ID_CITY_INPUT {
+                self.refresh_weather_async();
+            }
+        }
+        unsafe {
+            let _ = DestroyWindow(e.popup);
+            let _ = DeleteObject(e.font.into());
+            let _ = DeleteObject(e.brush.into());
+        }
+        let _ = self.paint();
+    }
+
+    fn reposition_edit(&self) {
+        let Some(e) = &self.edit else { return };
+        let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                return;
+            }
+            let mut tl = POINT {
+                x: self.edit_rect.left.round() as i32,
+                y: self.edit_rect.top.round() as i32,
+            };
+            let _ = ClientToScreen(hwnd, &mut tl);
+            let (w, h) = (
+                (self.edit_rect.right - self.edit_rect.left).round() as i32 - 2,
+                (self.edit_rect.bottom - self.edit_rect.top).round() as i32 - 2,
+            );
+            let _ = SetWindowPos(
+                e.popup,
+                None,
+                tl.x + 1,
+                tl.y + 1,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn drag_for(&self, id: u32, x: f32) -> Option<Drag> {
+        let l = Layout::new(self.gfx.w, self.gfx.h);
+        let (kind, tx, tw) = match id {
+            desk::ID_X | desk::ID_Y | desk::ID_GAP => {
+                let tx = l.desk_rx() + 155.0;
+                let tw = l.desk_rw() - 172.0;
+                if x < tx - 6.0 {
+                    return None; // 数字框：交给 EDIT
+                }
+                let kind = match id {
+                    desk::ID_X => DragKind::DeskX,
+                    desk::ID_Y => DragKind::DeskY,
+                    _ => DragKind::Gap,
+                };
+                (kind, tx, tw)
+            }
+            appearance::ID_THICKNESS => {
+                let tx = l.inner_x();
+                let tw = (l.panel_w() - 264.0).max(180.0);
+                (DragKind::Thickness, tx, tw)
+            }
+            appearance::ID_BLUR => {
+                let tx = l.inner_x();
+                let tw = l.panel_w() - 24.0;
+                (DragKind::Blur, tx, tw)
+            }
+            dock::ID_SIZE => {
+                let tx = l.dock_right_x() + 24.0;
+                let tw = l.dock_right_w() - 40.0;
+                if x < tx - 6.0 || x > tx + tw + 6.0 {
+                    return None;
+                }
+                (DragKind::DockSize, tx, tw)
+            }
+            dock::ID_MAG => {
+                let tx = l.dock_right_x() + 24.0;
+                let tw = l.dock_right_w() - 40.0;
+                if x < tx - 6.0 || x > tx + tw + 6.0 {
+                    return None;
+                }
+                (DragKind::DockMag, tx, tw)
+            }
+            _ => return None,
+        };
+        Some(Drag {
+            kind,
+            track_x: tx,
+            track_w: tw.max(1.0),
+        })
+    }
+
+    fn begin_drag(&mut self, id: u32, x: f32) -> bool {
+        let Some(d) = self.drag_for(id, x) else {
+            return false;
+        };
+        self.drag = Some(d);
+        self.apply_drag(x);
+        true
+    }
+
+    fn apply_drag(&mut self, x: f32) {
+        let Some(d) = self.drag else { return };
+        let t = ((x - d.track_x) / d.track_w).clamp(0.0, 1.0);
+        match d.kind {
+            DragKind::DeskX => self.state.x = (t * 1920.0).round() as i32,
+            DragKind::DeskY => self.state.y = (t * 1080.0).round() as i32,
+            DragKind::Gap => self.state.gap = (t * 40.0).round() as i32,
+            DragKind::Thickness => self.state.glass_thickness = (t * 100.0).round() as u32,
+            DragKind::Blur => self.state.glass_blur = (t * 100.0).round() as u32,
+            DragKind::DockSize => {
+                let vals = [32u32, 40, 48, 56];
+                self.state.dock_size = vals[((t * 3.0).round() as usize).min(3)];
+            }
+            DragKind::DockMag => self.state.dock_mag = (t * 100.0).round() as u32,
+        }
+        let _ = self.paint();
+    }
+
+    fn end_drag(&mut self) {
+        if self.drag.take().is_some() {
+            self.save_state();
+            let _ = self.paint();
+        }
+    }
+
+    fn handle_hit(&mut self, id: u32) {
+        let l = Layout::new(self.gfx.w, self.gfx.h);
+        match id {
+            x if (desk::ID_NAV0..=desk::ID_NAV0 + 4).contains(&x) => {
+                let page = match x - desk::ID_NAV0 {
+                    0 => Page::Desk,
+                    1 => Page::Lib,
+                    2 => Page::Dock,
+                    3 => Page::Appearance,
+                    _ => Page::Settings,
+                };
+                self.go_page(page);
+                if page == Page::Settings {
+                    self.clamp_settings_scroll();
+                }
+            }
+            desk::ID_TB_MIN => unsafe {
+                let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            },
+            desk::ID_TB_MAX => unsafe {
+                let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+                let _ = ShowWindow(
+                    hwnd,
+                    if IsZoomed(hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    },
+                );
+            },
+            desk::ID_TB_CLOSE => unsafe {
+                let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            x if (desk::ID_CHIP0..=desk::ID_CHIP0 + 8).contains(&x) => {
+                self.select_card((x - desk::ID_CHIP0) as usize);
+                return;
+            }
+            desk::ID_SHOW => self.state.show_on_desk = !self.state.show_on_desk,
+            desk::ID_PIN => self.state.pin = !self.state.pin,
+            desk::ID_CARD | desk::ID_LOCATE => {
+                if let Some(card) = self.preview.selected_card() {
+                    let id = card.id.clone();
+                    if let Some(app) = APP.get() {
+                        let ok = crate::card_locate(app.clone(), id);
+                        log(&format!("locate {ok}"));
+                    }
+                }
+            }
+            desk::ID_X => {
+                let initial = self.state.x.to_string();
+                let x = l.desk_rx() + 62.0;
+                let rect = D2D_RECT_F {
+                    left: x,
+                    top: 498.3,
+                    right: x + 82.0,
+                    bottom: 528.3,
+                };
+                self.open_edit(desk::ID_X, &initial, rect);
+                return;
+            }
+            desk::ID_Y => {
+                let initial = self.state.y.to_string();
+                let x = l.desk_rx() + 62.0;
+                let rect = D2D_RECT_F {
+                    left: x,
+                    top: 536.3,
+                    right: x + 82.0,
+                    bottom: 566.3,
+                };
+                self.open_edit(desk::ID_Y, &initial, rect);
+                return;
+            }
+            desk::ID_GAP => {
+                let initial = self.state.gap.to_string();
+                let x = l.desk_rx() + 62.0;
+                let rect = D2D_RECT_F {
+                    left: x,
+                    top: 574.3,
+                    right: x + 82.0,
+                    bottom: 604.3,
+                };
+                self.open_edit(desk::ID_GAP, &initial, rect);
+                return;
+            }
+            x if (desk::ID_RATE0..=desk::ID_RATE0 + 2).contains(&x) => {
+                self.state.rate_secs = (x - desk::ID_RATE0 + 1) as u32;
+            }
+            desk::ID_ADD => self.go_page(Page::Lib),
+            library::ID_SEARCH => {
+                let initial = self.state.search_query.clone();
+                let x = l.search_x();
+                let rect = D2D_RECT_F {
+                    left: x,
+                    top: 39.9,
+                    right: x + 190.0,
+                    bottom: 71.9,
+                };
+                self.open_edit(library::ID_SEARCH, &initial, rect);
+                return;
+            }
+            x if (library::ID_TILE0..=library::ID_TILE0 + 8).contains(&x) => {
+                log(&format!("tile {}", x - library::ID_TILE0));
+            }
+            x if (library::ID_REMOVE0..=library::ID_REMOVE0 + 8).contains(&x) => {
+                if let Some(kind) = library::kind_at((x - library::ID_REMOVE0) as usize) {
+                    self.toggle_kind(&kind);
+                    return;
+                }
+            }
+            dock::ID_DOCK_ADD => {
+                let add_x = l.dock_add_btn_x();
+                let rect = D2D_RECT_F {
+                    left: add_x,
+                    top: 38.9,
+                    right: add_x + 109.0,
+                    bottom: 70.9,
+                };
+                self.open_edit(dock::ID_DOCK_ADD, "", rect);
+                return;
+            }
+            x if (dock::ID_ICON0..dock::ID_ICON0 + 12).contains(&x) => {
+                self.launch_dock((x - dock::ID_ICON0) as usize);
+                return;
+            }
+            dock::ID_ROW_REMOVE => {
+                self.remove_dock_first();
+                return;
+            }
+            dock::ID_ROW_UP | dock::ID_ROW_DOWN => {
+                self.move_dock_first(dock::ID_ROW_UP == id);
+                return;
+            }
+            dock::ID_ROW_MORE => {
+                log("dock: 更多菜单（S2 接）");
+            }
+            dock::ID_ENABLE => self.state.dock_enabled = !self.state.dock_enabled,
+            dock::ID_PIN => self.state.dock_pin = !self.state.dock_pin,
+            dock::ID_LAYER_TOP => self.state.dock_layer_top = true,
+            dock::ID_LAYER_DESK => self.state.dock_layer_top = false,
+            dock::ID_HIDE_ICONS => {
+                self.state.dock_hide_icons = !self.state.dock_hide_icons;
+                let _ = crate::dock::set_desktop_icons(self.state.dock_hide_icons);
+            }
+            dock::ID_NOTIFY => self.state.dock_notify = !self.state.dock_notify,
+            appearance::ID_THEME_LIGHT => self.state.theme_dark = false,
+            appearance::ID_THEME_DARK => self.state.theme_dark = true,
+            x if (appearance::ID_SW0..=appearance::ID_SW0 + 8).contains(&x) => {
+                self.state.accent = appearance::swatch(x - appearance::ID_SW0);
+            }
+            appearance::ID_RESET_ACCENT => self.state.accent = [241, 151, 194],
+            appearance::ID_RESET_GLASS => {
+                self.state.glass_thickness = 45;
+                self.state.glass_blur = 5;
+            }
+            settings::ID_AUTOSTART => {
+                self.state.autostart = !self.state.autostart;
+                if let Err(e) = crate::autostart_set(self.state.autostart) {
+                    log(&format!("autostart ERR {e}"));
+                }
+            }
+            settings::ID_CLOSE_TRAY => self.state.close_to_tray = true,
+            settings::ID_CLOSE_QUIT => self.state.close_to_tray = false,
+            settings::ID_Z_DESKTOP => self.set_z_order(0),
+            settings::ID_Z_NORMAL => self.set_z_order(1),
+            settings::ID_Z_TOP => self.set_z_order(2),
+            settings::ID_NOTIFY => self.state.notify = !self.state.notify,
+            settings::ID_NOTIFY_BODY => self.state.notify_body = !self.state.notify_body,
+            x if (settings::ID_PERAPP1..=settings::ID_PERAPP3).contains(&x) => {
+                self.state.notify_per_app = x - settings::ID_PERAPP1 + 1;
+            }
+            settings::ID_HOTKEY => {
+                self.state.hotkey = !self.state.hotkey;
+                if let Some(app) = APP.get() {
+                    if let Err(e) = crate::hotkey_enable(app.clone(), self.state.hotkey) {
+                        log(&format!("hotkey switch ERR {e}"));
+                    }
+                }
+            }
+            settings::ID_CITY_INPUT => {
+                let initial = self.state.city_input.clone();
+                let l = Layout::new(self.gfx.w, self.gfx.h);
+                let y = 547.0 - self.state.settings_scroll;
+                let rect = D2D_RECT_F {
+                    left: l.right() - 348.0,
+                    top: y,
+                    right: l.right() - 188.0,
+                    bottom: y + 32.0,
+                };
+                self.open_edit(settings::ID_CITY_INPUT, &initial, rect);
+                return;
+            }
+            settings::ID_CITY_SEARCH => {
+                self.city_search();
+                return;
+            }
+            settings::ID_CITY_AUTO => {
+                self.city_auto();
+                return;
+            }
+            settings::ID_HOTKEY_RESET => {
+                self.state.hotkey = true;
+                self.state.hotkey_recording = true;
+                unsafe {
+                    let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+                    let _ = SetFocus(Some(hwnd));
+                }
+                log("hotkey: 等待组合键");
+            }
+            settings::ID_UPDATE_AUTO => self.state.update_auto = !self.state.update_auto,
+            settings::ID_UPDATE_CHECK => {
+                begin_update_check();
+                return;
+            }
+            settings::ID_UPDATE_INSTALL => {
+                begin_update_install();
+                return;
+            }
+            _ => return,
+        }
+        self.save_state();
+        let _ = self.paint();
+    }
+}
+
+unsafe extern "system" fn edit_popup_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+unsafe extern "system" fn edit_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_KEYDOWN {
+        let vk = wp.0 as u32;
+        if vk == VK_ESCAPE.0 as u32 || vk == VK_RETURN.0 as u32 {
+            if let Ok(parent) = GetParent(hwnd) {
+                if let Ok(main) = GetParent(parent) {
+                    let commit = if vk == VK_ESCAPE.0 as u32 { 0 } else { 1 };
+                    let _ = PostMessageW(Some(main), WM_APP_CLOSE_EDIT, WPARAM(0), LPARAM(commit));
+                }
+            }
+            return LRESULT(0);
+        }
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let p = ptr(hwnd);
+    match msg {
+        WM_NCCALCSIZE => {
+            if wp.0 != 0 {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_NCHITTEST => {
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let edge = (4.0 * dpi / 96.0).round() as i32;
+            if pt.x < wr.left + edge {
+                return LRESULT(HTLEFT as isize);
+            }
+            if pt.x >= wr.right - edge {
+                return LRESULT(HTRIGHT as isize);
+            }
+            if pt.y < wr.top + edge {
+                return LRESULT(HTTOP as isize);
+            }
+            if pt.y >= wr.bottom - edge {
+                return LRESULT(HTBOTTOM as isize);
+            }
+            let top = wr.top + (TOP_H * dpi / 96.0).round() as i32;
+            if pt.y < top && pt.x < wr.right - (144.0 * dpi / 96.0).round() as i32 {
+                return LRESULT(HTCAPTION as isize);
+            }
+            LRESULT(HTCLIENT as isize)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lp.0 as *mut MINMAXINFO);
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            // 五页当前按 992×670 设计；低于这个尺寸不重排，直接不给缩，
+            // 免得把右侧开关/滑杆裁到窗外。860×600 的紧凑档留给 S1。
+            mmi.ptMinTrackSize.x = (992.0 * dpi / 96.0).round() as i32;
+            mmi.ptMinTrackSize.y = (670.0 * dpi / 96.0).round() as i32;
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            if !p.is_null() {
+                let _ = (*p).paint();
+            }
+            let _ = ValidateRect(Some(hwnd), None);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            if !p.is_null() && !IsIconic(hwnd).as_bool() {
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                let mut cr = RECT::default();
+                let _ = GetClientRect(hwnd, &mut cr);
+                let (w, h) = (
+                    (cr.right - cr.left).max(1) as u32,
+                    (cr.bottom - cr.top).max(1) as u32,
+                );
+                let nm = &mut *p;
+                if nm.gfx.resize(w, h, dpi).is_ok() {
+                    nm.dpi = dpi;
+                    nm.clamp_settings_scroll();
+                    let _ = nm.paint();
+                }
+                nm.save_bounds();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if !p.is_null() {
+                if wp.0 == PAGE_TIMER {
+                    let _ = (*p).paint();
+                } else if wp.0 == 2 {
+                    (*p).data_tick(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            if !p.is_null() {
+                (*p).save_bounds();
+            }
+            LRESULT(0)
+        }
+        WM_MOVE => {
+            if !p.is_null() {
+                let nm = &mut *p;
+                nm.reposition_edit();
+                if !IsIconic(hwnd).as_bool() {
+                    nm.save_bounds();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if !p.is_null() {
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                let mut cr = RECT::default();
+                let _ = GetClientRect(hwnd, &mut cr);
+                let nm = &mut *p;
+                let _ = nm.gfx.resize(
+                    (cr.right - cr.left).max(1) as u32,
+                    (cr.bottom - cr.top).max(1) as u32,
+                    dpi,
+                );
+                nm.dpi = dpi;
+                let _ = nm.paint();
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if !p.is_null() && (wp.0 & 0xffff) == WA_INACTIVE as usize {
+                let nm = &mut *p;
+                if nm.edit.is_some() {
+                    nm.close_edit(true);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_LBUTTONDOWN => {
+            if !p.is_null() {
+                let nm = &mut *p;
+                if nm.edit.is_some() {
+                    nm.close_edit(true);
+                }
+                let dpi = nm.dpi;
+                let x = (lp.0 & 0xffff) as i16 as f32 * 96.0 / dpi;
+                let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 * 96.0 / dpi;
+                nm.pressed = nm.hit_at(x, y);
+                if let Some(id) = nm.pressed {
+                    if !nm.begin_drag(id, x) {
+                        nm.handle_hit(id);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if !p.is_null() {
+                let nm = &mut *p;
+                nm.pressed = None;
+                nm.end_drag();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if !p.is_null() {
+                let nm = &mut *p;
+                let delta = ((wp.0 >> 16) as i16) as f32;
+                if nm.state.page == Page::Settings {
+                    let max = settings_scroll_max(nm.gfx.h);
+                    nm.state.settings_scroll =
+                        (nm.state.settings_scroll - delta / 120.0 * 40.0).clamp(0.0, max);
+                    let _ = nm.paint();
+                } else if nm.state.page == Page::Dock {
+                    let max = dock_scroll_max(nm.gfx.h);
+                    nm.state.dock_scroll =
+                        (nm.state.dock_scroll - delta / 120.0 * 40.0).clamp(0.0, max);
+                    let _ = nm.paint();
+                } else if nm.state.page == Page::Desk && !nm.preview.cards.is_empty() {
+                    let n = nm.preview.cards.len();
+                    let cur = nm.state.selected_card.min(n - 1);
+                    let next = if delta > 0.0 {
+                        (cur + n - 1) % n
+                    } else {
+                        (cur + 1) % n
+                    };
+                    nm.select_card(next);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !p.is_null() {
+                let nm = &mut *p;
+                let dpi = nm.dpi;
+                let x = (lp.0 & 0xffff) as i16 as f32 * 96.0 / dpi;
+                let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 * 96.0 / dpi;
+                if nm.drag.is_some() {
+                    nm.apply_drag(x);
+                    return LRESULT(0);
+                }
+                let id = nm.hit_at(x, y);
+                if id != nm.hover {
+                    nm.hover = id;
+                    nm.state.hover = id;
+                    let _ = nm.paint();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if !p.is_null() {
+                let nm = &*p;
+                let id = nm.hover;
+                let hand = id.is_some_and(|v| {
+                    (desk::ID_NAV0..=desk::ID_NAV0 + 4).contains(&v)
+                        || (desk::ID_TB_MIN..=desk::ID_TB_CLOSE).contains(&v)
+                        || (library::ID_TILE0..=library::ID_TILE0 + 8).contains(&v)
+                        || (library::ID_REMOVE0..=library::ID_REMOVE0 + 8).contains(&v)
+                        || v == dock::ID_ENABLE
+                        || v == appearance::ID_THEME_LIGHT
+                });
+                let cursor =
+                    if id == Some(library::ID_SEARCH) || id == Some(settings::ID_CITY_INPUT) {
+                        LoadCursorW(None, IDC_IBEAM)
+                    } else if hand {
+                        LoadCursorW(None, IDC_HAND)
+                    } else {
+                        LoadCursorW(None, IDC_ARROW)
+                    };
+                if let Ok(c) = cursor {
+                    let _ = SetCursor(Some(c));
+                }
+            }
+            LRESULT(1)
+        }
+        WM_KEYDOWN => {
+            if !p.is_null() {
+                let nm = &mut *p;
+                if nm.state.hotkey_recording {
+                    nm.record_hotkey(wp.0 as u32);
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_APP_SHOW => {
+            let _ = ShowWindow(
+                hwnd,
+                if IsIconic(hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            let _ = SetForegroundWindow(hwnd);
+            if !p.is_null() {
+                let _ = (*p).paint();
+            }
+            LRESULT(0)
+        }
+        WM_APP_HIDE => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_APP_PAGE => {
+            if !p.is_null() {
+                let page = match wp.0 {
+                    0 => Page::Desk,
+                    1 => Page::Lib,
+                    2 => Page::Dock,
+                    3 => Page::Appearance,
+                    _ => Page::Settings,
+                };
+                (*p).go_page(page);
+                if page == Page::Settings || page == Page::Dock {
+                    (*p).clamp_settings_scroll();
+                }
+                let _ = (*p).paint();
+            }
+            LRESULT(0)
+        }
+        WM_APP_REFRESH => {
+            if !p.is_null() {
+                let nm = &mut *p;
+                let old = nm.state.page;
+                let scroll = nm.state.settings_scroll;
+                let dock_scroll = nm.state.dock_scroll;
+                let sel_id = nm.preview.selected_card().map(|c| c.id.clone());
+                let cfg = Config::load();
+                nm.config = cfg.clone();
+                nm.state = MainState::from_config(&cfg);
+                nm.state.page = old;
+                nm.state.settings_scroll = scroll;
+                nm.state.dock_scroll = dock_scroll;
+                nm.clamp_settings_scroll();
+                nm.rebuild_preview();
+                if let Some(id) = sel_id {
+                    if let Some(idx) = nm.preview.cards.iter().position(|c| c.id == id) {
+                        nm.state.selected_card = idx;
+                        nm.sync_selected();
+                    }
+                }
+                nm.baseline = nm.state.clone();
+                let _ = nm.paint();
+            }
+            LRESULT(0)
+        }
+        WM_APP_SAVE => {
+            if !p.is_null() {
+                (*p).save_state();
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE => {
+            if !p.is_null() {
+                let u = UPDATE.lock().unwrap().clone().unwrap_or_default();
+                let nm = &mut *p;
+                nm.state.update_checking = u.checking;
+                nm.state.update_checked = u.checked;
+                nm.state.update_has_new = u.has_new;
+                nm.state.update_can_update = u.can_update;
+                nm.state.update_latest = u.latest;
+                nm.state.update_error = u.error;
+                nm.state.update_progress = u.progress;
+                nm.state.update_phase = u.phase;
+                let _ = nm.paint();
+            }
+            LRESULT(0)
+        }
+        WM_APP_CLOSE_EDIT => {
+            if !p.is_null() {
+                (*p).close_edit(lp.0 != 0);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if !p.is_null() {
+                (*p).save_bounds();
+            }
+            if Config::load().settings.close_to_tray {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else if let Some(app) = APP.get() {
+                app.exit(0);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), 2);
+            if !p.is_null() {
+                let _ = Box::from_raw(p);
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            HWND_MAIN.store(0, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}

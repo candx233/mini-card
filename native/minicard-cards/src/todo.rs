@@ -172,7 +172,24 @@ pub fn animating(items: &[Item], now: Instant) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &Palette,
+    t: &Tokens,
+    items: &[Item],
+    now: Instant,
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
+) -> Result<()> {
+    g.begin()?;
+    paint_body(g, te, pal, t, items, now, glass)?;
+    g.end()
+}
+
+/// 只画内容，假设帧已经 begin。主界面预览用。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_body(
     g: &Gfx,
     te: &TextEngine,
     pal: &Palette,
@@ -186,7 +203,6 @@ pub fn paint(
     let placed = layout(&tree, (t.w, t.h), &mut m);
 
     unsafe {
-        g.begin()?;
         g.push_clip()?;
         if let Some((bmp, rect)) = glass {
             g.d2d.DrawBitmap(
@@ -227,7 +243,6 @@ pub fn paint(
         )?;
         paint_tree(g, te, pal, t, items, &placed, now, 0.0)?;
         g.pop_clip();
-        g.end()?;
         Ok(())
     }
 }

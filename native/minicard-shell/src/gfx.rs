@@ -21,12 +21,13 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
 /// 文字栅格化的钩子类型：把一组 `IDWriteRenderingParams` 套到设备上下文上。
@@ -89,7 +90,7 @@ pub struct Gfx {
     ctx11: ID3D11DeviceContext,
     pub brush: ID2D1SolidColorBrush,
     pub swap: IDXGISwapChain1,
-    target: ID2D1Bitmap1,
+    target: Option<ID2D1Bitmap1>,
     _comp: IDCompositionDevice,
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
@@ -98,6 +99,8 @@ pub struct Gfx {
     layers: std::cell::RefCell<Vec<ID2D1Layer>>,
     depth: std::cell::Cell<usize>,
     clip: ID2D1Geometry,
+    /// 整窗圆角（DIP），resize 时重建 clip 几何要用
+    radius: f32,
     pub w: f32, // DIPs
     pub h: f32,
     pub dpi: f32,
@@ -204,7 +207,8 @@ impl Gfx {
                 colorContext: Default::default(),
             };
             let target = d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
-            d2d.SetTarget(&target);
+            let target_image: ID2D1Image = target.cast()?;
+            d2d.SetTarget(Some(&target_image));
 
             let comp: IDCompositionDevice = DCompositionCreateDevice2(&dxgi_dev)?;
             let comp_target = comp.CreateTargetForHwnd(hwnd, true)?;
@@ -240,13 +244,14 @@ impl Gfx {
                 factory,
                 brush,
                 swap,
-                target,
+                target: Some(target),
                 _comp: comp,
                 _target: comp_target,
                 _visual: visual,
                 layers: std::cell::RefCell::new(vec![first_layer]),
                 depth: std::cell::Cell::new(0),
                 clip,
+                radius: radius_dip,
                 w,
                 h,
                 dpi,
@@ -262,6 +267,53 @@ impl Gfx {
                 t_present: std::cell::Cell::new(0.0),
             })
         }
+    }
+
+    /// 主窗可缩放：只重建 swapchain buffer + D2D target，**不重建 DComp target/visual**。
+    /// 重造整个 `Gfx` 会撞 `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`（P0 S2 实测），
+    /// 所以主窗 resize 必须走这里。
+    pub fn resize(&mut self, w_px: u32, h_px: u32, dpi: f32) -> Result<()> {
+        unsafe {
+            // 先释放 D2D 对 back buffer 的引用，否则 ResizeBuffers 会失败
+            self.d2d.SetTarget(None);
+            self.target = None;
+            let sw = (w_px * self.scale as u32).max(1);
+            let sh = (h_px * self.scale as u32).max(1);
+            self.swap
+                .ResizeBuffers(0, sw, sh, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            let surface: IDXGISurface = self.swap.GetBuffer(0)?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: Default::default(),
+            };
+            let target = self.d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+            self.d2d.SetDpi(dpi, dpi);
+            let target_image: ID2D1Image = target.cast()?;
+            self.d2d.SetTarget(Some(&target_image));
+            self.target = Some(target);
+            self.dpi = dpi;
+            self.w = w_px as f32 * 96.0 / dpi;
+            self.h = h_px as f32 * 96.0 / dpi;
+            let geo = self.factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: self.w,
+                    bottom: self.h,
+                },
+                radiusX: self.radius,
+                radiusY: self.radius,
+            })?;
+            self.clip = geo.cast()?;
+            apply_text_raster(&self.d2d, self.scale as u32);
+        }
+        Ok(())
     }
 
     pub fn begin(&self) -> Result<()> {
@@ -518,7 +570,7 @@ impl Gfx {
 
     #[allow(dead_code)]
     pub fn target_bitmap(&self) -> &ID2D1Bitmap1 {
-        &self.target
+        self.target.as_ref().expect("Gfx::target 已被 resize 释放")
     }
 }
 

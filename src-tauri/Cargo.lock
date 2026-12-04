@@ -1971,6 +1971,10 @@ dependencies = [
  "ed25519-dalek",
  "image",
  "minicard-core",
+ "minicard-draw",
+ "minicard-mainui",
+ "minicard-shell",
+ "minicard-ui",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -1989,6 +1993,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "minicard-cards"
+version = "0.1.0"
+dependencies = [
+ "minicard-core",
+ "minicard-draw",
+ "minicard-shell",
+ "windows 0.62.2",
+ "windows-numerics 0.3.1",
+]
+
+[[package]]
 name = "minicard-core"
 version = "0.1.0"
 dependencies = [
@@ -2000,6 +2015,39 @@ dependencies = [
  "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "minicard-draw"
+version = "0.1.0"
+dependencies = [
+ "minicard-shell",
+ "windows 0.62.2",
+ "windows-numerics 0.3.1",
+]
+
+[[package]]
+name = "minicard-mainui"
+version = "0.1.0"
+dependencies = [
+ "minicard-cards",
+ "minicard-core",
+ "minicard-draw",
+ "minicard-shell",
+ "minicard-ui",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "minicard-shell"
+version = "0.1.0"
+dependencies = [
+ "windows 0.62.2",
+ "windows-numerics 0.3.1",
+]
+
+[[package]]
+name = "minicard-ui"
+version = "0.1.0"
 
 [[package]]
 name = "miniz_oxide"
