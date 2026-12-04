@@ -651,6 +651,11 @@ pub struct Config {
     /// 与别的版本位同理必须字段级 default：结构体级 #[serde(default)] 会拿 Default 的值补缺字段，迁移永不触发。
     #[serde(default = "dock_item_ids_version_legacy")]
     pub dock_item_ids_version: u32,
+    /// **不落盘**：载入时磁盘上的原文。`save()` 用它做三方合并的 base ——
+    /// 盘上内容若已不是这份原文，说明另一个进程改过，此时只把「base → 本对象」的
+    /// 差量打到盘上当前内容，避免整份覆盖掉对方的改动（见 `save` 上方注释）。
+    #[serde(skip)]
+    pub base_text: Option<String>,
 }
 
 /// 老 config 缺 `size_version` 时按 0 处理（= 需要迁移一次）
@@ -757,15 +762,24 @@ impl Default for Config {
             notify_size_version: NOTIFY_SIZE_VERSION,
             notify_dock_version: NOTIFY_DOCK_VERSION,
             dock_item_ids_version: DOCK_ITEM_IDS_VERSION,
+            base_text: None,
         }
     }
 }
 
-pub fn path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
+/// 配置目录：`%APPDATA%\mini-card`；`MC_CONFIG_DIR` 可覆盖（测试台架 / 多实例隔离）。
+pub fn dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("MC_CONFIG_DIR") {
+        return PathBuf::from(d);
+    }
+    std::env::var_os("APPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("mini-card").join("config.toml")
+        .unwrap_or_else(std::env::temp_dir)
+        .join("mini-card")
+}
+
+pub fn path() -> PathBuf {
+    dir().join("config.toml")
 }
 
 /// 确定性 64 位 FNV-1a：给 dock 条目生成 id 用。
@@ -833,16 +847,251 @@ fn normalize_dock_item_ids(cfg: &mut Config) -> bool {
     changed
 }
 
+// ─────────────────────── 配置持久化：跨进程互斥 + 原子替换 + 三方合并 ───────────────────────
+//
+// 为什么不能一句 `fs::write`：`Config` 有两个写者（Tauri 外壳与 minicard-bin 绘制进程），
+// 两边都是「load → 改 → 整份 save」。旧实现有两个必丢数据 / 必炸的窗口：
+//   1) B 在 A 的 load 与 save 之间落盘 → A 的 save 把 B 的改动整份盖掉（丢失更新）；
+//   2) 读者在写者 write 到一半时读 → TOML 截断，解析失败回退默认值，下一次 save 又把
+//      默认值写回去（用户配置被静默清空）。
+// 现在：
+//   · 跨进程命名互斥量（`Local\MiniCard.Config`）包住「读盘 → 合并 → 写盘」；
+//   · 写临时文件 + sync + rename 原子替换：读者只可能看到旧的完整文件或新的完整文件；
+//   · 每个 Config 记住载入时的原文（`base_text`），save 时若盘上已被别人改过，就把
+//     「base → self」的差量打到盘上当前内容（三方合并）。只改各自字段的两边不再互相覆盖。
+// 调用点保持 `load → 改 → save`，一行都不用动。
+
+const CFG_LOCK_TIMEOUT_MS: u32 = 3000;
+
+/// 跨进程配置写锁（命名互斥量，RAII 释放）。非 Windows 直接放行。
+struct CfgLock {
+    #[cfg(windows)]
+    h: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl CfgLock {
+    fn acquire() -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{
+                CloseHandle, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            };
+            use windows_sys::Win32::System::Threading::{
+                CreateMutexW, WaitForSingleObject,
+            };
+            let name: Vec<u16> = "Local\\MiniCard.Config\0".encode_utf16().collect();
+            let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if h.is_null() {
+                return Err(format!("CreateMutexW 失败: {}", unsafe { GetLastError() }));
+            }
+            let w = unsafe { WaitForSingleObject(h, CFG_LOCK_TIMEOUT_MS) };
+            if w == WAIT_OBJECT_0 || w == WAIT_ABANDONED {
+                Ok(Self { h })
+            } else {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                Err(if w == WAIT_TIMEOUT {
+                    "配置写锁等待超时".to_owned()
+                } else {
+                    format!("等待配置写锁失败: {w}")
+                })
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {})
+        }
+    }
+}
+
+impl Drop for CfgLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::ReleaseMutex;
+            let _ = ReleaseMutex(self.h);
+            let _ = CloseHandle(self.h);
+        }
+    }
+}
+
+/// 磁盘上是坏文件时的取证副本（只留第一份；下一次 save 会覆盖它）。
+fn backup_broken(p: &std::path::Path) {
+    let bad = p.with_file_name("config.toml.bad");
+    if !bad.exists() {
+        let _ = fs::copy(p, bad);
+    }
+}
+
+/// 原子写：同目录临时文件 → sync → rename 替换。读者永远看不到写了一半的配置。
+fn write_atomic(p: &std::path::Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        cleanup_stale_tmp(dir);
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_file_name(format!("config.toml.{}.{}.tmp", std::process::id(), seq));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("创建临时配置失败: {e}"))?;
+        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    // rename 在 Windows 上是「替换」语义；被杀软 / 编辑器短暂占用时重试，仍失败就报错（不降级成非原子写）。
+    let mut last = String::new();
+    for i in 0..6 {
+        match fs::rename(&tmp, p) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = e.to_string();
+                std::thread::sleep(std::time::Duration::from_millis(10 * (i + 1) as u64));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!("原子替换配置失败: {last}"))
+}
+
+/// 清掉进程被杀时残留的 `config.toml.<pid>.<seq>.tmp`（只清 60 秒前的，避免误删别的进程正在写的）。
+fn cleanup_stale_tmp(dir: &std::path::Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with("config.toml.") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let stale = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() > 60)
+            .unwrap_or(false);
+        if stale {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// 三方合并的叶子规则：
+/// 我没改 → 用盘上的；盘上没改 → 用我的；两边都改了同一个值 → 用我的（唯一会丢的一侧，无法仲裁）。
+fn merge3_value(base: &toml::Value, mine: &toml::Value, cur: &toml::Value) -> toml::Value {
+    if base == mine {
+        return cur.clone();
+    }
+    if base == cur {
+        return mine.clone();
+    }
+    match (base, mine, cur) {
+        (toml::Value::Table(b), toml::Value::Table(m), toml::Value::Table(c)) => {
+            toml::Value::Table(merge3_table(b, m, c))
+        }
+        (toml::Value::Array(b), toml::Value::Array(m), toml::Value::Array(c)) => {
+            merge3_array(b, m, c)
+        }
+        _ => mine.clone(),
+    }
+}
+
+/// 「带 `id` 的表数组」按 id 合并：卡片列表、Dock 条目都是这个形状。
+/// 主界面改卡片参数、绘制进程拖卡片位置会同时改 `cards`，整数组覆盖会吃掉一边；
+/// 按 id 逐条合并后，各改各的那条互不影响。
+/// 形状不满足（元素不是表 / 缺 id / id 重复）就整体取 `mine`，与旧行为一致。
+fn merge3_array(base: &[toml::Value], mine: &[toml::Value], cur: &[toml::Value]) -> toml::Value {
+    fn by_id(vals: &[toml::Value]) -> Option<std::collections::HashMap<&str, &toml::Value>> {
+        let mut m = std::collections::HashMap::new();
+        for v in vals {
+            let id = v.get("id")?.as_str()?;
+            if m.insert(id, v).is_some() {
+                return None; // id 重复：无法唯一定位，整体退化
+            }
+        }
+        Some(m)
+    }
+    let (Some(b), Some(m), Some(c)) = (by_id(base), by_id(mine), by_id(cur)) else {
+        return toml::Value::Array(mine.to_vec());
+    };
+    let mut out: Vec<toml::Value> = Vec::with_capacity(mine.len().max(cur.len()));
+    for v in mine {
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        match (b.get(id), c.get(id)) {
+            (Some(bv), Some(cv)) => out.push(merge3_value(bv, v, cv)),
+            (None, _) => out.push(v.clone()), // 新增的条目（双方都新增也算我的）
+            (Some(bv), None) => {
+                if *bv != v {
+                    out.push(v.clone()); // 我改了、对方删了 → 保我的；我没改则尊重删除
+                }
+            }
+        }
+    }
+    for v in cur {
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        if !m.contains_key(id) && !b.contains_key(id) {
+            out.push(v.clone()); // 对方新增、我没有 → 保留
+        }
+    }
+    toml::Value::Array(out)
+}
+
+/// 表级合并：逐键递归；数组整体当一个值（卡片列表这种只由主界面改，不会两边各改一半）。
+fn merge3_table(base: &toml::Table, mine: &toml::Table, cur: &toml::Table) -> toml::Table {
+    let mut out = toml::Table::new();
+    for (k, m) in mine {
+        match (base.get(k), cur.get(k)) {
+            (Some(b), Some(c)) => {
+                out.insert(k.clone(), merge3_value(b, m, c));
+            }
+            (None, Some(_)) => {
+                // 两边都新增了同一个键：谁写谁算（值相同则无差别）
+                out.insert(k.clone(), m.clone());
+            }
+            (None, None) => {
+                out.insert(k.clone(), m.clone());
+            }
+            (Some(b), None) => {
+                // 我改了、对方删了 → 保留我的；我没改、对方删了 → 尊重删除
+                if b != m {
+                    out.insert(k.clone(), m.clone());
+                }
+            }
+        }
+    }
+    for (k, c) in cur {
+        if !mine.contains_key(k) && !base.contains_key(k) {
+            out.insert(k.clone(), c.clone()); // 对方新增、我这边没有 → 保留
+        }
+    }
+    out
+}
+
 impl Config {
     pub fn load() -> Self {
-        let mut cfg = match fs::read_to_string(path()) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                // GUI 子系统下 stderr 无效，eprintln 会 panic，静默回退默认值即可
-                let _ = e;
-                Self::default()
-            }),
+        let p = path();
+        let mut base_text = None;
+        let mut cfg = match fs::read_to_string(&p) {
+            Ok(text) => match toml::from_str::<Config>(&text) {
+                Ok(cfg) => {
+                    // 记住原文：save 时盘上若已不是这份，说明另一进程改过 → 走三方合并
+                    base_text = Some(text);
+                    cfg
+                }
+                Err(_) => {
+                    // GUI 子系统下 stderr 无效，eprintln 会 panic → 静默回退默认值，
+                    // 但先留一份 .bad 取证（下一次 save 会覆盖坏文件）
+                    backup_broken(&p);
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         };
+        cfg.base_text = base_text;
         // 最小化/关窗残影会写出 -32000 或 176x37 这种坏几何，回退默认
         if cfg.main_window[2] < 400.0
             || cfg.main_window[3] < 300.0
@@ -936,12 +1185,39 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        let text_new = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         let p = path();
         if let Some(dir) = p.parent() {
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&p, text).map_err(|e| e.to_string())
+        // 整段「读盘 → 合并 → 写盘」都要在锁内：两个进程同时 save 时，后者必须看到前者的结果。
+        let _lock = CfgLock::acquire()?;
+        let mut text = text_new.clone();
+        if let (Some(base), Ok(cur_text)) = (&self.base_text, fs::read_to_string(&p)) {
+            if base != &cur_text {
+                match toml::from_str::<toml::Table>(&cur_text) {
+                    // 盘上是坏文件：留证据再覆盖（否则用户排障时无据可查）
+                    Err(_) => backup_broken(&p),
+                    Ok(cur) => {
+                        if let (Ok(b), Ok(m)) = (
+                            toml::from_str::<toml::Table>(base),
+                            toml::from_str::<toml::Table>(&text_new),
+                        ) {
+                            let merged = merge3_table(&b, &m, &cur);
+                            // 合回 Config 再序列化：保持结构体字段顺序，也保证结果一定能读回来
+                            if let Ok(s) = toml::to_string_pretty(&merged) {
+                                if let Ok(cfg) = toml::from_str::<Config>(&s) {
+                                    if let Ok(t) = toml::to_string_pretty(&cfg) {
+                                        text = t;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        write_atomic(&p, &text)
     }
 }
 
@@ -1342,5 +1618,95 @@ main_window = [520.0, 250.0, 992.0, 672.0]
             assert!(!it.id.is_empty());
             assert!(uniq.insert(it.id.clone()), "同 path 也不能撞 id：{:?}", cfg.dock.items);
         }
+    }
+
+    /// 配置多写者回归（P0 核心判据）：
+    /// ① 两个「进程」各改不相交字段 → 两边都要落盘（旧实现后写者会把先写者整份覆盖）；
+    /// ② 卡片 / Dock 这种「带 id 的表数组」两边各改一条 → 按 id 合并，谁都不许被吃掉；
+    /// ③ 写者不停写、读者不停读 → 永远读不到写了一半的文件（读到就会写出 config.toml.bad）。
+    #[test]
+    fn config_store_is_multi_writer_safe() {
+        let dir = std::env::temp_dir().join(format!(
+            "minicard-cfg-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("MC_CONFIG_DIR", &dir);
+
+        // ① 不相交字段
+        let mut seed = Config::default();
+        seed.settings.glass_blur = 10;
+        seed.settings.autostart = false;
+        seed.save().unwrap();
+        let mut a = Config::load();
+        let mut b = Config::load();
+        a.settings.glass_blur = 42;
+        b.settings.autostart = true;
+        a.save().unwrap();
+        b.save().unwrap(); // base 已过期 → 必须合并
+        let merged = Config::load();
+        assert_eq!(merged.settings.glass_blur, 42, "先写者的字段被后写者覆盖（丢失更新）");
+        assert!(merged.settings.autostart, "后写者的字段没落盘");
+
+        // ② 带 id 的数组：8 线程各改自己那条 Dock 条目
+        let mut seed = Config::load();
+        seed.dock.items = (0..8)
+            .map(|i| DockItem {
+                id: format!("it{i}"),
+                name: format!("old{i}"),
+                ..DockItem::default()
+            })
+            .collect();
+        seed.save().unwrap();
+        let mut hs = Vec::new();
+        for i in 0..8usize {
+            hs.push(std::thread::spawn(move || {
+                let mut c = Config::load();
+                if let Some(it) = c.dock.items.iter_mut().find(|it| it.id == format!("it{i}")) {
+                    it.name = format!("new{i}");
+                }
+                c.save().unwrap();
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let fin = Config::load();
+        assert_eq!(fin.dock.items.len(), 8, "数组长度被并发写改坏");
+        for i in 0..8usize {
+            assert_eq!(
+                fin.dock.items[i].name,
+                format!("new{i}"),
+                "第 {i} 条 Dock 条目的并发改动被覆盖"
+            );
+        }
+
+        // ③ 原子写：写者不停 save，读者不停 load
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut i = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut c = Config::load();
+                    c.settings.hotkey = format!("Ctrl+Alt+{i}");
+                    c.save().unwrap();
+                    i += 1;
+                }
+            })
+        };
+        for _ in 0..400 {
+            let _ = Config::load();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        w.join().unwrap();
+        assert!(
+            !dir.join("config.toml.bad").exists(),
+            "读者读到过写了一半的配置（原子写没生效）"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

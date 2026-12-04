@@ -1,0 +1,72 @@
+//! 进程级回归（P0）：两个**真实进程**同时对同一份 config 做「load → 改 → save」，
+//! 各自只改自己那个字段。旧实现下后写者会把先写者的字段整份覆盖；现在必须两边都留住。
+//!
+//! 做法：测试二进制自己 spawn 自己（带 MC_CFG_CHILD 环境变量走 worker 分支），
+//! 两个子进程指向同一个临时 MC_CONFIG_DIR 并发跑 60 轮。
+
+use minicard_core::config::Config;
+
+const ITERS: u32 = 60;
+const TEST_NAME: &str = "cross_process_writers_do_not_lose_updates";
+
+fn worker(field: &str) {
+    for _ in 0..ITERS {
+        let mut c = Config::load();
+        if field == "blur" {
+            c.settings.glass_blur = c.settings.glass_blur.saturating_add(1);
+        } else {
+            c.settings.glass_alpha = c.settings.glass_alpha.saturating_add(1);
+        }
+        c.save().expect("子进程落盘失败");
+    }
+}
+
+#[test]
+fn cross_process_writers_do_not_lose_updates() {
+    if let Ok(field) = std::env::var("MC_CFG_CHILD") {
+        worker(&field);
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("minicard-xproc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("MC_CONFIG_DIR", &dir);
+
+    let mut seed = Config::default();
+    seed.settings.glass_blur = 10;
+    seed.settings.glass_alpha = 20;
+    seed.save().unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let spawn = |field: &str| {
+        std::process::Command::new(&exe)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env("MC_CFG_CHILD", field)
+            .env("MC_CONFIG_DIR", &dir)
+            .spawn()
+            .expect("spawn 子进程失败")
+    };
+    let mut a = spawn("blur");
+    let mut b = spawn("alpha");
+    assert!(a.wait().unwrap().success(), "子进程 A（blur）失败");
+    assert!(b.wait().unwrap().success(), "子进程 B（alpha）失败");
+
+    let fin = Config::load();
+    assert_eq!(
+        fin.settings.glass_blur,
+        10 + (ITERS as u8),
+        "blur 有更新丢失（期望 10+{ITERS}）"
+    );
+    assert_eq!(
+        fin.settings.glass_alpha,
+        20 + (ITERS as u8),
+        "alpha 有更新丢失（期望 20+{ITERS}）"
+    );
+    assert!(
+        !dir.join("config.toml.bad").exists(),
+        "子进程读到过写了一半的配置"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
