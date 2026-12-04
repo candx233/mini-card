@@ -28,8 +28,14 @@ fn main() {
     let mut pick: Option<Session> = None;
     for i in 0..n {
         let s = sessions.GetAt(i).unwrap();
-        let app = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-        let st = s.GetPlaybackInfo().ok().and_then(|i| i.PlaybackStatus().ok());
+        let app = s
+            .SourceAppUserModelId()
+            .map(|h| h.to_string())
+            .unwrap_or_default();
+        let st = s
+            .GetPlaybackInfo()
+            .ok()
+            .and_then(|i| i.PlaybackStatus().ok());
         let title = s
             .TryGetMediaPropertiesAsync()
             .ok()
@@ -50,7 +56,9 @@ fn main() {
         }
     };
     println!("--- 采样 30 次 x 1s（完整时间轴字段）---");
-    println!("t_s | status | pos_ms | d_pos | start_ms | end_ms | minseek | maxseek | L_fresh_ms | rate");
+    println!(
+        "t_s | status | pos_ms | d_pos | start_ms | end_ms | minseek | maxseek | L_fresh_ms | rate"
+    );
     let mut last_p = f64::NAN;
     for k in 0..30 {
         let st = s
@@ -81,7 +89,11 @@ fn main() {
             }
             Err(_) => (-2.0, -2.0, -2.0, -2.0, -2.0, -2.0),
         };
-        let d = if last_p.is_nan() { f64::NAN } else { p - last_p };
+        let d = if last_p.is_nan() {
+            f64::NAN
+        } else {
+            p - last_p
+        };
         last_p = p;
         println!(
             "{:>3} | {:>6} | {:>8.0} | {:>6.0} | {:>8.0} | {:>8.0} | {:>7.0} | {:>7.0} | {:>10.0} | {:.2}",

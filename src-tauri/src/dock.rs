@@ -20,7 +20,10 @@ use windows_sys::Win32 as ws;
 const MIN_COVER: f32 = 8.0;
 
 fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// `C:/a/b` → `C:\a\b`（外壳 API 只吃反斜杠）
@@ -137,7 +140,11 @@ fn sanitize_id(id: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    if s.is_empty() { "item".to_string() } else { s }
+    if s.is_empty() {
+        "item".to_string()
+    } else {
+        s
+    }
 }
 
 /// 提取图标 → PNG（三档择优；见文件头注释）
@@ -191,7 +198,10 @@ unsafe fn sysicon_index(path: &str) -> Result<i32, String> {
         w::UI::Shell::SHGFI_SYSICONINDEX,
     );
     if r == 0 {
-        return Err(format!("SHGetFileInfoW 返回 0（err={}）", ws::Foundation::GetLastError()));
+        return Err(format!(
+            "SHGetFileInfoW 返回 0（err={}）",
+            ws::Foundation::GetLastError()
+        ));
     }
     Ok(sfi.iIcon)
 }
@@ -202,8 +212,11 @@ unsafe fn grab_one(idx: i32, shil: u32, out: &std::path::Path) -> Result<(u32, f
     use w::UI::Controls as ctl;
     use w::UI::WindowsAndMessaging as wam;
 
-    let il: ctl::IImageList = w::UI::Shell::SHGetImageList(shil as i32).map_err(|e| e.to_string())?;
-    let hicon = il.GetIcon(idx, ctl::ILD_TRANSPARENT.0).map_err(|e| e.to_string())?;
+    let il: ctl::IImageList =
+        w::UI::Shell::SHGetImageList(shil as i32).map_err(|e| e.to_string())?;
+    let hicon = il
+        .GetIcon(idx, ctl::ILD_TRANSPARENT.0)
+        .map_err(|e| e.to_string())?;
 
     let mut ii = wam::ICONINFO::default();
     wam::GetIconInfo(hicon, &mut ii).map_err(|e| e.to_string())?;
@@ -240,7 +253,17 @@ unsafe fn grab_one(idx: i32, shil: u32, out: &std::path::Path) -> Result<(u32, f
     .map_err(|e| e.to_string())?;
     let hdc = gdi::CreateCompatibleDC(None);
     let old = gdi::SelectObject(hdc, hbmp.into());
-    let draw = wam::DrawIconEx(hdc, 0, 0, hicon, size as i32, size as i32, 0, None, wam::DI_NORMAL);
+    let draw = wam::DrawIconEx(
+        hdc,
+        0,
+        0,
+        hicon,
+        size as i32,
+        size as i32,
+        0,
+        None,
+        wam::DI_NORMAL,
+    );
     let n = (size * size * 4) as usize;
     let buf = if draw.is_ok() {
         std::slice::from_raw_parts(bits as *const u8, n).to_vec()
@@ -284,7 +307,8 @@ fn save_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), S
         rgba.extend_from_slice(&[un(px[2]), un(px[1]), un(px[0]), px[3]]);
     }
     let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("图标缓冲尺寸不符")?;
-    img.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())
 }
 
 /// ShellExecuteW 启动条目（exe / lnk / 文件夹 / URL）
@@ -305,7 +329,11 @@ pub fn launch(item: &DockItem) -> Result<(), String> {
             std::ptr::null_mut(),
             op.as_ptr(),
             file.as_ptr(),
-            if params.is_empty() { std::ptr::null() } else { params.as_ptr() },
+            if params.is_empty() {
+                std::ptr::null()
+            } else {
+                params.as_ptr()
+            },
             std::ptr::null(),
             ws::UI::WindowsAndMessaging::SW_SHOWNORMAL,
         )
@@ -361,7 +389,11 @@ pub fn display_name(path: &str) -> String {
         let rest = p.split("://").nth(1).unwrap_or(p);
         let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
         let host = host.trim_start_matches("www.");
-        return if host.is_empty() { p.to_string() } else { host.to_string() };
+        return if host.is_empty() {
+            p.to_string()
+        } else {
+            host.to_string()
+        };
     }
     let base = win_path(p);
     let trimmed = base.trim_end_matches('\\');
@@ -591,16 +623,18 @@ pub fn lnk_target(path: &str) -> Option<String> {
     }
     ensure_com();
     let resolved = unsafe {
-        use windows::core::{Interface, PCWSTR};
         use w::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
         use w::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
-        let link: Option<IShellLinkW> = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok();
+        use windows::core::{Interface, PCWSTR};
+        let link: Option<IShellLinkW> =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok();
         link.and_then(|l| {
             let pf: Option<IPersistFile> = l.cast().ok();
             pf.and_then(|pf| {
                 pf.Load(PCWSTR(wide(&p).as_ptr()), STGM_READ).ok()?;
                 let mut buf = [0u16; 1024];
-                l.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
+                l.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                    .ok()?;
                 let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                 if n == 0 {
                     None
@@ -641,7 +675,8 @@ fn same_app(item_key: &str, exe: &str) -> bool {
     if item_key == exe {
         return true;
     }
-    let sys_like = |p: &str| p.starts_with("c:\\windows\\system32\\") || p.contains("\\windowsapps\\");
+    let sys_like =
+        |p: &str| p.starts_with("c:\\windows\\system32\\") || p.contains("\\windowsapps\\");
     // ② 系统应用别名（Win11 记事本）：只认文件名
     if sys_like(item_key) && base(item_key) == base(exe) {
         return true;
@@ -823,8 +858,8 @@ pub fn activate_or_minimize(item_key: &str) -> Result<&'static str, String> {
         {
             use ws::UI::Input::KeyboardAndMouse as kbd;
             const VK_MENU: u8 = 0x12;
-            kbd::keybd_event(VK_MENU, 0, 0, 0);                          // ALT 按下
-            kbd::keybd_event(VK_MENU, 0, kbd::KEYEVENTF_KEYUP, 0);       // ALT 抬起
+            kbd::keybd_event(VK_MENU, 0, 0, 0); // ALT 按下
+            kbd::keybd_event(VK_MENU, 0, kbd::KEYEVENTF_KEYUP, 0); // ALT 抬起
         }
         let sf2 = wam::SetForegroundWindow(h);
         if sf2 != 0 {
@@ -891,8 +926,14 @@ mod tests {
         // 前缀必须落在目录边界上（d:\\ab 不能认成 d:\\a 里的）
         assert!(!same_app("d:\\a\\b.exe", "d:\\ab\\c.exe"));
         // 系统目录**不参与**同一安装树（否则 System32 下任何进程都能认成记事本）
-        assert!(!same_app("c:\\windows\\system32\\notepad.exe", "c:\\windows\\system32\\cmd.exe"));
-        assert!(same_app("c:\\windows\\system32\\notepad.exe", "c:\\windows\\system32\\notepad.exe"));
+        assert!(!same_app(
+            "c:\\windows\\system32\\notepad.exe",
+            "c:\\windows\\system32\\cmd.exe"
+        ));
+        assert!(same_app(
+            "c:\\windows\\system32\\notepad.exe",
+            "c:\\windows\\system32\\notepad.exe"
+        ));
     }
 
     #[test]
@@ -915,7 +956,11 @@ mod tests {
         let out = custom_icon("testid", &src.to_string_lossy()).unwrap();
         let p = PathBuf::from(&out);
         assert!(p.exists());
-        assert!(p.file_name().unwrap().to_string_lossy().starts_with("custom_testid_"));
+        assert!(p
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("custom_testid_"));
         let got = image::open(&p).unwrap();
         assert!(got.width() <= 256 && got.height() <= 256);
         // 同一 id 换一张图：换新文件名（缓存失效），旧文件被清掉
@@ -928,7 +973,11 @@ mod tests {
         let left = std::fs::read_dir(icons_dir())
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("custom_testid_"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("custom_testid_")
+            })
             .count();
         assert_eq!(left, 1);
         let _ = std::fs::remove_file(out2);

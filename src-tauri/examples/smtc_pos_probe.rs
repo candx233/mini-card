@@ -28,7 +28,10 @@ fn main() {
     let mut pick: Option<Session> = None;
     for i in 0..n {
         let s = sessions.GetAt(i).unwrap();
-        let app = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+        let app = s
+            .SourceAppUserModelId()
+            .map(|h| h.to_string())
+            .unwrap_or_default();
         let status = s
             .GetPlaybackInfo()
             .ok()
@@ -42,7 +45,10 @@ fn main() {
             .and_then(|p| p.Title().ok())
             .map(|h| h.to_string())
             .unwrap_or_default();
-        println!("session[{}] app={} status={} title={}", i, app, status, title);
+        println!(
+            "session[{}] app={} status={} title={}",
+            i, app, status, title
+        );
         if status.contains("Playing") && pick.is_none() {
             pick = Some(s);
         }
@@ -67,8 +73,14 @@ fn main() {
             .unwrap_or_default();
         let (p, end, fresh) = match s.GetTimelineProperties() {
             Ok(tl) => {
-                let p = tl.Position().map(|d| d.Duration as f64 / 1e7).unwrap_or(-1.0); // ms
-                let e = tl.EndTime().map(|d| d.Duration as f64 / 1e7).unwrap_or(-1.0);
+                let p = tl
+                    .Position()
+                    .map(|d| d.Duration as f64 / 1e7)
+                    .unwrap_or(-1.0); // ms
+                let e = tl
+                    .EndTime()
+                    .map(|d| d.Duration as f64 / 1e7)
+                    .unwrap_or(-1.0);
                 let f = tl
                     .LastUpdatedTime()
                     .map(|dt| (now_filetime_100ns() - dt.UniversalTime) as f64 / 1e4)
@@ -77,7 +89,11 @@ fn main() {
             }
             Err(_) => (-2.0, -2.0, -2.0),
         };
-        let d = if last_p.is_nan() { f64::NAN } else { p - last_p };
+        let d = if last_p.is_nan() {
+            f64::NAN
+        } else {
+            p - last_p
+        };
         last_p = p;
         println!(
             "{:>5.0} | {:>8} | {:>8.1} | {:>+7.1} | {:>10.1} | {:>8.1}",

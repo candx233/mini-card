@@ -91,8 +91,16 @@ pub fn check(current: &str) -> Result<serde_json::Value, String> {
     let v = fetch_latest_release()?;
     let tag = str_field(&v, "tag_name");
     let url = str_field(&v, "html_url");
-    let notes = str_field(&v, "body").lines().next().unwrap_or("").to_owned();
-    let assets = v.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let notes = str_field(&v, "body")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    let assets = v
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .cloned()
+        .unwrap_or_default();
     let zip_name = assets
         .iter()
         .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
@@ -104,9 +112,7 @@ pub fn check(current: &str) -> Result<serde_json::Value, String> {
         .find(|a| str_field(a, "name") == zip_name)
         .and_then(|a| a.get("size").and_then(|s| s.as_u64()))
         .unwrap_or(0);
-    let has_manifest = assets
-        .iter()
-        .any(|a| str_field(a, "name") == "latest.json");
+    let has_manifest = assets.iter().any(|a| str_field(a, "name") == "latest.json");
     let has_new = !tag.is_empty() && ver_tuple(&tag) > ver_tuple(current);
     Ok(serde_json::json!({
         "current": current,
@@ -121,7 +127,11 @@ pub fn check(current: &str) -> Result<serde_json::Value, String> {
 }
 
 fn emit_progress(app: &AppHandle, phase: &str, text: &str, got: u64, total: u64) {
-    let pct = if total > 0 { (got as f64) * 100.0 / (total as f64) } else { 0.0 };
+    let pct = if total > 0 {
+        (got as f64) * 100.0 / (total as f64)
+    } else {
+        0.0
+    };
     let _ = app.emit(
         "update_progress",
         serde_json::json!({
@@ -228,11 +238,14 @@ fn download(url: &str, dest: &Path, expect: u64, app: &AppHandle) -> Result<u64,
     let mut got: u64 = 0;
     let mut last = 0u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("下载中断：{e}"))?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("下载中断：{e}"))?;
         if n == 0 {
             break;
         }
-        f.write_all(&buf[..n]).map_err(|e| format!("写盘失败：{e}"))?;
+        f.write_all(&buf[..n])
+            .map_err(|e| format!("写盘失败：{e}"))?;
         got += n as u64;
         if got - last >= 512 * 1024 {
             last = got;
@@ -253,7 +266,9 @@ fn extract(zip_path: &Path, out_dir: &Path) -> Result<(PathBuf, PathBuf), String
     let mut exe: Option<PathBuf> = None;
     let mut txt: Option<PathBuf> = None;
     for i in 0..ar.len() {
-        let mut e = ar.by_index(i).map_err(|e| format!("读取 zip 条目失败：{e}"))?;
+        let mut e = ar
+            .by_index(i)
+            .map_err(|e| format!("读取 zip 条目失败：{e}"))?;
         if e.is_dir() {
             continue;
         }
@@ -269,7 +284,11 @@ fn extract(zip_path: &Path, out_dir: &Path) -> Result<(PathBuf, PathBuf), String
         let Some(tp) = target else { continue };
         let mut out = std::fs::File::create(&tp).map_err(|e| format!("解压写文件失败：{e}"))?;
         std::io::copy(&mut e, &mut out).map_err(|e| format!("解压失败：{e}"))?;
-        if tp.file_name().map(|n| n.eq_ignore_ascii_case("mini-card.exe")).unwrap_or(false) {
+        if tp
+            .file_name()
+            .map(|n| n.eq_ignore_ascii_case("mini-card.exe"))
+            .unwrap_or(false)
+        {
             exe = Some(tp);
         } else {
             txt = Some(tp);
@@ -357,7 +376,11 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
         return Err(format!("当前已是最新版本（v{cur}）"));
     }
 
-    let assets = rel.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let assets = rel
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .cloned()
+        .unwrap_or_default();
     let find = |name: &str| -> Option<String> {
         assets
             .iter()
@@ -373,7 +396,10 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
     let man: Manifest =
         serde_json::from_str(&man_text).map_err(|e| format!("更新清单解析失败：{e}"))?;
     if man.version != ver {
-        return Err(format!("清单版本（{}）与 Release（{ver}）不一致", man.version));
+        return Err(format!(
+            "清单版本（{}）与 Release（{ver}）不一致",
+            man.version
+        ));
     }
     verify_manifest(&man)?;
 
@@ -424,9 +450,13 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
 
 /// 启动时清理上一轮更新留下的 mini-card.old*.exe（旧进程刚退出的那会儿还锁着，删不掉就留着）
 pub fn cleanup_old_exes() {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let Some(dir) = exe.parent() else { return };
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_lowercase();
         if name.starts_with("mini-card.old") && name.ends_with(".exe") {

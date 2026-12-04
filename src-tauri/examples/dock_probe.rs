@@ -22,7 +22,10 @@ use windows::Win32 as w;
 use windows_sys::Win32 as ws;
 
 fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn main() {
@@ -51,7 +54,11 @@ fn cmd_dbg(path: &str) {
             std::mem::size_of::<ws::UI::Shell::SHFILEINFOW>() as u32,
             ws::UI::Shell::SHGFI_SYSICONINDEX,
         );
-        println!("windows-sys ret={r2} iIcon={} err={}", sfi2.iIcon, ws::Foundation::GetLastError());
+        println!(
+            "windows-sys ret={r2} iIcon={} err={}",
+            sfi2.iIcon,
+            ws::Foundation::GetLastError()
+        );
         let mut sfi: w::UI::Shell::SHFILEINFOW = std::mem::zeroed();
         let r = w::UI::Shell::SHGetFileInfoW(
             windows::core::PCWSTR(p.as_ptr()),
@@ -60,8 +67,16 @@ fn cmd_dbg(path: &str) {
             std::mem::size_of::<w::UI::Shell::SHFILEINFOW>() as u32,
             w::UI::Shell::SHGFI_SYSICONINDEX,
         );
-        println!("windows-cr  ret={r} iIcon={} err={}", sfi.iIcon, ws::Foundation::GetLastError());
-        println!("sizeof SHFILEINFOW: ws={} w={}", std::mem::size_of::<ws::UI::Shell::SHFILEINFOW>(), std::mem::size_of::<w::UI::Shell::SHFILEINFOW>());
+        println!(
+            "windows-cr  ret={r} iIcon={} err={}",
+            sfi.iIcon,
+            ws::Foundation::GetLastError()
+        );
+        println!(
+            "sizeof SHFILEINFOW: ws={} w={}",
+            std::mem::size_of::<ws::UI::Shell::SHFILEINFOW>(),
+            std::mem::size_of::<w::UI::Shell::SHFILEINFOW>()
+        );
     }
 }
 
@@ -71,8 +86,14 @@ fn stem_of(p: &str) -> String {
     let s = p.trim_end_matches(['\\', '/']);
     let name = s.rsplit(['\\', '/']).next().unwrap_or(s);
     let stem = name.split('.').next().unwrap_or(name);
-    let stem = stem.trim_matches('.').replace([' ', ':', '*', '?', '"', '<', '>', '|'], "_");
-    if stem.is_empty() { "icon".into() } else { stem }
+    let stem = stem
+        .trim_matches('.')
+        .replace([' ', ':', '*', '?', '"', '<', '>', '|'], "_");
+    if stem.is_empty() {
+        "icon".into()
+    } else {
+        stem
+    }
 }
 
 fn cmd_icons(out_dir: &str, paths: &[String]) {
@@ -97,20 +118,32 @@ fn cmd_icons(out_dir: &str, paths: &[String]) {
                     ] {
                         match grab_one(idx, shil, &out, &stem, tag) {
                             Ok(r) => {
-                                println!("   [{tag}] 源 {}x{}  覆盖 {:.1}%  {}", r.src_w, r.src_h, r.cov, r.png.display());
+                                println!(
+                                    "   [{tag}] 源 {}x{}  覆盖 {:.1}%  {}",
+                                    r.src_w,
+                                    r.src_h,
+                                    r.cov,
+                                    r.png.display()
+                                );
                                 got.push(r);
                             }
                             Err(e) => println!("   [{tag}] FAIL: {e}"),
                         }
                     }
-                    let pick = got
-                        .iter()
-                        .find(|g| g.cov >= MIN_COVER)
-                        .or_else(|| got.iter().filter(|g| g.cov > 0.0).max_by(|a, b| a.cov.partial_cmp(&b.cov).unwrap()));
+                    let pick = got.iter().find(|g| g.cov >= MIN_COVER).or_else(|| {
+                        got.iter()
+                            .filter(|g| g.cov > 0.0)
+                            .max_by(|a, b| a.cov.partial_cmp(&b.cov).unwrap())
+                    });
                     if let Some(b) = pick {
                         let best = out.join(format!("{stem}.best.png"));
                         let _ = std::fs::copy(&b.png, &best);
-                        println!("   [best] 取 {} 档（覆盖 {:.1}%）-> {}", b.size, b.cov, best.display());
+                        println!(
+                            "   [best] 取 {} 档（覆盖 {:.1}%）-> {}",
+                            b.size,
+                            b.cov,
+                            best.display()
+                        );
                     }
                 }
                 Err(e) => println!("== {p}\n   FAIL: {e}"),
@@ -152,8 +185,11 @@ unsafe fn grab_one(idx: i32, shil: u32, out: &Path, stem: &str, tag: &str) -> Re
     use w::UI::Controls as ctl;
     use w::UI::WindowsAndMessaging as wam;
 
-    let il: ctl::IImageList = w::UI::Shell::SHGetImageList(shil as i32).map_err(|e| e.to_string())?;
-    let hicon = il.GetIcon(idx, ctl::ILD_TRANSPARENT.0).map_err(|e| e.to_string())?;
+    let il: ctl::IImageList =
+        w::UI::Shell::SHGetImageList(shil as i32).map_err(|e| e.to_string())?;
+    let hicon = il
+        .GetIcon(idx, ctl::ILD_TRANSPARENT.0)
+        .map_err(|e| e.to_string())?;
 
     // 源尺寸：image list 不一定给到标称尺寸，要如实报告
     let mut ii = wam::ICONINFO::default();
@@ -192,7 +228,17 @@ unsafe fn grab_one(idx: i32, shil: u32, out: &Path, stem: &str, tag: &str) -> Re
     .map_err(|e| e.to_string())?;
     let hdc = gdi::CreateCompatibleDC(None);
     let old = gdi::SelectObject(hdc, hbmp.into());
-    let draw = wam::DrawIconEx(hdc, 0, 0, hicon, size as i32, size as i32, 0, None, wam::DI_NORMAL);
+    let draw = wam::DrawIconEx(
+        hdc,
+        0,
+        0,
+        hicon,
+        size as i32,
+        size as i32,
+        0,
+        None,
+        wam::DI_NORMAL,
+    );
     let n = (size * size * 4) as usize;
     let buf = if draw.is_ok() {
         std::slice::from_raw_parts(bits as *const u8, n).to_vec()
@@ -220,7 +266,13 @@ unsafe fn grab_one(idx: i32, shil: u32, out: &Path, stem: &str, tag: &str) -> Re
     // ⚠️ 实测：DIB 里是预乘 alpha（半透明像素 100% 满足 max(rgb) <= a）→ PNG 必须反预乘成直通 alpha
     let png = out.join(format!("{stem}.{tag}.png"));
     save_png(&png, size, size, &buf, true)?;
-    Ok(Grab { size, src_w, src_h, cov, png })
+    Ok(Grab {
+        size,
+        src_w,
+        src_h,
+        cov,
+        png,
+    })
 }
 
 /// BGRA(DIB) → PNG；unpre = 是否按 alpha 反预乘（DrawIconEx 混过之后可能是预乘的）
@@ -238,7 +290,8 @@ fn save_png(path: &Path, w: u32, h: u32, bgra: &[u8], unpre: bool) -> Result<(),
         rgba.extend_from_slice(&[un(px[2]), un(px[1]), un(px[0]), px[3]]);
     }
     let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("缓冲尺寸不符")?;
-    img.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())
 }
 
 /* ── running ───────────────────────────────────────────────────────── */
@@ -262,7 +315,9 @@ fn cmd_running(want: &[String]) {
         if r.exe.is_empty() {
             continue;
         }
-        let e = agg.entry(r.exe.to_lowercase()).or_insert((0, 0, String::new()));
+        let e = agg
+            .entry(r.exe.to_lowercase())
+            .or_insert((0, 0, String::new()));
         e.0 += 1;
         if r.iconic {
             e.1 += 1;
@@ -285,7 +340,10 @@ fn cmd_running(want: &[String]) {
     }
 }
 
-unsafe extern "system" fn enum_cb(hwnd: ws::Foundation::HWND, lparam: ws::Foundation::LPARAM) -> windows_sys::core::BOOL {
+unsafe extern "system" fn enum_cb(
+    hwnd: ws::Foundation::HWND,
+    lparam: ws::Foundation::LPARAM,
+) -> windows_sys::core::BOOL {
     use ws::UI::WindowsAndMessaging as wam;
     let rows = &mut *(lparam as *mut Vec<WinRow>);
     if wam::IsWindowVisible(hwnd) == 0 {
@@ -311,7 +369,11 @@ unsafe extern "system" fn enum_cb(hwnd: ws::Foundation::HWND, lparam: ws::Founda
     let title = String::from_utf16_lossy(&buf[..len as usize]);
     let mut pid = 0u32;
     wam::GetWindowThreadProcessId(hwnd, &mut pid);
-    rows.push(WinRow { exe: proc_exe(pid), title, iconic: wam::IsIconic(hwnd) != 0 });
+    rows.push(WinRow {
+        exe: proc_exe(pid),
+        title,
+        iconic: wam::IsIconic(hwnd) != 0,
+    });
     1
 }
 
@@ -336,17 +398,28 @@ unsafe fn proc_exe(pid: u32) -> String {
 fn cmd_launch(path: &str, args: &[String]) {
     let op = wide("open");
     let file = wide(path);
-    let params = if args.is_empty() { Vec::new() } else { wide(&args.join(" ")) };
+    let params = if args.is_empty() {
+        Vec::new()
+    } else {
+        wide(&args.join(" "))
+    };
     let r = unsafe {
         ws::UI::Shell::ShellExecuteW(
             std::ptr::null_mut(),
             op.as_ptr(),
             file.as_ptr(),
-            if params.is_empty() { std::ptr::null() } else { params.as_ptr() },
+            if params.is_empty() {
+                std::ptr::null()
+            } else {
+                params.as_ptr()
+            },
             std::ptr::null(),
             ws::UI::WindowsAndMessaging::SW_SHOWNORMAL,
         )
     };
     let code = r as isize;
-    println!("ShellExecuteW(\"{path}\") -> {code} ({})", if code > 32 { "OK" } else { "FAIL" });
+    println!(
+        "ShellExecuteW(\"{path}\") -> {code} ({})",
+        if code > 32 { "OK" } else { "FAIL" }
+    );
 }

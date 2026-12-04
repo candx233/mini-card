@@ -114,9 +114,7 @@ pub fn place_menu(
 ) -> (f64, f64) {
     let (ix, iy, iw, ih) = icon;
     let (wx, wy, ww, wh) = work;
-    let x = (ix + iw / 2.0 - mw)
-        .min(wx + ww - GAP - mw)
-        .max(wx + GAP);
+    let x = (ix + iw / 2.0 - mw).min(wx + ww - GAP - mw).max(wx + GAP);
     let mut y = iy - GAP - mh;
     if y < wy + GAP {
         y = (iy + ih + GAP).min(wy + wh - GAP - mh).max(wy + GAP);
@@ -262,7 +260,11 @@ fn ensure(app: &AppHandle, pos: (f64, f64)) -> Option<WebviewWindow> {
     }
     let (ww, wh) = window_size();
     let s = crate::Config::load().settings;
-    let dark = if matches!(s.theme, crate::config::Theme::Light) { 0 } else { 1 };
+    let dark = if matches!(s.theme, crate::config::Theme::Light) {
+        0
+    } else {
+        1
+    };
     let url = format!("menu.html?dark={dark}");
     let win = match WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
         .title("MiniCard · Menu")
@@ -318,7 +320,9 @@ fn ensure(app: &AppHandle, pos: (f64, f64)) -> Option<WebviewWindow> {
 /// + 子类 `WM_NCCALCSIZE=0`（客户区 = 窗口矩形，否则 webview 会被标题栏挤小一截）+ DWM 三个属性。
 /// ⚠️ 与 `apply_glass_chrome` 的唯一区别 = **不注册桌面层锁**（菜单要能激活、要能压在别家窗口上）。
 fn apply_menu_chrome(w: &WebviewWindow) {
-    let Some(hwnd) = crate::hwnd_of(w) else { return };
+    let Some(hwnd) = crate::hwnd_of(w) else {
+        return;
+    };
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, GWLP_WNDPROC,
@@ -386,7 +390,7 @@ unsafe extern "system" fn menu_wnd_proc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, STYLESTRUCT, GWL_STYLE,
+        CallWindowProcW, DefWindowProcW, GWL_STYLE, STYLESTRUCT,
     };
     match msg {
         0x0083 => return 0,          // WM_NCCALCSIZE：客户区 = 窗口矩形
@@ -468,13 +472,28 @@ mod tests {
     #[test]
     fn menu_html_css_matches_geometry() {
         let html = include_str!("../../web/menu.html");
-        let css = html.split("<style>").nth(1).expect("menu.html 没找到 <style>");
+        let css = html
+            .split("<style>")
+            .nth(1)
+            .expect("menu.html 没找到 <style>");
         let css = css.split("</style>").next().unwrap();
-        assert!(css.contains(&format!("width: {}px", MENU_W as i64)), "菜单盒宽");
-        assert!(css.contains(&format!("padding: {}px", MENU_PAD as i64)), "菜单盒内边距");
-        assert!(css.contains(&format!("gap: {}px", ITEM_GAP as i64)), "项间距");
+        assert!(
+            css.contains(&format!("width: {}px", MENU_W as i64)),
+            "菜单盒宽"
+        );
+        assert!(
+            css.contains(&format!("padding: {}px", MENU_PAD as i64)),
+            "菜单盒内边距"
+        );
+        assert!(
+            css.contains(&format!("gap: {}px", ITEM_GAP as i64)),
+            "项间距"
+        );
         assert!(css.contains("border: 1px solid"), "菜单盒描边");
-        assert!(css.contains(&format!("height: {}px", ITEM_H as i64)), "行高");
+        assert!(
+            css.contains(&format!("height: {}px", ITEM_H as i64)),
+            "行高"
+        );
         assert!(css.contains("border-radius: 12px"), "菜单圆角 12");
         assert!(css.contains("border-radius: 8px"), "高亮圆角 8");
         assert!(css.contains("padding: 0 10px"), "项内左右 10");
@@ -506,7 +525,10 @@ mod tests {
         // 任务栏在屏幕顶部：图标的 rect 在工作区上方（y=10 < 工作区上沿 48）
         let work = (0.0, 48.0, 1920.0, 1032.0);
         let (_, y) = place_menu((900.0, 10.0, 24.0, 24.0), work, MENU_W, menu_h());
-        assert_eq!(y, 56.0, "下方 8px 也放不下 → 夹回工作区上沿 + 8（仍与图标不相交：图标底 34）");
+        assert_eq!(
+            y, 56.0,
+            "下方 8px 也放不下 → 夹回工作区上沿 + 8（仍与图标不相交：图标底 34）"
+        );
         assert!(y >= 48.0 + GAP && y + menu_h() <= 48.0 + 1032.0 - GAP);
         assert!(y >= 34.0, "与图标不相交");
 
@@ -526,7 +548,10 @@ mod tests {
         let html = include_str!("../../web/menu.html");
         assert_eq!(html.matches("data-id=\"").count(), ITEMS.len());
         for (id, text) in ITEMS {
-            assert!(html.contains(&format!("data-id=\"{id}\"")), "menu.html 缺 data-id={id}");
+            assert!(
+                html.contains(&format!("data-id=\"{id}\"")),
+                "menu.html 缺 data-id={id}"
+            );
             assert!(html.contains(text), "menu.html 缺文案「{text}」");
         }
     }

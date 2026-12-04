@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager};
 use windows::core::{implement, Ref, Result as WinResult};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, POINTL};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
     IDataObject, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
 };
@@ -27,7 +28,6 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW};
 
 /// 拖放回调（都在 UI 线程上调用）：坐标是**窗内物理 px**（与 wry 的 DragDropEvent 同口径）。
@@ -112,7 +112,11 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> WinResult<()> {
         let paths = data.as_ref().map(hdrop_paths).unwrap_or_default();
-        crate::mlog(&format!("dock drop(own): DragEnter hwnd={:?} paths={}", self.hwnd, paths.len()));
+        crate::mlog(&format!(
+            "dock drop(own): DragEnter hwnd={:?} paths={}",
+            self.hwnd,
+            paths.len()
+        ));
         let ok = !paths.is_empty();
         *self.valid.borrow_mut() = ok;
         let eff = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
@@ -168,7 +172,11 @@ impl IDropTarget_Impl for Target_Impl {
         *self.valid.borrow_mut() = false;
         unsafe {
             if !effect.is_null() {
-                *effect = if paths.is_empty() { DROPEFFECT_NONE } else { DROPEFFECT_COPY };
+                *effect = if paths.is_empty() {
+                    DROPEFFECT_NONE
+                } else {
+                    DROPEFFECT_COPY
+                };
             }
         }
         if was && !paths.is_empty() {
@@ -226,7 +234,11 @@ fn register_all(parent: HWND, hooks: &Rc<Hooks>) -> usize {
 
 /// 异步安装（建窗时调用）：WebView2 的子窗是异步出生的，装不上就每 250ms 重试一次，
 /// 最多 6s；成功后不再重复装。`hooks_of` 在主线程上被调用（构造 Rc，不能跨线程）。
-pub fn install_async(app: AppHandle, label: &'static str, hooks_of: fn(tauri::WebviewWindow) -> Hooks) {
+pub fn install_async(
+    app: AppHandle,
+    label: &'static str,
+    hooks_of: fn(tauri::WebviewWindow) -> Hooks,
+) {
     std::thread::Builder::new()
         .name("mc-dock-drop".into())
         .spawn(move || {
@@ -241,7 +253,7 @@ pub fn install_async(app: AppHandle, label: &'static str, hooks_of: fn(tauri::We
                 let Some(hwnd) = crate::hwnd_of(&win) else {
                     continue;
                 };
-                let hwnd_val = hwnd as isize;   // 裸指针 !Send：转成整数带进主线程闭包
+                let hwnd_val = hwnd as isize; // 裸指针 !Send：转成整数带进主线程闭包
                 let (tx, rx) = std::sync::mpsc::channel::<usize>();
                 let win2 = win.clone();
                 let app2 = app.clone();

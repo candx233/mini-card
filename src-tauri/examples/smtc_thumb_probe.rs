@@ -13,13 +13,19 @@ fn main() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let mgr = SessionManager::RequestAsync().expect("RequestAsync").join().expect("join");
+    let mgr = SessionManager::RequestAsync()
+        .expect("RequestAsync")
+        .join()
+        .expect("join");
     let sessions = mgr.GetSessions().unwrap();
     let n = sessions.Size().unwrap();
     let mut pick: Option<Session> = None;
     for i in 0..n {
         let s = sessions.GetAt(i).unwrap();
-        let app = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+        let app = s
+            .SourceAppUserModelId()
+            .map(|h| h.to_string())
+            .unwrap_or_default();
         if app.to_lowercase().contains("cloudmusic") {
             pick = Some(s);
         }
@@ -50,9 +56,20 @@ fn main() {
             .GetPlaybackInfo()
             .ok()
             .and_then(|i| i.PlaybackStatus().ok())
-            .map(|st| format!("{:?}", st).replace("GlobalSystemMediaTransportControlsSessionPlaybackStatus(", "").replace(")", ""))
+            .map(|st| {
+                format!("{:?}", st)
+                    .replace(
+                        "GlobalSystemMediaTransportControlsSessionPlaybackStatus(",
+                        "",
+                    )
+                    .replace(")", "")
+            })
             .unwrap_or_default();
-        let (title, tl, th) = match s.TryGetMediaPropertiesAsync().ok().and_then(|op| op.join().ok()) {
+        let (title, tl, th) = match s
+            .TryGetMediaPropertiesAsync()
+            .ok()
+            .and_then(|op| op.join().ok())
+        {
             Some(p) => {
                 let title = p.Title().map(|h| h.to_string()).unwrap_or_default();
                 let (len, hash) = match p.Thumbnail() {

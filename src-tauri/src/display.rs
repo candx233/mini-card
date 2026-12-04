@@ -24,7 +24,12 @@ fn r4_of(r: &RECT) -> R4 {
 }
 
 fn rect_of(r: R4) -> RECT {
-    RECT { left: r.0, top: r.1, right: r.2, bottom: r.3 }
+    RECT {
+        left: r.0,
+        top: r.1,
+        right: r.2,
+        bottom: r.3,
+    }
 }
 
 /* ────────────────────────── 纯几何（可单测） ────────────────────────── */
@@ -138,10 +143,16 @@ mod tests {
     #[test]
     fn clamp_keeps_position_inside_work() {
         let work = (0, 0, 1920, 1040); // 下边被任务栏占掉
-        // 右侧屏外：x 夹到右沿内 margin；y 保留
-        assert_eq!(clamp_into((2100, 300, 2340, 420), work, 8), (1920 - 240 - 8, 300));
+                                       // 右侧屏外：x 夹到右沿内 margin；y 保留
+        assert_eq!(
+            clamp_into((2100, 300, 2340, 420), work, 8),
+            (1920 - 240 - 8, 300)
+        );
         // 底部屏外：y 夹回；x 保留
-        assert_eq!(clamp_into((100, 1100, 340, 1220), work, 8), (100, 1040 - 120 - 8));
+        assert_eq!(
+            clamp_into((100, 1100, 340, 1220), work, 8),
+            (100, 1040 - 120 - 8)
+        );
         // 左上屏外（负坐标，副屏被拔后常见）：夹到 0+margin
         assert_eq!(clamp_into((-500, -300, -260, -180), work, 8), (8, 8));
         // 已在工作区内：原样

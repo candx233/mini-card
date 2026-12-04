@@ -706,6 +706,12 @@ fn launch_result(item_path: &str, args: &str) -> String {
 }
 
 /// 已有窗口 → 激活它：`Some("minimized" | "activated")`；真的没有窗口才 `None`（允许启动）。
+///
+/// 2026-11-30：Dock 点击**不再激活托盘态的隐藏窗**。外部 `ShowWindow` 拽出来的 Electron
+/// 主窗画得出、键盘能打字，但鼠标点击全被吞（QQ 内部仍认为窗口 hidden），是个死窗；
+/// Windows 原生桌面图标在应用进托盘后也是直接开新实例。所以这里没有可见窗就返回 `None`，
+/// 交给 `click()` 走 `ShellExecute` 启动新实例，由 QQ 自己的单实例逻辑把窗口恢复出来。
+/// `activate_app`（通知点击）仍保留隐藏窗激活逻辑，两边口径按场景各自定。
 fn activate_item(key: &str) -> Option<&'static str> {
     let wins = all_windows();
 
@@ -719,7 +725,13 @@ fn activate_item(key: &str) -> Option<&'static str> {
         return Some(activate_visible(w));
     }
 
-    // ② 隐藏窗（QQ 关到托盘走这条）：按「像主窗」排序后逐个拉起、验内容
+    // ② 只有隐藏窗（应用关到托盘）：默认不激活死窗，回 None 让 `click()` 启动新实例。
+    //    需要旧的「拉起隐藏窗」行为做 A/B 时，设 MC_DOCK_ACTIVATE_HIDDEN=1。
+    if std::env::var("MC_DOCK_ACTIVATE_HIDDEN").is_err() {
+        return None;
+    }
+
+    // ③ 旧路径（默认停用）：按「像主窗」排序后逐个拉起、验内容
     let cands = ranked_item(&wins, key, false);
     if cands.is_empty() {
         return None;

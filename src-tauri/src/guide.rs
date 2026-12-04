@@ -17,22 +17,20 @@
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
+use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
     GetDeviceCaps, GetMonitorInfoW, InvalidateRect, LineTo, MonitorFromRect, MoveToEx, ReleaseDC,
-    SelectObject, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
-    PS_SOLID,
+    SelectObject, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID,
 };
-use std::sync::OnceLock;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetSystemMetrics,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, RegisterClassW,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, LWA_COLORKEY, SM_CXVIRTUALSCREEN,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
+    CreateWindowExW, DefWindowProcW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, RegisterClassW, SetLayeredWindowAttributes, SetWindowPos,
+    ShowWindow, LWA_COLORKEY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
@@ -69,7 +67,11 @@ pub fn is_moving() -> bool {
 /* ────────────────────────── 纯几何（可单测） ────────────────────────── */
 
 /// 在候选目标里挑最近的：返回 (位移, 线所在坐标, 对齐对象)
-fn axis_match(own: [i32; 3], targets: &[(i32, Option<R4>)], tol: i32) -> Option<(i32, i32, Option<R4>)> {
+fn axis_match(
+    own: [i32; 3],
+    targets: &[(i32, Option<R4>)],
+    tol: i32,
+) -> Option<(i32, i32, Option<R4>)> {
     let mut best: Option<(i32, i32, Option<R4>)> = None;
     let mut best_abs = i32::MAX;
     for o in own {
@@ -86,7 +88,12 @@ fn axis_match(own: [i32; 3], targets: &[(i32, Option<R4>)], tol: i32) -> Option<
 
 /// 算出磁吸位移与要画的辅助线（屏幕物理 px；线跨「被拖卡 ∪ 对齐对象」）。
 /// `others` = 其它卡片的窗口矩形；`work` = 被拖卡所在显示器的工作区（对齐屏幕边用）。
-pub fn align_offset(cur: R4, others: &[R4], work: Option<R4>, tol: i32) -> (i32, i32, Vec<[i32; 4]>) {
+pub fn align_offset(
+    cur: R4,
+    others: &[R4],
+    work: Option<R4>,
+    tol: i32,
+) -> (i32, i32, Vec<[i32; 4]>) {
     let mut xt: Vec<(i32, Option<R4>)> = Vec::new();
     let mut yt: Vec<(i32, Option<R4>)> = Vec::new();
     for o in others {
@@ -169,7 +176,11 @@ fn scale_of(hwnd: HWND) -> f64 {
         }
         let dpi = GetDeviceCaps(dc, LOGPIXELSX as i32);
         ReleaseDC(hwnd, dc);
-        if dpi <= 0 { 1.0 } else { dpi as f64 / 96.0 }
+        if dpi <= 0 {
+            1.0
+        } else {
+            dpi as f64 / 96.0
+        }
     }
 }
 
@@ -293,7 +304,10 @@ fn set_lines(lines: Vec<[i32; 4]>) {
     unsafe {
         // 只脏「旧线的条带 + 新线的条带」（竖线 1px 宽、横线 1px 高，各扩 2px 吃掉线宽）：
         // WM_PAINT 里也只填 ps.rcPaint —— 一次对齐变化 = 几条 1px 宽的窄条，而不是整屏。
-        let (ox, oy) = (ORIG_X.load(Ordering::Relaxed), ORIG_Y.load(Ordering::Relaxed));
+        let (ox, oy) = (
+            ORIG_X.load(Ordering::Relaxed),
+            ORIG_Y.load(Ordering::Relaxed),
+        );
         for l in old.iter().chain(lines.iter()) {
             let (xa, ya, xb, yb) = (l[0], l[1], l[2], l[3]);
             let rc = RECT {
@@ -369,9 +383,15 @@ pub fn register(hwnd: HWND) {
             let mut tb = [0u16; 128];
             // 全路径调用：这个 API 只在 debug 自检里用，别进 release 的 import 表（否则告警）
             let n = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
-                hwnd, tb.as_mut_ptr(), tb.len() as i32,
+                hwnd,
+                tb.as_mut_ptr(),
+                tb.len() as i32,
             );
-            if n > 0 { String::from_utf16_lossy(&tb[..n as usize]) } else { String::new() }
+            if n > 0 {
+                String::from_utf16_lossy(&tb[..n as usize])
+            } else {
+                String::new()
+            }
         };
         if !ttl.starts_with("MiniCard") {
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -379,7 +399,11 @@ pub fn register(hwnd: HWND) {
                 .append(true)
                 .open(std::env::temp_dir().join("mc_guide.log"))
             {
-                let _ = writeln!(f, "⚠️ 非卡窗被登记进对齐白名单：hwnd={:?} 标题={:?}", hwnd, ttl);
+                let _ = writeln!(
+                    f,
+                    "⚠️ 非卡窗被登记进对齐白名单：hwnd={:?} 标题={:?}",
+                    hwnd, ttl
+                );
             }
         }
     }
@@ -410,7 +434,12 @@ fn work_area(cur: R4) -> Option<R4> {
         if GetMonitorInfoW(mon, &mut mi) == 0 {
             return None;
         }
-        Some((mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom))
+        Some((
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right,
+            mi.rcWork.bottom,
+        ))
     }
 }
 
@@ -553,7 +582,11 @@ mod tests {
         assert_eq!(dy, 0);
         assert_eq!(lines.len(), 1, "只有一条竖线");
         assert_eq!(lines[0][0], 398, "线画在对齐的 x 上");
-        assert_eq!((lines[0][1], lines[0][3]), (50, 300), "线跨两张卡的并集高度");
+        assert_eq!(
+            (lines[0][1], lines[0][3]),
+            (50, 300),
+            "线跨两张卡的并集高度"
+        );
     }
 
     /// 超容差不动
