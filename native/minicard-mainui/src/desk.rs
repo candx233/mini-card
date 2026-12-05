@@ -12,7 +12,6 @@ use minicard_draw::layout::TextSpec;
 use minicard_draw::text::{draw_text, Mode, TextEngine};
 use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable, Rect};
-use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 
@@ -225,27 +224,6 @@ pub(crate) fn rgba(c: Rgb, a: f32) -> D2D1_COLOR_F {
     x
 }
 
-/// 当前帧是否给「小字正文」补一遍墨（设置页专用，见 [`text_ink`]）。
-static TEXT_INK: AtomicBool = AtomicBool::new(false);
-
-/// 打开「设置页小字补墨」的作用域；离开作用域自动关。
-///
-/// 2026-12-05 用户反馈：设置页「开机自动启动 / 卡片层级」这些行里的小字
-/// 去掉双描边后太淡。这里只给设置页恢复**单侧**补墨（不是原来的 ± 双描边），
-/// 既加墨又不产生左右对称的重影；其他页（卡片 chips 等）仍保持纯单遍。
-pub(crate) struct TextInkGuard;
-
-pub(crate) fn text_ink(on: bool) -> TextInkGuard {
-    TEXT_INK.store(on, Ordering::Relaxed);
-    TextInkGuard
-}
-
-impl Drop for TextInkGuard {
-    fn drop(&mut self) {
-        TEXT_INK.store(false, Ordering::Relaxed);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn text(
     g: &Gfx,
@@ -263,20 +241,9 @@ pub(crate) fn text(
     let mut spec = TextSpec::new(s, size, line);
     spec.weight = weight;
     let col = srgb8(c.0, c.1, c.2);
+    // 只画真字形，不再做双描边补墨：设置页改用 MiSans 真 Medium/Semibold 字面，
+    // 其他页保持单遍；1× 下的字形边缘不会再出现对称重影。
     draw_text(g, &spec, x, y, w, h, Mode::Clip, col, te)?;
-    // 默认只画真字形；设置页由 `text_ink` 作用域打开补墨（见上）。
-    if TEXT_INK.load(Ordering::Relaxed) && size <= 15.0 && weight <= 500 {
-        let (dx, alpha) = if size < 14.0 {
-            (0.18, 0.50)
-        } else {
-            (0.22, 0.55)
-        };
-        let mut c2 = col;
-        c2.a = alpha;
-        // 设置页恢复原来的 ± 双描边（只在这一页）：小字/行标题需要这点墨量才不淡。
-        draw_text(g, &spec, x + dx, y, w, h, Mode::Clip, c2, te)?;
-        draw_text(g, &spec, x - dx, y, w, h, Mode::Clip, c2, te)?;
-    }
     Ok(())
 }
 
@@ -496,6 +463,7 @@ fn chip(
 pub fn paint_body(
     g: &Gfx,
     te: &TextEngine,
+    te_settings: &TextEngine,
     st: &MainState,
     data: &PreviewData,
     hits: &mut HitTable,
@@ -699,7 +667,7 @@ pub fn paint_body(
             g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, -sdisp + page_dy));
             hits.set_offset(0.0, -sdisp);
             hits.set_clip(Some(viewport));
-            let r = crate::settings::paint_content(g, te, st, data, &l, hits);
+            let r = crate::settings::paint_content(g, te_settings, st, data, &l, hits);
             hits.clear_offset();
             hits.set_clip(None);
             g.reset_transform();
@@ -707,7 +675,7 @@ pub fn paint_body(
             if page_dy.abs() > 0.01 {
                 g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, page_dy));
             }
-            let _ = crate::settings::paint_header(g, te, &l);
+            let _ = crate::settings::paint_header(g, te_settings, &l);
             if page_dy.abs() > 0.01 {
                 g.reset_transform();
             }

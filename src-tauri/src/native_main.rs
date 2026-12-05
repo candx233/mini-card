@@ -369,6 +369,8 @@ fn ease_out(t: f32) -> f32 {
 struct NativeMain {
     gfx: Gfx,
     te: TextEngine,
+    /// 设置页专用字体：MiSans 真 Medium/Semibold；取不到时回落到 `te`（雅黑）。
+    settings_te: TextEngine,
     hwnd: HWND,
     anim: Option<PageAnim>,
     /// 已向系统登记 WM_MOUSELEAVE（离开窗口要清 hover）。
@@ -408,6 +410,36 @@ struct NativeMain {
     deck_wheel_at: Option<Instant>,
     /// 卡堆翻页锁：翻一张后 460ms 内不再翻（与 WebView 版 DECK_LOCK 一致）。
     deck_lock_until: Option<Instant>,
+}
+
+/// 设置页字体：优先用主 exe 内嵌并解出的 MiSans 三档真字面；开发态再找 exe 同级 `fonts/`。
+/// 都取不到返回 None（回落到雅黑）。
+fn load_settings_te() -> Option<TextEngine> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(d) = crate::native_embed::ensure_fonts() {
+        dirs.push(d);
+    }
+    if let Some(d) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.join("fonts")))
+    {
+        dirs.push(d);
+    }
+    for dir in dirs {
+        let paths = [
+            dir.join("MiSans-Regular.ttf"),
+            dir.join("MiSans-Medium.ttf"),
+            dir.join("MiSans-Semibold.ttf"),
+        ];
+        if !paths.iter().all(|p| p.exists()) {
+            continue;
+        }
+        let refs: Vec<&std::path::Path> = paths.iter().map(|p| p.as_path()).collect();
+        if let Ok(te) = TextEngine::new_weights(&refs, "MiSans") {
+            return Some(te);
+        }
+    }
+    None
 }
 
 unsafe fn create_window() -> windows::core::Result<HWND> {
@@ -484,6 +516,16 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         gfx.dump_seq_left.set(n);
     }
     let te = TextEngine::from_system("Microsoft YaHei")?;
+    let settings_te = match load_settings_te() {
+        Some(t) => {
+            log("设置页字体：MiSans Regular/Medium/Semibold 就绪");
+            t
+        }
+        None => {
+            log("设置页字体：fonts/ 缺失，回落雅黑");
+            TextEngine::from_system("Microsoft YaHei")?
+        }
+    };
     let state = MainState::from_config(&cfg);
     let mut state = state;
     if let Some(latest) = cfg.settings.pending_update.clone() {
@@ -495,6 +537,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     let me = Box::new(NativeMain {
         gfx,
         te,
+        settings_te,
         hwnd,
         anim: None,
         tracking_mouse: false,
@@ -579,6 +622,7 @@ impl NativeMain {
         let paint_res = desk::paint_body(
             &self.gfx,
             &self.te,
+            &self.settings_te,
             &self.state,
             &self.preview,
             &mut self.hits,

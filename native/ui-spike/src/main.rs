@@ -177,6 +177,8 @@ struct Edit {
 struct App {
     gfx: Gfx,
     te: TextEngine,
+    /// 设置页专用字体：MiSans 真 Medium/Semibold；取不到时回落到 `te`（雅黑）。
+    settings_te: TextEngine,
     dpi: f32,
     log: Log,
     out: PathBuf,
@@ -214,6 +216,21 @@ struct App {
     screen_done: bool,
     /// MC_KEEP_EDIT=1：EDIT 保持到 18s（外部 IME 手打/截图用）
     keep_edit: bool,
+}
+
+/// 设置页字体：从 exe 同级的 `fonts/` 读 MiSans 三档真字面；缺失就返回 None（回落到雅黑）。
+fn load_misans_engine() -> Option<TextEngine> {
+    let dir = std::env::current_exe().ok()?.parent()?.join("fonts");
+    let paths = [
+        dir.join("MiSans-Regular.ttf"),
+        dir.join("MiSans-Medium.ttf"),
+        dir.join("MiSans-Semibold.ttf"),
+    ];
+    if !paths.iter().all(|p| p.exists()) {
+        return None;
+    }
+    let refs: Vec<&std::path::Path> = paths.iter().map(|p| p.as_path()).collect();
+    TextEngine::new_weights(&refs, "MiSans").ok()
 }
 
 impl App {
@@ -302,6 +319,7 @@ impl App {
             let painted = minicard_mainui::desk::paint_body(
                 g,
                 &self.te,
+                &self.settings_te,
                 &self.mainui_state,
                 &self.mainui_data,
                 &mut ui_hits,
@@ -2142,9 +2160,20 @@ fn main() -> Result<()> {
         ));
         let te = TextEngine::from_system("Microsoft YaHei")?;
         log.line("TextEngine::from_system(\"Microsoft YaHei\") 就绪");
+        let settings_te = match load_misans_engine() {
+            Some(t) => {
+                log.line("设置页字体：MiSans Regular/Medium/Semibold 就绪");
+                t
+            }
+            None => {
+                log.line("设置页字体：fonts/ 缺失，回落雅黑");
+                TextEngine::from_system("Microsoft YaHei")?
+            }
+        };
         let app = Box::new(App {
             gfx,
             te,
+            settings_te,
             dpi,
             log,
             out: out.clone(),
