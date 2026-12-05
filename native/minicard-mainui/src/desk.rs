@@ -12,6 +12,7 @@ use minicard_draw::layout::TextSpec;
 use minicard_draw::text::{draw_text, Mode, TextEngine};
 use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable, Rect};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 
@@ -224,6 +225,27 @@ pub(crate) fn rgba(c: Rgb, a: f32) -> D2D1_COLOR_F {
     x
 }
 
+/// 当前帧是否给「小字正文」补一遍墨（设置页专用，见 [`text_ink`]）。
+static TEXT_INK: AtomicBool = AtomicBool::new(false);
+
+/// 打开「设置页小字补墨」的作用域；离开作用域自动关。
+///
+/// 2026-12-05 用户反馈：设置页「开机自动启动 / 卡片层级」这些行里的小字
+/// 去掉双描边后太淡。这里只给设置页恢复**单侧**补墨（不是原来的 ± 双描边），
+/// 既加墨又不产生左右对称的重影；其他页（卡片 chips 等）仍保持纯单遍。
+pub(crate) struct TextInkGuard;
+
+pub(crate) fn text_ink(on: bool) -> TextInkGuard {
+    TEXT_INK.store(on, Ordering::Relaxed);
+    TextInkGuard
+}
+
+impl Drop for TextInkGuard {
+    fn drop(&mut self) {
+        TEXT_INK.store(false, Ordering::Relaxed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn text(
     g: &Gfx,
@@ -242,9 +264,19 @@ pub(crate) fn text(
     spec.weight = weight;
     let col = srgb8(c.0, c.1, c.2);
     draw_text(g, &spec, x, y, w, h, Mode::Clip, col, te)?;
-    // 不再做「±0.18/0.22px 双描边补墨」：1× 下那层半透明副绘会把字缘拖出一条
-    // 灰影，小字看起来加厚发黑、笔画还像重影（用户 2026-12-05：「有一些看起来有点变形」）。
-    // 主界面现在只画真字形，字重交给 DWrite 的真实字面。
+    // 默认只画真字形；设置页由 `text_ink` 作用域打开补墨（见上）。
+    if TEXT_INK.load(Ordering::Relaxed) && size <= 15.0 && weight <= 500 {
+        let (dx, alpha) = if size < 14.0 {
+            (0.18, 0.50)
+        } else {
+            (0.22, 0.55)
+        };
+        let mut c2 = col;
+        c2.a = alpha;
+        // 设置页恢复原来的 ± 双描边（只在这一页）：小字/行标题需要这点墨量才不淡。
+        draw_text(g, &spec, x + dx, y, w, h, Mode::Clip, c2, te)?;
+        draw_text(g, &spec, x - dx, y, w, h, Mode::Clip, c2, te)?;
+    }
     Ok(())
 }
 

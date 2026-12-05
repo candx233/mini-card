@@ -36,7 +36,9 @@ const LINE: Rgb = (227, 229, 233);
 const LINE_SOFT: Rgb = (239, 241, 244);
 const FG: Rgb = (28, 32, 39);
 const MUTED: Rgb = theme::MUTED;
-const MUTED2: Rgb = theme::MUTED2;
+// 设置页的说明文字用 MUTED（比全局 MUTED2 深一档）：13.5px 小字在 1× 下
+// 用 MUTED2 太淡，用户 2026-12-05 反馈「开机自动启动 / 卡片层级那些字看不清」。
+const MUTED2: Rgb = theme::MUTED;
 
 fn panel(g: &Gfx, x: f32, y: f32, w: f32, h: f32) -> Result<()> {
     fill(g, x, y, w, h, 14.0, PANEL)?;
@@ -76,6 +78,7 @@ fn button(
 
 /// 固定页头（S2）：滚动时标题不跟着走，内容在 y=90 以下滚动。
 pub fn paint_header(g: &Gfx, te: &TextEngine, l: &Layout) -> Result<()> {
+    let _ink = crate::desk::text_ink(true);
     fill(g, 64.0, 30.0, l.w - 64.0, 60.0, 0.0, theme::BG)?;
     text(
         g,
@@ -113,6 +116,7 @@ pub fn paint_content(
     l: &Layout,
     hits: &mut HitTable,
 ) -> Result<()> {
+    let _ink = crate::desk::text_ink(true);
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
     let px = l.panel_x();
     let dw = l.panel_w();
@@ -129,7 +133,7 @@ pub fn paint_content(
         "开机自动启动",
         15.0,
         22.0,
-        600,
+        500,
         inner,
         110.0,
         300.0,
@@ -164,7 +168,7 @@ pub fn paint_content(
         "关闭主窗口时",
         15.0,
         22.0,
-        600,
+        500,
         inner,
         177.3,
         300.0,
@@ -218,7 +222,7 @@ pub fn paint_content(
         "卡片层级",
         15.0,
         22.0,
-        600,
+        500,
         inner,
         244.8,
         300.0,
@@ -274,7 +278,7 @@ pub fn paint_content(
     // 通知（面板 313.2..516.2，行界 380.8 / 448.4；文字块按 0.1.5 行内居中）
     panel(g, px, 313.2, dw, 203.0)?;
     text(
-        g, te, "通知", 15.0, 22.0, 600, inner, 325.5, 300.0, 22.0, FG,
+        g, te, "通知", 15.0, 22.0, 500, inner, 325.5, 300.0, 22.0, FG,
     )?;
     text(
         g,
@@ -304,7 +308,7 @@ pub fn paint_content(
         "显示正文",
         15.0,
         22.0,
-        600,
+        500,
         inner,
         393.1,
         300.0,
@@ -339,7 +343,7 @@ pub fn paint_content(
         "每个应用最多",
         15.0,
         22.0,
-        600,
+        500,
         inner,
         460.8,
         300.0,
@@ -400,7 +404,7 @@ pub fn paint_content(
         "天气城市",
         15.0,
         22.0,
-        600,
+        500,
         inner,
         541.3,
         300.0,
@@ -493,7 +497,7 @@ pub fn paint_content(
         "全局热键",
         15.0,
         22.0,
-        600,
+        500,
         inner,
         608.5,
         260.0,
@@ -576,7 +580,7 @@ pub fn paint_content(
         "软件更新",
         15.0,
         22.0,
-        600,
+        500,
         inner,
         692.0,
         260.0,
