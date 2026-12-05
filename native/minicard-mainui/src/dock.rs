@@ -3,8 +3,7 @@
 //! 几何取自 `rects-0.1.5.json`：stage 85,98.8,878×142；左控制卡 85..509、
 //! 右滑杆卡 523..963；底部应用列表从 y=592 开始。视觉继续 self-drawn。
 
-use minicard_draw::color::srgb8;
-use minicard_draw::gradient::{fill_round as grad_fill_round, linear_two};
+use minicard_draw::color::Palette;
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable};
@@ -78,8 +77,8 @@ fn app_icon(
     Ok(())
 }
 
-fn bell(g: &Gfx, x: f32, y: f32) -> Result<()> {
-    icons::draw(g, Icon::Bell, x, y, 20.0, (218, 226, 236), 1.6)
+fn bell(g: &Gfx, x: f32, y: f32, ink: Rgb) -> Result<()> {
+    icons::draw(g, Icon::Bell, x, y, 20.0, ink, 1.6)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -123,6 +122,15 @@ fn row(
         fill(g, x - 16.0, sy, 392.0, 1.0, 0.0, LINE_SOFT)?;
     }
     Ok(())
+}
+
+/// 预览舞台（页内坐标）：`(x, y, w, h)`。
+///
+/// `desk::paint_body` 进滚动图层**之前**要用它把这块挖成透明洞，让主窗 WUC 背板
+/// （当前桌面 + 同一档 blur）透上来；`paint_content` 自己不再挖洞 —— 在
+/// `push_clip_round` 图层里用 COPY 只会清图层，合成时又被页面底色盖回去。
+pub fn preview_stage(l: &Layout) -> (f32, f32, f32, f32) {
+    (l.panel_x(), 98.8, l.panel_w(), 142.0)
 }
 
 /// 只画内容；rail/标题栏已由 `desk::paint_body` 画好。
@@ -188,54 +196,50 @@ pub fn paint_content(
     });
 
     // 预览面板：0.1.5 实测 98.8..292（stage 98.8..240.8 + 底部 meta 行）。
-    fill(g, px, 98.8, dw, 193.2, 14.0, PANEL)?;
-    stroke(g, px, 98.8, dw, 193.2, 14.0, LINE, 1.0)?;
-    let stage = (px, 98.8, dw, 142.0);
-    if let Some(wall) = data.wallpaper.as_ref() {
-        g.push_clip_round(d(stage.0, stage.1, stage.2, stage.3), 12.0)?;
-        let _ = crate::imgcache::draw_cover(g, wall, d(stage.0, stage.1, stage.2, stage.3), 12.0);
-        theme::fill_a(
-            g,
-            d(stage.0, stage.1, stage.2, stage.3),
-            12.0,
-            (245, 248, 252),
-            0.42,
-        )?;
-        g.pop_clip_round();
-    } else {
-        let (sg, ss) = linear_two(
-            160.0,
-            d(stage.0, stage.1, stage.2, stage.3),
-            srgb8(238, 244, 250),
-            srgb8(214, 226, 238),
-        );
-        grad_fill_round(g, d(stage.0, stage.1, stage.2, stage.3), 12.0, &sg, &ss)?;
-    }
-    stroke(g, stage.0, stage.1, stage.2, stage.3, 12.0, LINE, 1.0)?;
-    // 玻璃 Dock 条：高度按真实 Dock 的 64，图标按条目数整体缩放以放下全部应用。
+    // stage 是**透明洞**：透出主窗 WUC 背板（窗口背后的当前桌面 + 同一档模糊），
+    // 不再铺静态壁纸切片；面板白底只铺 stage 以下的 meta 区。
+    // 洞由 `desk::paint_body` 在滚动图层外挖（见 `preview_stage`），这里只补一层浅纱。
+    let stage = preview_stage(l);
+    g.push_clip_round(d(px, 98.8, dw, 193.2), 14.0)?;
+    fill(g, px, 98.8 + 142.0, dw, 193.2 - 142.0, 0.0, PANEL)?;
+    g.pop_clip_round();
+    // 浅色白纱：Dock 页是浅色稿，舞台保持浅玻璃观感；纱要薄，
+    // 不然当前桌面只剩一片白（0.1.5 的舞台本来就是浅色渐变）。
+    // **避开 Dock 条**：条自己走真 Dock 的玻璃渲染（WUC 背板 + `pal.veil`），
+    // 若再垫一层舞台白纱，白纱会叠成双倍、模糊也被冲淡，和桌面上的真条对不上。
     let bar = (px + 20.0, 148.0, dw - 40.0, 64.0);
-    let (bg, bs) = linear_two(
-        180.0,
+    g.push_clip_round_hole(
+        d(stage.0, stage.1, stage.2, stage.3),
+        12.0,
         d(bar.0, bar.1, bar.2, bar.3),
-        srgb8(50, 55, 64),
-        srgb8(26, 30, 37),
-    );
-    grad_fill_round(g, d(bar.0, bar.1, bar.2, bar.3), 22.0, &bg, &bs)?;
-    stroke(g, bar.0, bar.1, bar.2, bar.3, 22.0, (78, 84, 94), 1.0)?;
-    // 顶部一条弱高光
-    fill(
-        g,
-        bar.0 + 14.0,
-        bar.1 + 2.0,
-        bar.2 - 28.0,
-        1.0,
-        0.0,
-        (112, 120, 132),
+        20.0,
     )?;
+    theme::fill_a(
+        g,
+        d(stage.0, stage.1, stage.2, stage.3),
+        12.0,
+        (245, 248, 252),
+        0.24,
+    )?;
+    g.pop_clip_round();
+    stroke(g, px, 98.8, dw, 193.2, 14.0, LINE, 1.0)?;
+    stroke(g, stage.0, stage.1, stage.2, stage.3, 12.0, LINE, 1.0)?;
+    // 玻璃 Dock 条：与桌面上的真 Dock 同一档材质（背板透出 + 白纱 + 1px 边），
+    // 条高 64、圆角 20 照真 Dock；图标仍按条目数整体缩放以放下全部应用。
+    let pal = Palette::new(st.glass_thickness as f32, false)
+        .with_theme(st.theme_dark)
+        .with_accent([accent.0, accent.1, accent.2], st.theme_dark);
+    g.set_color(pal.veil)?;
+    g.fill_round(d(bar.0, bar.1, bar.2, bar.3), 20.0)?;
+    g.set_color(pal.border)?;
+    g.stroke_round(d(bar.0, bar.1, bar.2, bar.3), 20.0, 1.0)?;
     let icon_max = (st.dock_size as f32).clamp(32.0, 56.0);
     let shown = data.dock.len().min(24);
     let gap = 8.0;
-    let avail = (bar.2 - 32.0).max(40.0);
+    // 铃铛槽与真 Dock 同口径：开着「通知融合」时右端留 36px，图标行在剩余区域居中，
+    // 不能把铃铛直接压在最后一个图标上。
+    let bell_w = if st.dock_notify { 36.0 } else { 0.0 };
+    let avail = (bar.2 - 32.0 - bell_w).max(40.0);
     let icon_sz = if shown > 1 {
         ((avail - (shown as f32 - 1.0) * gap) / shown as f32)
             .clamp(20.0, icon_max)
@@ -248,7 +252,7 @@ pub fn paint_content(
         0.0
     };
     let total = step * (shown.max(1) as f32 - 1.0) + icon_sz;
-    let start_x = bar.0 + ((bar.2 - total) * 0.5).max(16.0);
+    let start_x = bar.0 + ((bar.2 - bell_w - total) * 0.5).max(16.0);
     for (i, entry) in data.dock.iter().take(shown).enumerate() {
         let x = start_x + i as f32 * step;
         let y = bar.1 + (bar.3 - icon_sz) * 0.5;
@@ -275,7 +279,14 @@ pub fn paint_content(
             (180, 190, 202),
         )?;
     }
-    bell(g, bar.0 + bar.2 - 44.0, bar.1 + 22.0)?;
+    if st.dock_notify {
+        let ink = (
+            (pal.fg.r * 255.0).round() as u8,
+            (pal.fg.g * 255.0).round() as u8,
+            (pal.fg.b * 255.0).round() as u8,
+        );
+        bell(g, bar.0 + bar.2 - 44.0, bar.1 + 22.0, ink)?;
+    }
     text(
         g,
         te,

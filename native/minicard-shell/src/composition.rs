@@ -1,0 +1,514 @@
+//! WUC（`Windows.UI.Composition`）合成根：窗口的**唯一**合成方式。
+//!
+//! 方案见 `docs/composition-wuc-plan.md`。我们在 2026-12-05 把它定为唯一实现：
+//!   * 合成根 = `DesktopWindowTarget` + 视觉树；内容 = 我们自己的 `CreateSwapChainForComposition` 交换链；
+//!   * 背板 = `CreateBackdropBrush`（采窗口背后的**实时合成结果**）+ 自建 GaussianBlur(σ) + 圆角几何裁剪；
+//!   * 动态壁纸（Wallpaper Engine 等）能直接透进玻璃（G2′ 真机已确认），不需要壁纸切片兜底。
+//!
+//! 可行性证据（`native/wuc-spike` 台架）：
+//!   * 桌面层窗口的背板 = 实时合成结果（换 underlay 颜色窗内跟着变，不只是壁纸）；
+//!   * 背板与「壁纸按 σ=7 高斯模糊」逐像素对得上（MAE 0.29）；
+//!   * 圆角几何裁剪无方角外溢；内容 sprite 盖在背板上，α=0 处透出背板；
+//!   * **没有 DispatcherQueue 时 `Compositor::new` 直接 E_ACCESSDENIED** → 本模块每线程先建 DQ。
+//!
+//! Win2D 之外没有现成的 effect description，这里手写了一个只描述 `CLSID_D2D1GaussianBlur`
+//! 的最小 COM 对象（`IGraphicsEffect` + `IGraphicsEffectSource` + 私有 `IGraphicsEffectD2D1Interop`）。
+
+#![allow(non_snake_case, unused_unsafe)]
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+
+use windows::core::{implement, interface, HRESULT, HSTRING, PCWSTR, GUID, Interface, Result};
+use windows::Foundation::{IPropertyValue, PropertyValue};
+use windows::Graphics::Effects::{
+    IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffect_Impl, IGraphicsEffectSource_Impl,
+};
+use windows::UI::Composition::{
+    CompositionBackdropBrush, CompositionBorderMode, CompositionBrush, CompositionClip,
+    CompositionEffectBrush, CompositionEffectFactory, CompositionEffectSourceParameter,
+    CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, CompositionStretch, Compositor,
+    ContainerVisual, Desktop::DesktopWindowTarget, SpriteVisual, Visual,
+};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_HOSTBACKDROPBRUSH, DWMSBT_NONE,
+};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISwapChain1};
+use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+};
+use windows_numerics::{Vector2, Vector3};
+// `#[interface]` 展开的 vtable 基类按字面量引用这两个名字
+#[allow(unused_imports)]
+use windows_core::{IUnknown, IUnknown_Vtbl};
+
+/// 建窗口时的临时 σ（DIP）。产品路径建好窗口后立刻用
+/// `Gfx::set_backdrop_sigma(外观页的模糊值)` 覆盖它。
+const INITIAL_SIGMA_DIP: f32 = 7.0;
+
+// ───────────────────────────── 高斯模糊 effect 描述 ─────────────────────────────
+
+/// `GRAPHICS_EFFECT_PROPERTY_MAPPING`（只用到 DIRECT 一档）
+const MAPPING_DIRECT: i32 = 1;
+
+const PROP_STANDARD_DEVIATION: u32 = 0; // D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION
+const PROP_OPTIMIZATION: u32 = 1; // D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION
+const PROP_BORDER_MODE: u32 = 2; // D2D1_GAUSSIANBLUR_PROP_BORDER_MODE
+
+const E_INVALIDARG: HRESULT = HRESULT(0x8007_0057u32 as i32);
+const E_BOUNDS: HRESULT = HRESULT(0x8000_000Bu32 as i32);
+
+/// 私有 interop 接口（`windows.graphics.effects.interop.h`，`: public IUnknown`）。
+#[interface("2FC57384-A068-44D7-A331-30982FCF7177")]
+unsafe trait IGraphicsEffectD2D1Interop: IUnknown {
+    fn GetEffectId(&self, id: *mut GUID) -> HRESULT;
+    fn GetNamedPropertyMapping(&self, name: PCWSTR, index: *mut u32, mapping: *mut i32) -> HRESULT;
+    fn GetPropertyCount(&self, count: *mut u32) -> HRESULT;
+    fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT;
+    fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT;
+    fn GetSourceCount(&self, count: *mut u32) -> HRESULT;
+}
+
+/// 高斯模糊描述节点：`source` 是命名输入（`CompositionEffectSourceParameter("backdrop")`）。
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct GaussianBlur {
+    name: HSTRING,
+    /// σ（D2D 口径的 StandardDeviation，像素）
+    sigma: f32,
+    border_mode: i32,
+    optimization: i32,
+    source: Option<IGraphicsEffectSource>,
+}
+
+impl IGraphicsEffectSource_Impl for GaussianBlur_Impl {}
+
+impl IGraphicsEffect_Impl for GaussianBlur_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(self.name.clone())
+    }
+    fn SetName(&self, _name: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for GaussianBlur_Impl {
+    unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
+        if id.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe {
+            *id = windows::Win32::Graphics::Direct2D::CLSID_D2D1GaussianBlur;
+        }
+        HRESULT(0)
+    }
+
+    unsafe fn GetNamedPropertyMapping(
+        &self,
+        name: PCWSTR,
+        index: *mut u32,
+        mapping: *mut i32,
+    ) -> HRESULT {
+        if name.is_null() || index.is_null() || mapping.is_null() {
+            return E_INVALIDARG;
+        }
+        let n = unsafe { name.to_string() }.unwrap_or_default();
+        let idx = match n.as_str() {
+            "StandardDeviation" => PROP_STANDARD_DEVIATION,
+            "Optimization" => PROP_OPTIMIZATION,
+            "BorderMode" => PROP_BORDER_MODE,
+            _ => return E_INVALIDARG,
+        };
+        unsafe {
+            *index = idx;
+            *mapping = MAPPING_DIRECT;
+        }
+        HRESULT(0)
+    }
+
+    unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe { *count = 3 };
+        HRESULT(0)
+    }
+
+    unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
+        if value.is_null() {
+            return E_INVALIDARG;
+        }
+        let pv: Result<IPropertyValue> = match index {
+            PROP_STANDARD_DEVIATION => PropertyValue::CreateSingle(self.sigma).and_then(|v| v.cast()),
+            PROP_OPTIMIZATION => {
+                PropertyValue::CreateUInt32(self.optimization.max(0) as u32).and_then(|v| v.cast())
+            }
+            PROP_BORDER_MODE => {
+                PropertyValue::CreateUInt32(self.border_mode.max(0) as u32).and_then(|v| v.cast())
+            }
+            _ => return E_BOUNDS,
+        };
+        match pv {
+            Ok(pv) => {
+                unsafe { *value = Interface::into_raw(pv) };
+                HRESULT(0)
+            }
+            Err(e) => e.code(),
+        }
+    }
+
+    unsafe fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT {
+        if source.is_null() {
+            return E_INVALIDARG;
+        }
+        if index != 0 {
+            return E_BOUNDS;
+        }
+        match &self.source {
+            Some(s) => {
+                unsafe { *source = Interface::into_raw(s.clone()) };
+                HRESULT(0)
+            }
+            None => {
+                unsafe { *source = std::ptr::null_mut() };
+                HRESULT(0)
+            }
+        }
+    }
+
+    unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe { *count = 1 };
+        HRESULT(0)
+    }
+}
+
+// ───────────────────────────── 每线程合成器 ─────────────────────────────
+
+/// 每个线程一个 Compositor（+ 一个 DispatcherQueue，WUC 强制要求）。
+///
+/// **DispatcherQueue 是硬前置**：没有它 `Compositor::new()` 直接
+/// `E_ACCESSDENIED "The caller must initialize DispatcherQueue on this thread"`。
+/// 之后画面提交靠该线程的消息泵（产品主循环本来每帧 `PeekMessage/DispatchMessage`）。
+struct ThreadCompose {
+    compositor: Compositor,
+    interop: ICompositorInterop,
+    #[allow(dead_code)]
+    graphics: CompositionGraphicsDevice,
+    /// 必须持有：丢了 DQ 就没了
+    #[allow(dead_code)]
+    dq: windows::System::DispatcherQueueController,
+    /// 当前 effect factory 的 σ（像素）→ 工厂；滑条/起雾动画改了要重建
+    factory: RefCell<Option<(f32, CompositionEffectFactory)>>,
+}
+
+thread_local! {
+    static THREAD: RefCell<Option<ThreadCompose>> = const { RefCell::new(None) };
+}
+
+/// 首次调用时建本线程的 DispatcherQueue + Compositor + CompositionGraphicsDevice。
+pub fn ensure_thread(dxgi: &IDXGIDevice) -> Result<()> {
+    THREAD.with(|slot| {
+        if slot.borrow().is_some() {
+            return Ok(());
+        }
+        unsafe {
+            let opts = DispatcherQueueOptions {
+                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_NONE,
+            };
+            let dq = CreateDispatcherQueueController(opts)?;
+            let compositor = Compositor::new()?;
+            let interop: ICompositorInterop = compositor.cast()?;
+            let graphics = interop.CreateGraphicsDevice(dxgi)?;
+            *slot.borrow_mut() = Some(ThreadCompose {
+                compositor,
+                interop,
+                graphics,
+                dq,
+                factory: RefCell::new(None),
+            });
+            Ok(())
+        }
+    })
+}
+
+/// 拿当前 σ 对应的 effect factory（必要时重建）。要求线程合成器已就绪。
+fn factory_for(sigma_px: f32) -> Result<CompositionEffectFactory> {
+    THREAD.with(|slot| {
+        let slot = slot.borrow();
+        let t = slot.as_ref().expect("WucRoot 存在 ⇒ 线程合成器存在");
+        let mut fac = t.factory.borrow_mut();
+        let need = match fac.as_ref() {
+            Some((s, _)) => (*s - sigma_px).abs() > 0.01,
+            None => true,
+        };
+        if need {
+            unsafe {
+                let param: IGraphicsEffectSource =
+                    CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
+                let desc = GaussianBlur {
+                    name: HSTRING::from("BackdropBlur"),
+                    sigma: sigma_px,
+                    border_mode: 1,  // D2D1_BORDER_MODE_HARD
+                    optimization: 1, // D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED
+                    source: Some(param),
+                };
+                let geff: IGraphicsEffect = desc.into();
+                let ef = t.compositor.CreateEffectFactory(&geff)?;
+                *fac = Some((sigma_px, ef));
+            }
+        }
+        Ok(fac.as_ref().expect("刚建好").1.clone())
+    })
+}
+
+/// 从当前 σ 的工厂造一支「背板模糊笔」。
+fn make_backdrop_brush(sigma_px: f32) -> Result<CompositionEffectBrush> {
+    let factory = factory_for(sigma_px)?;
+    let compositor = THREAD.with(|slot| {
+        let slot = slot.borrow();
+        Ok::<_, windows::core::Error>(slot.as_ref().expect("线程合成器存在").compositor.clone())
+    })?;
+    unsafe {
+        let src: CompositionBackdropBrush = compositor.CreateBackdropBrush()?;
+        let ebrush = factory.CreateBrush()?;
+        let srcb: CompositionBrush = src.cast()?;
+        ebrush.SetSourceParameter(&HSTRING::from("backdrop"), &srcb)?;
+        Ok(ebrush)
+    }
+}
+
+fn dpi_scale(dpi: f32) -> f32 {
+    if dpi > 0.0 {
+        dpi / 96.0
+    } else {
+        1.0
+    }
+}
+
+// ───────────────────────────── 每窗口合成根 ─────────────────────────────
+
+/// 一个窗口的 WUC 视觉树：
+/// ```text
+/// DesktopWindowTarget
+///  └─ ContainerVisual（root，BorderMode=Soft）
+///      ├─ SpriteVisual backdrop ← EffectBrush(CreateBackdropBrush → GaussianBlur(σ)) + 圆角 Clip
+///      └─ SpriteVisual content  ← SurfaceBrush(我们的交换链)
+/// ```
+pub struct WucRoot {
+    target: RefCell<Option<DesktopWindowTarget>>,
+    root: ContainerVisual,
+    content: SpriteVisual,
+    backdrop: SpriteVisual,
+    geo: CompositionRoundedRectangleGeometry,
+    brush: RefCell<CompositionEffectBrush>,
+    sigma_px: RefCell<f32>,
+    dpi: f32,
+}
+
+impl WucRoot {
+    /// `backdrop_dip`: `Some((x, y, w, h))` = 整窗逻辑坐标里的背板矩形；`None` = 先不显示背板
+    /// （Dock 这种「窗口里有大片预留、背板只盖一条」的窗口建好后由 `set_backdrop_dip` 补上）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        hwnd: HWND,
+        swap: &IDXGISwapChain1,
+        dxgi: &IDXGIDevice,
+        w_px: u32,
+        h_px: u32,
+        dpi: f32,
+        radius_dip: f32,
+        backdrop_dip: Option<(f32, f32, f32, f32)>,
+    ) -> Result<Self> {
+        ensure_thread(dxgi)?;
+        let scale = dpi_scale(dpi);
+        let sigma_px = (INITIAL_SIGMA_DIP * scale).max(0.0);
+        unsafe {
+            let (compositor, interop) = THREAD.with(|slot| {
+                let slot = slot.borrow();
+                let t = slot.as_ref().expect("ensure_thread 刚建好");
+                Ok::<_, windows::core::Error>((t.compositor.clone(), t.interop.clone()))
+            })?;
+
+            let surface = interop.CreateCompositionSurfaceForSwapChain(swap)?;
+            let sbrush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
+            sbrush.SetStretch(CompositionStretch::Fill)?;
+
+            let root = compositor.CreateContainerVisual()?;
+            let root_v: Visual = root.cast()?;
+            root_v.SetBorderMode(CompositionBorderMode::Soft)?;
+            root_v.SetSize(Vector2 { X: w_px as f32, Y: h_px as f32 })?;
+
+            // 背板：实时采样窗口背后 → 高斯模糊 → 圆角裁剪
+            let bd = compositor.CreateSpriteVisual()?;
+            let bd_v: Visual = bd.cast()?;
+            bd_v.SetBorderMode(CompositionBorderMode::Soft)?;
+            bd_v.SetSize(Vector2 { X: w_px as f32, Y: h_px as f32 })?;
+            bd_v.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })?;
+            bd_v.SetOpacity(0.0)?; // 等调用方给背板矩形再显示
+
+            let ebrush = make_backdrop_brush(sigma_px)?;
+            let ebrush2: CompositionBrush = ebrush.cast()?;
+            bd.SetBrush(&ebrush2)?;
+
+            let g = compositor.CreateRoundedRectangleGeometry()?;
+            g.SetSize(Vector2 { X: w_px as f32, Y: h_px as f32 })?;
+            g.SetCornerRadius(Vector2 { X: radius_dip * scale, Y: radius_dip * scale })?;
+            let clip = compositor.CreateGeometricClipWithGeometry(&g)?;
+            let clip2: CompositionClip = clip.cast()?;
+            bd_v.SetClip(&clip2)?;
+
+            root.Children()?.InsertAtBottom(&bd_v)?;
+
+            // 内容：我们的交换链
+            let content = compositor.CreateSpriteVisual()?;
+            let content_v: Visual = content.cast()?;
+            content_v.SetBorderMode(CompositionBorderMode::Soft)?;
+            content_v.SetSize(Vector2 { X: w_px as f32, Y: h_px as f32 })?;
+            let sbrush2: CompositionBrush = sbrush.cast()?;
+            content.SetBrush(&sbrush2)?;
+            root.Children()?.InsertAtTop(&content_v)?;
+
+            let desktop: ICompositorDesktopInterop = compositor.cast()?;
+            let target = desktop.CreateDesktopWindowTarget(hwnd, false)?;
+            let root_v2: Visual = root.cast()?;
+            target.SetRoot(&root_v2)?;
+
+            // DWM：关掉系统整窗材质；宿主背板开关（HostBackdrop 才强制需要，
+            // 开着也让 DWM 明确知道这个窗口要用宿主背板）
+            let none = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &none as *const _ as *const c_void,
+                std::mem::size_of_val(&none) as u32,
+            );
+            let use_host: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &use_host as *const _ as *const c_void,
+                4,
+            );
+
+            let me = Self {
+                target: RefCell::new(Some(target)),
+                root,
+                content,
+                backdrop: bd,
+                geo: g,
+                brush: RefCell::new(ebrush),
+                sigma_px: RefCell::new(sigma_px),
+                dpi,
+            };
+            match backdrop_dip {
+                Some((x, y, w, h)) => me.set_backdrop_dip(x, y, w, h, radius_dip)?,
+                None => me.hide_backdrop()?,
+            }
+            Ok(me)
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        dpi_scale(self.dpi)
+    }
+
+    /// 背板矩形（窗内 DIP 坐标）。Dock 每帧按条的几何调（条的宽度随 hover 变化）。
+    pub fn set_backdrop_dip(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) -> Result<()> {
+        let bd_v: Visual = self.backdrop.cast()?;
+        let s = self.scale();
+        let (x_px, y_px) = (x * s, y * s);
+        let (w_px, h_px) = ((w * s).max(1.0), (h * s).max(1.0));
+        unsafe {
+            bd_v.SetOffset(Vector3 { X: x_px, Y: y_px, Z: 0.0 })?;
+            bd_v.SetSize(Vector2 { X: w_px, Y: h_px })?;
+            bd_v.SetOpacity(1.0)?;
+            self.geo.SetSize(Vector2 { X: w_px, Y: h_px })?;
+            self.geo
+                .SetCornerRadius(Vector2 { X: radius * s, Y: radius * s })?;
+        }
+        Ok(())
+    }
+
+    fn hide_backdrop(&self) -> Result<()> {
+        let v: Visual = self.backdrop.cast()?;
+        unsafe { v.SetOpacity(0.0)? };
+        Ok(())
+    }
+
+    /// 交换链重建（`ResizeBuffers` 之后调用）：surface / surface brush 要跟着换。
+    pub fn rebuild_surface(&self, swap: &IDXGISwapChain1) -> Result<()> {
+        THREAD.with(|slot| {
+            let slot = slot.borrow();
+            let t = slot.as_ref().expect("WucRoot 存在 ⇒ 线程合成器存在");
+            unsafe {
+                let surface = t.interop.CreateCompositionSurfaceForSwapChain(swap)?;
+                let brush = t.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+                brush.SetStretch(CompositionStretch::Fill)?;
+                let b: CompositionBrush = brush.cast()?;
+                self.content.SetBrush(&b)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// 窗口尺寸变了：root/content/背板几何一起改（背板矩形由调用方重新 set）。
+    pub fn set_size(&self, w_px: u32, h_px: u32) -> Result<()> {
+        let size = Vector2 { X: w_px as f32, Y: h_px as f32 };
+        unsafe {
+            let root_v: Visual = self.root.cast()?;
+            root_v.SetSize(size)?;
+            let content_v: Visual = self.content.cast()?;
+            content_v.SetSize(size)?;
+            let bd_v: Visual = self.backdrop.cast()?;
+            bd_v.SetSize(size)?;
+            self.geo.SetSize(size)?;
+        }
+        Ok(())
+    }
+
+    /// 模糊 σ（DIP）变了：换一支新的 effect brush。
+    ///
+    /// 实测一次 0.0–0.2ms（含 factory 重建），所以外观页滑条补间、通知面板
+    /// 「起雾」动画都可以逐帧调它 —— 不需要可动画属性那套。
+    pub fn set_sigma_dip(&self, sigma_dip: f32) -> Result<()> {
+        let sigma_px = (sigma_dip.max(0.0) * self.scale()).max(0.0);
+        if (*self.sigma_px.borrow() - sigma_px).abs() < 0.01 {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let ebrush = make_backdrop_brush(sigma_px)?;
+        let ebrush2: CompositionBrush = ebrush.cast()?;
+        self.backdrop.SetBrush(&ebrush2)?;
+        *self.sigma_px.borrow_mut() = sigma_px;
+        *self.brush.borrow_mut() = ebrush;
+        if std::env::var_os("MC_WUC_TIME").is_some() {
+            crate::mlog!(
+                "WUC σ={sigma_dip:.2} 换 effect brush 用时 {:.2} ms",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(())
+    }
+
+    /// 整窗圆角（DIP）变了：只改背板裁剪几何的圆角。
+    pub fn set_radius_dip(&self, radius_dip: f32) -> Result<()> {
+        let s = self.scale();
+        unsafe {
+            self.geo
+                .SetCornerRadius(Vector2 { X: radius_dip.max(0.0) * s, Y: radius_dip.max(0.0) * s })?
+        };
+        Ok(())
+    }
+
+    /// 断开合成（换新 Gfx 前调用）：丢掉 DesktopWindowTarget 的 COM 引用，
+    /// DWM 随之放掉这棵视觉树；调用方随后会把整个 `Gfx` drop 干净。
+    pub fn detach(&self) {
+        let _ = self.target.borrow_mut().take();
+    }
+}

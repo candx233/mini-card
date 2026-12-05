@@ -1,6 +1,6 @@
 //! 显示同步：运行时探测每张卡所在显示器的真实刷新率，并把「动画节拍」变成纯函数。
 //!
-//! 背景：卡片窗口走 `WS_EX_NOREDIRECTIONBITMAP` + DComp，`Present(1)` **不等 vblank**，
+//! 背景：卡片窗口走 `WS_EX_NOREDIRECTIONBITMAP` + WUC 合成，`Present(1)` **不等 vblank**，
 //! 所以帧率完全由自己按 deadline 控制。以前短动效写死 5ms（假定 200Hz 屏）、连续补间写死
 //! 16.667ms（假定 60Hz 屏），换台 60Hz/144Hz 机器就一头快一头慢。
 //!
@@ -8,7 +8,7 @@
 //! 1. `MC_REFRESH_HZ` 环境变量覆盖（钳 24..=1000，台架/复核用）；
 //! 2. `DwmGetCompositionTimingInfo(hwnd).rateRefresh`（U32 比，最接近真实 vblank）；
 //! 3. 同一结构里的 `qpcRefreshPeriod`（QPC 10MHz 口径，rateRefresh 不可用时兜底）；
-//! 3b. 卡片窗是 `WS_EX_NOREDIRECTIONBITMAP` + DComp 直接合成，不在 DWM 重定向层里，
+//! 3b. 卡片窗是 `WS_EX_NOREDIRECTIONBITMAP` + 合成器直接合成，不在 DWM 重定向层里，
 //!     `hwind` 版实测恒 E_INVALIDARG；主屏上再试一次桌面整体时序
 //!     （`DwmGetCompositionTimingInfo(NULL)`，DWM 只有一个合成时钟、跟主屏走）；
 //! 4. `MonitorFromWindow` + `GetMonitorInfoW(szDevice)` + `EnumDisplaySettingsW` 的
@@ -199,7 +199,7 @@ pub fn detect(hwnd: HWND) -> DisplayTiming {
     if let Some((hz, source)) = dwm_hz(hwnd) {
         return DisplayTiming::new(hz, source);
     }
-    // 2b) 卡片窗是 `WS_EX_NOREDIRECTIONBITMAP` + DComp 直接合成、不在 DWM 的重定向层里，
+    // 2b) 卡片窗是 `WS_EX_NOREDIRECTIONBITMAP` + 合成器直接合成、不在 DWM 的重定向层里，
     //     实测 `DwmGetCompositionTimingInfo(hwnd)` 恒回 E_INVALIDARG（0x80070057）；
     //     桌面的合成时序（hwnd = NULL）仍然有效，所以主屏上再试一次。
     //     但 DWM 只有**一个**合成时钟（跟主屏的刷新率走），混合刷新率多屏时副屏必须问

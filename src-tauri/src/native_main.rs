@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use minicard_core::config::{CardInstance, CardKind, Config};
 use minicard_core::data::{DataSnapshot, SharedSnap};
@@ -85,36 +85,6 @@ fn default_refresh(kind: &CardKind) -> u64 {
         CardKind::Weather | CardKind::Calendar => 60_000,
         _ => 1000,
     }
-}
-
-fn primary_monitor_size() -> (f32, f32) {
-    unsafe {
-        (
-            GetSystemMetrics(SM_CXSCREEN).max(1) as f32,
-            GetSystemMetrics(SM_CYSCREEN).max(1) as f32,
-        )
-    }
-}
-
-fn downscale_image(src: &Image, max_w: u32) -> Image {
-    if src.w <= max_w || src.w == 0 || src.h == 0 {
-        return src.clone();
-    }
-    let scale = src.w as f32 / max_w as f32;
-    let w = max_w.max(1);
-    let h = ((src.h as f32 / scale).round() as u32).max(1);
-    let mut bgra = vec![0u8; (w * h * 4) as usize];
-    for y in 0..h {
-        let sy = ((y as f32 + 0.5) * scale) as u32;
-        let sy = sy.min(src.h - 1);
-        for x in 0..w {
-            let sx = (((x as f32 + 0.5) * scale) as u32).min(src.w - 1);
-            let so = ((sy * src.w + sx) * 4) as usize;
-            let o = ((y * w + x) * 4) as usize;
-            bgra[o..o + 4].copy_from_slice(&src.bgra[so..so + 4]);
-        }
-    }
-    Image { w, h, bgra }
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -420,10 +390,9 @@ struct NativeMain {
     config: Config,
     preview: PreviewData,
     cover_key: String,
-    /// 壁纸 data URL 的 key，变了才重新解码。
-    wall_key: String,
     cover: Option<Arc<Image>>,
-    wallpaper: Option<Arc<Image>>,
+    /// 上一帧同步给 WUC 合成器的背板 σ（DIP）；外观页滑条变了才重建 effect brush。
+    backdrop_sigma: std::cell::Cell<f32>,
     last_data_hash: u64,
     hits: HitTable,
     hover: Option<u32>,
@@ -433,6 +402,12 @@ struct NativeMain {
     field_text: String,
     last_bounds_save: Instant,
     frame_count: u64,
+    /// 卡堆滚轮累积量（触控板一次手势是几十个 1~3 单位的小 delta）。
+    deck_acc: f32,
+    /// 上一次卡堆滚轮时间：空闲 120ms 清零累积，两次手势不粘连。
+    deck_wheel_at: Option<Instant>,
+    /// 卡堆翻页锁：翻一张后 460ms 内不再翻（与 WebView 版 DECK_LOCK 一致）。
+    deck_lock_until: Option<Instant>,
 }
 
 unsafe fn create_window() -> windows::core::Result<HWND> {
@@ -534,9 +509,8 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         config: cfg.clone(),
         preview: PreviewData::default(),
         cover_key: String::new(),
-        wall_key: String::new(),
         cover: None,
-        wallpaper: None,
+        backdrop_sigma: std::cell::Cell::new(-1.0),
         last_data_hash: 0,
         hits: HitTable::default(),
         hover: None,
@@ -546,6 +520,9 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         field_text: String::new(),
         last_bounds_save: Instant::now(),
         frame_count: 0,
+        deck_acc: 0.0,
+        deck_wheel_at: None,
+        deck_lock_until: None,
     });
     let ptr = Box::into_raw(me);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -572,6 +549,13 @@ fn ptr(hwnd: HWND) -> *mut NativeMain {
 
 impl NativeMain {
     fn paint(&mut self) -> windows::core::Result<()> {
+        // 主窗背板（WUC 合成根）= 预览区里的「当前背景」：σ 跟外观页「毛玻璃模糊强度」
+        // 同一档，和桌面卡完全一致；滑条一变，预览区里的背景立刻跟着糊/清。
+        let sigma = self.state.glass_blur as f32;
+        if (self.backdrop_sigma.get() - sigma).abs() > 0.01 {
+            self.gfx.set_backdrop_sigma(sigma);
+            self.backdrop_sigma.set(sigma);
+        }
         let (page, nav) = if let Some(a) = &self.anim {
             let t = a.t0.elapsed().as_secs_f32() / PAGE_ANIM_SECS;
             if t >= 1.0 {
@@ -702,45 +686,21 @@ impl NativeMain {
         Some(arc)
     }
 
-    fn ensure_wallpaper(&mut self) -> Option<Arc<Image>> {
-        let url = crate::wallpaper_data_url_cached()?;
-        if url == self.wall_key {
-            return self.wallpaper.clone();
-        }
-        let img = minicard_mainui::imgcache::load_data_url(&url)?;
-        // 主界面只把壁纸当背景纹理：降到 960 宽，避免每帧把 4K 位图拷进 D2D。
-        // 预览的玻璃切片也从这张取：卡片最大 240×300，960 源已够 1:1 以上，
-        // 再大的原图对模糊后的玻璃没有可见收益，却要多拷一份几十 MB。
-        let img = downscale_image(&img, 960);
-        let arc = Arc::new(img);
-        self.wall_key = url;
-        self.wallpaper = Some(arc.clone());
-        Some(arc)
-    }
-
-    /// 全量重建：config / 壁纸 / 封面变了才走；1s tick 只更新动态字段。
+    /// 全量重建：config / 封面变了才走；1s tick 只更新动态字段。
     fn rebuild_preview(&mut self) {
         let snap = Self::snapshot();
         let weather = Self::weather_snap();
         let music = crate::media::music_state();
         let cover = self.ensure_cover(music.as_ref());
-        let wallpaper = self.ensure_wallpaper();
         self.preview = PreviewData::build(
             &self.config,
             &snap,
             weather.as_ref(),
             music.as_ref(),
             cover,
-            wallpaper,
             env!("CARGO_PKG_VERSION"),
             Instant::now(),
         );
-        // 卡片预览的真玻璃：按每张卡的桌面位置从壁纸切片 + 同一档模糊。
-        if let Some(wall) = self.preview.wallpaper.clone() {
-            let mon = primary_monitor_size();
-            self.preview
-                .prepare_glass(&self.gfx, &wall, mon, self.dpi, self.state.glass_blur as f32);
-        }
         for (i, item) in self.config.dock.items.iter().enumerate() {
             if let Some(d) = self.preview.dock.get_mut(i) {
                 d.icon_path = crate::dock::ensure_icon(item);
@@ -797,20 +757,70 @@ impl NativeMain {
         let _ = self.paint();
     }
 
+    /// 桌面卡片页的卡堆滚轮：累积到阈值才翻一张，翻完 460ms 内不再翻。
+    ///
+    /// 手感照抄 WebView 版（`index.html` 的 `wheelPush` / `deckStep`）：
+    /// - **累积**：精密触控板一次手势是几十个 1~3 单位的小 delta，攒够 40 才走一步；
+    /// - **不粘连**：120ms 没有新的滚轮就清零，两次手势不互相借力；
+    /// - **反向清零**：来回搓不会正负抵消成「纹丝不动」；
+    /// - **翻页锁**：一次手势只翻一张，让 460ms 的滑动播完；
+    /// - **到头停住**（clamp，不循环），与 WebView 版 `goDeck` 的 clamp 一致。
+    fn deck_wheel(&mut self, delta: f32) {
+        if !delta.is_finite() || delta == 0.0 {
+            return;
+        }
+        // 只认左侧卡堆舞台上的滚轮：右侧面板在本页没有可滚内容，
+        // 在右栏滚动不该把预览卡换掉（顺手把累积量清掉，别让它带到下一次）。
+        let l = Layout::new(self.gfx.w, self.gfx.h);
+        let (dx, dy, dw, dh) = desk::deck_stage(&l);
+        let (mx, my) = self.mouse;
+        if mx < dx || mx > dx + dw || my < dy || my > dy + dh {
+            self.deck_acc = 0.0;
+            return;
+        }
+        const LOCK: Duration = Duration::from_millis(460);
+        const IDLE: Duration = Duration::from_millis(120);
+        const TH: f32 = 40.0;
+        let now = Instant::now();
+        if self.deck_lock_until.is_some_and(|t| now < t) {
+            self.deck_acc = 0.0;
+            self.deck_wheel_at = Some(now);
+            return;
+        }
+        if self
+            .deck_wheel_at
+            .is_none_or(|t| now.duration_since(t) > IDLE)
+        {
+            self.deck_acc = 0.0;
+        }
+        if self.deck_acc != 0.0 && (self.deck_acc > 0.0) != (delta > 0.0) {
+            self.deck_acc = 0.0;
+        }
+        self.deck_wheel_at = Some(now);
+        self.deck_acc += delta;
+        if self.deck_acc.abs() < TH {
+            return;
+        }
+        // 滚轮往前（delta > 0）= 上一张，往后 = 下一张。
+        let dir = if self.deck_acc > 0.0 { -1i32 } else { 1i32 };
+        self.deck_acc = 0.0;
+        let n = self.preview.cards.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.state.selected_card.min(n - 1);
+        let next = (cur as i32 + dir).clamp(0, n as i32 - 1) as usize;
+        if next == cur {
+            return;
+        }
+        self.deck_lock_until = Some(now + LOCK);
+        self.select_card(next);
+    }
+
     fn data_tick(&mut self, hwnd: HWND) {
         let visible = unsafe { !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() };
         if !visible {
             return;
-        }
-        // 壁纸解码可能撞在 COM/WIC 尚未就绪的第一拍；失败后继续重试，直到拿到纹理。
-        if self.preview.wallpaper.is_none() {
-            if let Some(w) = self.ensure_wallpaper() {
-                self.preview.wallpaper = Some(w.clone());
-                let mon = primary_monitor_size();
-                self.preview
-                    .prepare_glass(&self.gfx, &w, mon, self.dpi, self.state.glass_blur as f32);
-                let _ = self.paint();
-            }
         }
         let snap = Self::snapshot();
         let weather = Self::weather_snap();
@@ -1386,12 +1396,12 @@ impl NativeMain {
             }
             appearance::ID_THICKNESS => {
                 let tx = l.inner_x();
-                let tw = (l.panel_w() - 264.0).max(180.0);
+                let tw = (l.panel_w() - 32.0).max(180.0);
                 (DragKind::Thickness, tx, tw)
             }
             appearance::ID_BLUR => {
                 let tx = l.inner_x();
-                let tw = l.panel_w() - 24.0;
+                let tw = (l.panel_w() - 32.0).max(180.0);
                 (DragKind::Blur, tx, tw)
             }
             dock::ID_SIZE => {
@@ -1921,14 +1931,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     let _ = nm.paint();
                 } else if nm.state.page == Page::Desk && !nm.preview.cards.is_empty() {
-                    let n = nm.preview.cards.len();
-                    let cur = nm.state.selected_card.min(n - 1);
-                    let next = if delta > 0.0 {
-                        (cur + n - 1) % n
-                    } else {
-                        (cur + 1) % n
-                    };
-                    nm.select_card(next);
+                    // 卡堆：在左边舞台上上下滚 = 前一张 / 后一张，整条轨道 460ms 滑过去。
+                    nm.deck_wheel(delta);
                 }
             }
             LRESULT(0)

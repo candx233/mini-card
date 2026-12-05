@@ -9,7 +9,6 @@
 use std::cell::RefCell;
 
 use minicard_draw::color::Palette;
-use minicard_draw::glass;
 use minicard_draw::layout::TextSpec;
 use minicard_draw::paint::{fill_round, set_color, stroke_round};
 use minicard_draw::text::{Mode, TextEngine};
@@ -143,15 +142,16 @@ fn ensure_class() -> bool {
 }
 
 /// 弹出菜单并阻塞到有结果。返回选中的下标（None = 取消/点到外面）。
+///
+/// 背景不再是 CPU 壁纸切片：窗口本身是 WUC 合成窗口，背板由合成器采样 + 高斯（见
+/// `minicard_shell::composition`），菜单内容层只压一层暗纱。
 pub fn show(
     anchor: Anchor,
     items: &[Item],
     te: &TextEngine,
     pal: &Palette,
     owner: isize,
-    wall: Option<&glass::Wall>,
     blur: f32,
-    mon: (f32, f32, f32, f32),
 ) -> Option<usize> {
     if items.is_empty() {
         return None;
@@ -224,20 +224,8 @@ pub fn show(
         }
         return None;
     };
-
-    // 玻璃：跟 Dock 同一口径（壁纸切片 + 高斯），菜单才有「浮在桌面上」的质感
-    let pad_px = ((blur * 3.0).max(60.0) * s).round() as i32;
-    let glass_bmp = wall.and_then(|w| {
-        let cap = glass::from_wallpaper(
-            w,
-            (mon.2, mon.3),
-            (x as f32 - mon.0, y as f32 - mon.1),
-            (w_px as u32, h_px as u32),
-            pad_px as f32,
-            blur * s,
-        );
-        gfx.bitmap_from_bgra(&cap.bgra, cap.w, cap.h).ok()
-    });
+    // 背板 σ 跟外观页的模糊强度走（菜单窗口的背板矩形 = 整窗）
+    gfx.set_backdrop_sigma(blur);
 
     ST.with(|s2| {
         let mut st = s2.borrow_mut();
@@ -271,7 +259,7 @@ pub fn show(
             (s.closed, s.hover, s.chosen)
         });
         if closed {
-            let _ = paint(&gfx, te, pal, items, hover, w_dip, h_dip, glass_bmp.as_ref(), pad_px as f32);
+            let _ = paint(&gfx, te, pal, items, hover, w_dip, h_dip);
             let r = chosen;
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -293,7 +281,7 @@ pub fn show(
         if hover != last_hover || first {
             last_hover = hover;
             first = false;
-            let _ = paint(&gfx, te, pal, items, hover, w_dip, h_dip, glass_bmp.as_ref(), pad_px as f32);
+            let _ = paint(&gfx, te, pal, items, hover, w_dip, h_dip);
         }
         let _ = owner; // owner 只用于日志/将来抢焦点
         std::thread::sleep(std::time::Duration::from_millis(4));
@@ -309,48 +297,21 @@ pub fn paint(
     hover: Option<usize>,
     w: f32,
     h: f32,
-    glass: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
-    pad: f32,
 ) -> windows::core::Result<()> {
     unsafe {
         g.begin()?;
         let full = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h };
-        if let Some(b) = glass {
-            // 圆角裁剪后铺壁纸切片，再压一层暗色（比纯色底好看得多）
-            g.push_clip_round(full, RADIUS)?;
-            g.d2d.DrawBitmap(
-                b,
-                Some(&D2D_RECT_F {
-                    left: -pad,
-                    top: -pad,
-                    right: w + pad,
-                    bottom: h + pad,
-                }),
-                1.0,
-                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
-            set_color(
-                g,
-                windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
-                    a: 0.62,
-                    ..pal.bubble_bg
-                },
-            )?;
-            g.d2d
-                .FillRectangle(&full, &g.brush);
-            g.pop_clip();
-        } else {
-            set_color(
-                g,
-                windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
-                    a: 0.96,
-                    ..pal.bubble_bg
-                },
-            )?;
-            fill_round(g, full, RADIUS)?;
-        }
+        // 背板（模糊后的桌面）由合成器垫在窗口下面，这里只压一层暗纱把文字托起来
+        g.push_clip_round(full, RADIUS)?;
+        set_color(
+            g,
+            windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                a: 0.62,
+                ..pal.bubble_bg
+            },
+        )?;
+        g.d2d.FillRectangle(&full, &g.brush);
+        g.pop_clip();
         // 每个 hover 项垫一层强调色 16%
         if let Some(i) = hover.filter(|i| items.get(*i).is_some_and(|it| !it.disabled)) {
             let top = PAD + i as f32 * ROW_H;

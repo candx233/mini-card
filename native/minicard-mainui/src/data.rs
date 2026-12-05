@@ -19,18 +19,8 @@ use minicard_core::config::{CardInstance, CardKind, Config};
 use minicard_core::data::DataSnapshot;
 use minicard_core::media::MusicSnap;
 use minicard_core::weather::WeatherSnap;
-use minicard_draw::glass;
 use minicard_draw::image::Image;
-use minicard_shell::gfx::Gfx;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-
-pub const CARD_W: f32 = 240.0;
-
-/// 预览玻璃切片的四周外扩（DIP）：模糊时边缘不要只采到卡内像素（会糊出一圈硬边）。
-/// 桌面卡用 460px 是为了拖动时切图不露馅；预览不拖动，64px 足够。
-pub const GLASS_PAD: f32 = 64.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct ClockView {
@@ -176,12 +166,6 @@ pub struct PreviewData {
     pub weather: Weather,
     pub music: Music,
     pub cover: Option<Arc<Image>>,
-    pub wallpaper: Option<Arc<Image>>,
-    /// 每张桌面卡自己的「玻璃切片」：壁纸在卡片屏幕位置的那一块 + 模糊，
-    /// 与 `minicard-bin --live` 给 `paint_body` 的是同一种底图。
-    /// 与 `all_cards` 同序；由外壳在 config / 壁纸 / 模糊度变化后调 [`PreviewData::prepare_glass`] 重建。
-    /// 为 `None` 时预览退回深色底（取不到壁纸的兜底），不会拿别的卡的玻璃顶替。
-    pub glass: Vec<Option<ID2D1Bitmap1>>,
     pub todo: Vec<Item>,
     pub calendar: Calendar,
     pub pomo: Pomo,
@@ -238,8 +222,6 @@ impl Default for PreviewData {
                 duration_ms: 0,
             },
             cover: None,
-            wallpaper: None,
-            glass: Vec::new(),
             todo: Vec::new(),
             calendar: clock.calendar(),
             pomo: Pomo::new(),
@@ -250,7 +232,11 @@ impl Default for PreviewData {
 }
 
 impl PreviewData {
-    /// 外壳在 config 变化 / 1s 数据 tick 时调用。`cover` 与 `wallpaper` 由外壳缓存后传入。
+    /// 外壳在 config 变化 / 1s 数据 tick 时调用。`cover` 由外壳缓存后传入。
+    ///
+    /// 预览的玻璃**不再**从静态壁纸切片：主界面预览区是透明洞，卡面直接叠在
+    /// 窗口自己的 WUC 背板（当前桌面实时合成 + 外观页那只 σ）上，
+    /// 与桌面卡走同一条材质路径，动态壁纸也能跟着动。
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         cfg: &Config,
@@ -258,7 +244,6 @@ impl PreviewData {
         weather: Option<&WeatherSnap>,
         music: Option<&MusicSnap>,
         cover: Option<Arc<Image>>,
-        wallpaper: Option<Arc<Image>>,
         version: &str,
         now: Instant,
     ) -> Self {
@@ -351,8 +336,6 @@ impl PreviewData {
             weather,
             music,
             cover,
-            wallpaper,
-            glass: Vec::new(),
             todo,
             calendar: clock.calendar(),
             pomo,
@@ -371,7 +354,6 @@ impl PreviewData {
             weather,
             music,
             self.cover.clone(),
-            self.wallpaper.clone(),
             &self.version,
             now,
         );
@@ -405,67 +387,6 @@ impl PreviewData {
 
     pub fn first_enabled(&self, kind: &CardKind) -> Option<&CardView> {
         self.all_cards.iter().find(|c| c.enabled && &c.kind == kind)
-    }
-
-    /// 按桌面卡的真实屏幕位置切一块壁纸 + 同一档模糊，上传成 `paint_body` 吃的玻璃底图。
-    ///
-    /// 这就是「预览必须接的是桌面卡片本身」那条：桌面卡画的是
-    /// 「壁纸在该位置的切片 → 白纱 → 文字」，预览现在拿同一份材质，
-    /// 不再自己拿整图铺一层半透明糊弄（那样看起来只是一张照片上浮着一个框）。
-    ///
-    /// 只在 config / 壁纸 / 模糊度变化后调用；每张卡一次（≤10 张），静止帧不重建。
-    /// `monitor` 是主屏物理像素尺寸，`dpi` 是主窗 DPI（卡片坐标是 DIP）。
-    pub fn prepare_glass(
-        &mut self,
-        g: &Gfx,
-        wallpaper: &Image,
-        monitor: (f32, f32),
-        dpi: f32,
-        blur: f32,
-    ) {
-        self.glass = vec![None; self.all_cards.len()];
-        if wallpaper.w == 0 || wallpaper.h == 0 || monitor.0 <= 1.0 || monitor.1 <= 1.0 {
-            return;
-        }
-        let wall = glass::Wall {
-            bgra: wallpaper.bgra.clone(),
-            w: wallpaper.w,
-            h: wallpaper.h,
-        };
-        let k = (dpi / 96.0).max(0.5);
-        let sigma = (blur * k).max(0.0);
-        let pad = GLASS_PAD * k;
-        for (i, card) in self.all_cards.iter().enumerate() {
-            let size = (
-                (card.size[0] * k).round().max(1.0) as u32,
-                (card.size[1] * k).round().max(1.0) as u32,
-            );
-            let pos = (card.pos[0] * k, card.pos[1] * k);
-            let cap = glass::from_wallpaper(&wall, monitor, pos, size, pad, sigma);
-            if let Ok(bmp) = g.bitmap_from_bgra(&cap.bgra, cap.w, cap.h) {
-                self.glass[i] = Some(bmp);
-            }
-        }
-    }
-
-    /// 某张卡对应的玻璃底图；`paint_body` 的 rect 用卡片逻辑尺寸（与桌面卡一致）。
-    /// 找不到（未准备 / 合成卡无对应实例 / 上传失败）返回 `None`，由预览走深色兜底。
-    pub fn glass_for(&self, card: &CardView) -> Option<(&ID2D1Bitmap1, D2D_RECT_F)> {
-        let idx = if card.config_index != usize::MAX {
-            card.config_index
-        } else {
-            self.all_cards.iter().position(|c| c.kind == card.kind)?
-        };
-        let bmp = self.glass.get(idx)?.as_ref()?;
-        Some((
-            bmp,
-            D2D_RECT_F {
-                left: -GLASS_PAD,
-                top: -GLASS_PAD,
-                right: card.size[0] + GLASS_PAD,
-                bottom: card.size[1] + GLASS_PAD,
-            },
-        ))
     }
 
     /// 仅用于 ui-spike / 视觉回归：九种卡 + 一组可信的示例快照。
@@ -605,7 +526,6 @@ impl PreviewData {
             Some(&weather),
             Some(&music),
             None,
-            None,
             "0.1.5",
             Instant::now(),
         );
@@ -620,7 +540,6 @@ impl PreviewData {
                 icon_path: None,
             })
             .collect();
-        p.wallpaper = Some(Arc::new(demo_wallpaper()));
         p
     }
 
@@ -783,39 +702,6 @@ fn map_pomo(cfg: &Config) -> Pomo {
     p
 }
 
-/// 演示壁纸：一张 640×360 的深蓝紫渐变 + 两团柔光，仅给 ui-spike 看玻璃/切片效果。
-fn demo_wallpaper() -> Image {
-    let (w, h) = (640u32, 360u32);
-    let mut bgra = vec![0u8; (w * h * 4) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            let u = x as f32 / w as f32;
-            let v = y as f32 / h as f32;
-            let mut r = 26.0 + 44.0 * v + 18.0 * (u * 6.28).sin();
-            let mut g = 32.0 + 34.0 * v + 12.0 * (v * 5.0 + u * 2.0).sin();
-            let mut b = 58.0 + 58.0 * (1.0 - v) + 16.0 * (u * 9.0).cos();
-            // 左下暖光
-            let d1 = ((u - 0.18).powi(2) + (v - 0.82).powi(2)).sqrt();
-            let glow1 = (1.0 - (d1 / 0.42).min(1.0)).powi(2);
-            r += 120.0 * glow1;
-            g += 52.0 * glow1;
-            b += 40.0 * glow1;
-            // 右上冷光
-            let d2 = ((u - 0.84).powi(2) + (v - 0.18).powi(2)).sqrt();
-            let glow2 = (1.0 - (d2 / 0.38).min(1.0)).powi(2);
-            r += 36.0 * glow2;
-            g += 58.0 * glow2;
-            b += 110.0 * glow2;
-            let o = ((y * w + x) * 4) as usize;
-            bgra[o] = b.clamp(0.0, 255.0) as u8;
-            bgra[o + 1] = g.clamp(0.0, 255.0) as u8;
-            bgra[o + 2] = r.clamp(0.0, 255.0) as u8;
-            bgra[o + 3] = 255;
-        }
-    }
-    Image { w, h, bgra }
-}
-
 #[cfg(test)]
 mod tests {    use super::*;
 
@@ -834,7 +720,6 @@ mod tests {    use super::*;
         let p = PreviewData::build(
             &cfg,
             &DataSnapshot::default(),
-            None,
             None,
             None,
             None,

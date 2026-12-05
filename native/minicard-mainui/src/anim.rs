@@ -20,6 +20,8 @@ pub const MISC_NS: u32 = 6_000_000;
 pub const SCROLL_NS: u32 = 7_000_000;
 /// 滚动条显隐：0=设置页，1=Dock 页。
 pub const SCROLLBAR_NS: u32 = 8_000_000;
+/// 卡堆轨道位置（桌面卡片页）：选中卡变了，整条轨道 460ms 缓出追上去。
+pub const DECK_NS: u32 = 9_000_000;
 
 /// 时间常数：约 95% 在 220ms 内到位。
 const TAU: f32 = 0.075;

@@ -38,7 +38,7 @@ extern "system" {
     fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
 }
 
-/// `PW_RENDERFULLCONTENT`：Electron/DComp 窗要这个标志才画内容，否则整块黑
+/// `PW_RENDERFULLCONTENT`：Electron/合成窗要这个标志才画内容，否则整块黑
 const PW_RENDERFULLCONTENT: u32 = 2;
 
 fn base(p: &str) -> &str {

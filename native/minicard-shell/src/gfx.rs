@@ -1,10 +1,15 @@
-//! 呈现层：D3D11 → DXGI 合成交换链（逐像素 alpha）→ DirectComposition 视觉树 → Direct2D 绘制。
+//! 呈现层：D3D11 → DXGI 合成交换链（逐像素 alpha）→ WUC 合成根 → Direct2D 绘制。
 //!
-//! 与 §3.1 主路线一致：窗口 WS_EX_NOREDIRECTIONBITMAP（无重定向表面），内容由合成器直接合成，
+//! 窗口 WS_EX_NOREDIRECTIONBITMAP（无重定向表面），内容由合成器直接合成，
 //! 所以 alpha 是真的逐像素 alpha，不是分层窗口的整窗透明度。
+//!
+//! **合成根只有一种：`Windows.UI.Composition`**（`DesktopWindowTarget` + `ContainerVisual`，
+//! 见 `composition.rs`）。背板 / GPU 模糊 / 几何裁剪都由它给；内容仍然是我们自己的交换链。
 
 use windows::core::{Interface, Result};
 use windows_numerics::Matrix3x2;
+
+use crate::composition::WucRoot;
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -16,9 +21,6 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-};
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
@@ -91,9 +93,8 @@ pub struct Gfx {
     pub brush: ID2D1SolidColorBrush,
     pub swap: IDXGISwapChain1,
     target: Option<ID2D1Bitmap1>,
-    _comp: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    /// 合成根：Windows.UI.Composition（唯一实现，见 `composition.rs`）
+    comp: WucRoot,
     /// 层池：D2D 的 layer 资源**同一时刻只能用一个**，嵌套 push（圆角裁剪 + 不透明度）会报
     /// 0x88990013（LAYER_ALREADY_IN_USE）→ 按嵌套深度各取一层
     layers: std::cell::RefCell<Vec<ID2D1Layer>>,
@@ -104,7 +105,7 @@ pub struct Gfx {
     pub w: f32, // DIPs
     pub h: f32,
     pub dpi: f32,
-    /// 超采样倍率：1 = 正常；2 = swapchain 2× 像素渲染、DComp 0.5 缩放显示。
+    /// 超采样倍率：1 = 正常；2 = swapchain 2× 像素渲染，由 CompositionSurfaceBrush Fill 拉伸回窗口尺寸。
     pub scale: f32,
     /// 设了就把每帧的面板缓冲读回来落盘（BGRA 原始像素 + `<path>.txt` 里的 "宽x高"）
     pub dump: Option<std::path::PathBuf>,
@@ -128,8 +129,11 @@ impl Gfx {
     }
 
     /// `ss` = 超采样倍率：swapchain 按 ss× 像素建，D2D 上下文带 ss 倍基础变换，
-    /// DComp visual 按 1/ss 缩放显示。**逻辑坐标（DIP）与 `w/h` 不变**，命中测试不用改；
+    /// 合成根按 1/ss 缩放显示。**逻辑坐标（DIP）与 `w/h` 不变**，命中测试不用改；
     /// 文字与矢量图形因此在 ss 倍分辨率上栅格化，再降采样到屏幕。
+    ///
+    /// 背板默认覆盖**整个窗口**（卡 / 菜单 / 主界面 / 通知面板都是这种形状）。
+    /// Dock 那种「窗口含大片预留、背板只盖一条」的窗口用 `new_scaled_with_backdrop`。
     pub fn new_scaled(
         hwnd: HWND,
         w_px: u32,
@@ -137,6 +141,30 @@ impl Gfx {
         dpi: f32,
         radius_dip: f32,
         ss: u32,
+    ) -> Result<Self> {
+        let w_dip = w_px as f32 * 96.0 / dpi;
+        let h_dip = h_px as f32 * 96.0 / dpi;
+        Self::new_scaled_with_backdrop(
+            hwnd,
+            w_px,
+            h_px,
+            dpi,
+            radius_dip,
+            ss,
+            Some((0.0, 0.0, w_dip, h_dip)),
+        )
+    }
+
+    /// `backdrop_dip = None`：先不显示背板（等调用方 `set_backdrop_dip` 给出矩形）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_scaled_with_backdrop(
+        hwnd: HWND,
+        w_px: u32,
+        h_px: u32,
+        dpi: f32,
+        radius_dip: f32,
+        ss: u32,
+        backdrop_dip: Option<(f32, f32, f32, f32)>,
     ) -> Result<Self> {
         let ss = ss.max(1).min(4);
         let (sw, sh) = (w_px * ss, h_px * ss);
@@ -210,20 +238,8 @@ impl Gfx {
             let target_image: ID2D1Image = target.cast()?;
             d2d.SetTarget(Some(&target_image));
 
-            let comp: IDCompositionDevice = DCompositionCreateDevice2(&dxgi_dev)?;
-            let comp_target = comp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = comp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            if ss > 1 {
-                // 2× 缓冲区按 1/2 缩回窗口逻辑尺寸；DComp 在 2:1 下每输出像素采 4 个输入像素（盒式均值）
-                let inv = 1.0f32 / ss as f32;
-                let m = Matrix3x2 { M11: inv, M22: inv, ..Default::default() };
-                let mt = comp.CreateMatrixTransform()?;
-                mt.SetMatrix(&m)?;
-                visual.SetTransform(&mt)?;
-            }
-            comp_target.SetRoot(&visual)?;
-            comp.Commit()?;
+            let comp = WucRoot::new(hwnd, &swap, &dxgi_dev, w_px, h_px, dpi, radius_dip, backdrop_dip)
+                .inspect_err(|e| crate::mlog!("WUC 合成根创建失败: {e:?}"))?;
 
             let brush = d2d.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, None)?;
             let first_layer = d2d.CreateLayer(None)?;
@@ -245,9 +261,7 @@ impl Gfx {
                 brush,
                 swap,
                 target: Some(target),
-                _comp: comp,
-                _target: comp_target,
-                _visual: visual,
+                comp,
                 layers: std::cell::RefCell::new(vec![first_layer]),
                 depth: std::cell::Cell::new(0),
                 clip,
@@ -269,8 +283,8 @@ impl Gfx {
         }
     }
 
-    /// 主窗可缩放：只重建 swapchain buffer + D2D target，**不重建 DComp target/visual**。
-    /// 重造整个 `Gfx` 会撞 `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`（P0 S2 实测），
+    /// 主窗可缩放：只重建 swapchain buffer + D2D target + 合成 surface，**不重建 DesktopWindowTarget**。
+    /// 重造整个 `Gfx` 会在同一 HWND 上重复建合成目标（P0 S2 实测），
     /// 所以主窗 resize 必须走这里。
     pub fn resize(&mut self, w_px: u32, h_px: u32, dpi: f32) -> Result<()> {
         unsafe {
@@ -300,6 +314,12 @@ impl Gfx {
             self.dpi = dpi;
             self.w = w_px as f32 * 96.0 / dpi;
             self.h = h_px as f32 * 96.0 / dpi;
+            // WUC 的 surface 绑的是交换链缓冲：ResizeBuffers 之后必须换一根 surface brush
+            // （D5 实测；不换会黑屏/停在旧帧）。
+            if let Err(e) = self.comp.rebuild_surface(&self.swap) {
+                crate::mlog!("WUC surface 重建失败: {e:?}");
+            }
+            let _ = self.comp.set_size(w_px, h_px);
             self.rebuild_clip()?;
             apply_text_raster(&self.d2d, self.scale as u32);
         }
@@ -308,7 +328,7 @@ impl Gfx {
 
     /// 改整窗圆角半径（DIP）：最大化时传 0，还原后再传回 18。
     ///
-    /// 只重建整窗裁剪几何（`push_clip` 用），不动 swapchain / DComp，
+    /// 只重建整窗裁剪几何（`push_clip` 用），不动 swapchain / 合成根，
     /// 所以可以和 `resize` 同一拍调用。窗口圆角是「画出来的」——
     /// 透明窗口没有 DWM 圆角可依赖，`begin()` 清成透明后由 `push_clip` 裁掉四角。
     pub fn set_radius(&mut self, radius_dip: f32) -> Result<()> {
@@ -317,7 +337,23 @@ impl Gfx {
             return Ok(());
         }
         self.radius = r;
+        // 背板裁剪几何是合成器侧的另一个圆角，要一起改，否则背板矩形会露角
+        let _ = self.comp.set_radius_dip(r);
         unsafe { self.rebuild_clip() }
+    }
+
+    /// 背板矩形（窗内 DIP）：Dock 这种「窗口大、玻璃只有一条」的窗口每帧按条的几何调。
+    pub fn set_backdrop_dip(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+        if let Err(e) = self.comp.set_backdrop_dip(x, y, w, h, radius) {
+            crate::mlog!("set_backdrop_dip 失败: {e:?}");
+        }
+    }
+
+    /// 玻璃模糊 σ（DIP）变了（外观页滑条 / 面板起雾动画）：合成器侧重造 effect brush。
+    pub fn set_backdrop_sigma(&self, sigma_dip: f32) {
+        if let Err(e) = self.comp.set_sigma_dip(sigma_dip) {
+            crate::mlog!("set_backdrop_sigma 失败: {e:?}");
+        }
     }
 
     unsafe fn rebuild_clip(&mut self) -> Result<()> {
@@ -459,12 +495,9 @@ impl Gfx {
     }
 
     /// 断开这个窗口的合成（重设尺寸要换一份 Gfx 时先调它）：
-    /// 同一条 HWND 上再 `CreateTargetForHwnd` 会报 DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED。
+    /// 同一个 HWND 上再建 `DesktopWindowTarget` 前，旧的视觉树必须先放掉。
     pub fn detach(&self) {
-        unsafe {
-            let _ = self._target.SetRoot(None);
-            let _ = self._comp.Commit();
-        }
+        self.comp.detach();
     }
 
     pub fn push_clip(&self) -> Result<()> {
@@ -486,6 +519,43 @@ impl Gfx {
 
     pub fn pop_clip(&self) {
         self.pop_layer();
+    }
+
+    /// 在**已画好的内容上挖一个圆角透明的洞**（`D2D1_PRIMITIVE_BLEND_COPY`）。
+    ///
+    /// 主界面预览要用：预览区（卡堆舞台 / 卡片库 tile 预览条 / Dock 舞台 / 外观样本）
+    /// 不再往 D2D 里画壁纸，而是把这块清成 alpha=0，让下面 WUC 合成根的背板
+    /// （窗口背后的**当前**桌面 + 同一档高斯模糊）透上来。洞的 alpha 必须是 0，
+    /// 所以不能用 source-over 填透明色（那样什么也不做），必须 COPY 连 alpha 一起覆盖。
+    ///
+    /// 圆角边缘的亚像素覆盖由 D2D 抗锯齿给出：COPY 下边缘像素按覆盖率把目标
+    /// alpha 压到 0 与 1 之间，所以洞边是软的，不是硬切。
+    pub fn punch_round(&self, rect: D2D_RECT_F, radius: f32) -> Result<()> {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+            return Ok(());
+        }
+        let r = radius.clamp(0.0, w.min(h) * 0.5);
+        unsafe {
+            self.d2d.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            self.brush.SetColor(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            });
+            self.d2d.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &self.brush,
+            );
+            self.d2d.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        }
+        Ok(())
     }
 
     /// 按**任意圆角矩形**裁一层（`push_clip` 的通用版）。
@@ -512,8 +582,63 @@ impl Gfx {
         }
     }
 
+    /// 圆角外框里再挖一个圆角内洞，用于「铺一层底、但避开某个圆角矩形」。
+    ///
+    /// Dock 页预览要用：舞台白纱不能盖到玻璃条，否则条的白纱会叠双倍、
+    /// 四个角还会露出没铺纱的背板（黑角）。几何组用 `ALTERNATE` 填充，
+    /// 内矩形与外框重叠的部分变成洞。
+    pub fn push_clip_round_hole(
+        &self,
+        outer: D2D_RECT_F,
+        outer_r: f32,
+        inner: D2D_RECT_F,
+        inner_r: f32,
+    ) -> Result<()> {
+        unsafe {
+            let a = self.factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                rect: outer,
+                radiusX: outer_r,
+                radiusY: outer_r,
+            })?;
+            let b = self.factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                rect: inner,
+                radiusX: inner_r,
+                radiusY: inner_r,
+            })?;
+            let geos = [Some(a.cast()?), Some(b.cast()?)];
+            let group = self
+                .factory
+                .CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &geos)?;
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: outer,
+                geometricMask: core::mem::ManuallyDrop::new(Some(group.cast()?)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: core::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            let layer = self.next_layer()?;
+            self.d2d.PushLayer(&params, &layer);
+            Ok(())
+        }
+    }
+
     pub fn pop_clip_round(&self) {
         self.pop_layer();
+    }
+
+    /// 轴对齐矩形裁剪（`PushAxisAlignedClip`，**不是图层**）：只裁之后的绘制，
+    /// 不改变合成路径。配合 `punch_round` 用时，洞可以保持圆角，越出矩形外的部分被裁掉。
+    pub fn push_clip_rect(&self, rect: D2D_RECT_F) {
+        unsafe {
+            self.d2d
+                .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip_rect(&self) {
+        unsafe { self.d2d.PopAxisAlignedClip() };
     }
 
     /// 整层不透明度（翻月/翻页那种「淡入 + 位移」用：`opacity` 0.2 → 1）

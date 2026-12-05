@@ -33,7 +33,6 @@ use minicard_core::data::{self, SharedSnap};
 use minicard_core::notify::{NotifyService, NotifySnapshot};
 use minicard_core::{media, weather as wx};
 use minicard_draw::color::Palette;
-use minicard_draw::glass;
 use minicard_draw::paint::{fill_round, set_color, stroke_round};
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
@@ -41,7 +40,7 @@ use minicard_shell::gfx::Gfx;
 use crate::display::{advance_deadline, DisplayTiming};
 
 /// 超采样倍率（环境变量控制，默认 **2×**）：卡片/Dock 按 2× 像素渲染、
-/// DComp 0.5 缩放显示 —— 文字斜边多 4 倍采样，抹平 1× 原生栅格下可见的阶梯毛刺。
+/// 合成器 Fill 拉伸回窗口尺寸 —— 文字斜边多 4 倍采样，抹平 1× 原生栅格下可见的阶梯毛刺。
 ///
 /// 历史：0.1.3 起默认 2×（磨掉 MiSans 大字锯齿台阶，release 实测 9 卡只 +0.9～1.8 单核百分点、
 /// 私有内存 +1.4～1.9 MB）。2026-11-19 全栈换系统雅黑后曾一度改回默认 1×（认为雅黑 hinting
@@ -214,7 +213,7 @@ enum UiEvent {
     /// Dock 拖拽松手（窗内逻辑 x）
     DockDrop { x: f32 },
     /// Dock 右键（窗内坐标 + 屏幕坐标：TrackPopupMenu 要屏幕点）
-    DockMenu { x: f32, y: f32, sx: i32, sy: i32 },
+    DockMenu { x: f32, y: f32 },
     /// 显示器增删 / DPI 变化（WM_DISPLAYCHANGE / WM_DPICHANGED）：0.1.3 保底重采样
     DisplayChanged,
 }
@@ -342,24 +341,12 @@ struct CardWin {
     w: f32,
     h: f32,
     state: State,
-    /// 玻璃位图（按卡片位置裁壁纸）
-    glass: Option<(ID2D1Bitmap1, D2D_RECT_F)>,
-    /// 未模糊壁纸切片的 1/6 降采样 —— 滑条逐帧只糊这张小图，不再重切壁纸。
-    /// 原图不缓存：9 卡 × 200% DPI 的全分辨率切片要几百 MB，留小图只要几 MB。
-    glass_small: Option<glass::Capture>,
-    /// Dock 面板专用：未模糊切片的 **1/2** 降采样。面板开合时要按进度连续糊
-    /// （「背景慢慢起雾」），1/6 的小图只有 0/1/2 三档半径、会一跳一跳，所以单独留一张细的。
-    /// 只有面板会填这张（小 pad、1/3 降采样 ≈ 163×196 ≈ 128KB），其余卡保持 None 省内存。
-    /// 带 pad：这张图单独切过一次，绘制时的目标矩形要用同一个 pad（见 `blur_panel_by`）。
-    glass_raw: Option<(glass::Capture, f32)>,
-    /// 上一帧玻璃实际用的模糊系数（0..1，1 = 配置的目标值）：起雾动画据此判要不要重糊
-    glass_k: f32,
-    /// 上一次重糊的时刻（起雾动画按 ~60fps 节流，不跟 200Hz 逐帧烧 CPU）
-    glass_k_at: Option<Instant>,
     /// 本卡是否是「Dock 通知面板」（不是 config 里的桌面卡）：不参与拖拽/磁吸/落盘
     panel: bool,
     /// Dock 面板的开合动画（`None` = 没有在跑；不是面板的卡恒为 `None`）
     panel_anim: Option<PanelAnim>,
+    /// 面板玻璃当前的「起雾系数」（0..1，1 = 目标 σ）：和 `panel_fog_k` 比，变了才改合成器
+    panel_sigma: f32,
     /// 下次重绘时刻（绝对 deadline：动画期按显示帧整步推进，静置按 refresh_ms）
     next_draw: Instant,
     /// 静置节拍（config 的 refresh_ms，钳到 200ms..60s）
@@ -372,10 +359,6 @@ struct CardWin {
     cfg_idx: usize,
     /// 该窗口的 DPI（客户区像素 → 逻辑点）
     dpi: f32,
-    /// 玻璃位图是按这个屏幕坐标（物理 px）切的
-    slice_origin: (i32, i32),
-    /// 拖动时把玻璃位图整体偏移这么多（逻辑点）——不用每帧重切/重模糊
-    glass_off: (f32, f32),
     /// 遮挡闸门：下次复查时刻 + 上次判定。整块被普通窗口盖住时画了也看不见，
     /// 直接跳过重绘（露出来立刻补一帧）。
     cover_at: Instant,
@@ -389,10 +372,6 @@ struct DockWin {
     gfx: Option<Gfx>,
     t: minicard_cards::dock::Tokens,
     icons: Vec<Option<ID2D1Bitmap1>>,
-    /// 壁纸切片（与卡片同一口径：pad + 高斯模糊）
-    glass: Option<(ID2D1Bitmap1, D2D_RECT_F)>,
-    /// 未模糊切片的 1/6 降采样（模糊滑条逐帧复用，见 CardWin 同名字段）
-    glass_small: Option<glass::Capture>,
     /// 窗口左上角（屏幕物理 px）—— 指针换算用
     origin: (i32, i32),
     /// 该窗的 DPI（指针/区域换算）
@@ -461,7 +440,7 @@ struct Flash {
 
 /// Dock 窗的「可点区域」（窗内逻辑矩形 + 是否已放开上方预留）。
 ///
-/// **不能用 `SetWindowRgn`**：`WS_EX_NOREDIRECTIONBITMAP` + DComp 的窗一旦设了小于整窗的
+/// **不能用 `SetWindowRgn`**：`WS_EX_NOREDIRECTIONBITMAP` + 合成窗一旦设了小于整窗的
 /// 区域，DWM 会把**整个合成内容**裁没（实测：静止态区域 (34,172)-(1033,235) 时整条不可见，
 /// 放开成 135 高反而能看见）。改用 `WM_NCHITTEST` 返回 `HTTRANSPARENT` —— 内容照常合成，
 /// 只有点击穿透；这也正是上方 172px 预留想要的语义。
@@ -677,33 +656,6 @@ fn calendar_of(y: i32, m: u32, today: u32) -> calendar::Calendar {
     c
 }
 
-/// 壁纸：优先读系统壁纸文件（按卡位切片 + 模糊），读不到就退回「只画白纱」
-fn load_wallpaper() -> Option<glass::Wall> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    };
-    let mut buf = [0u16; 1024];
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETDESKWALLPAPER,
-            buf.len() as u32,
-            Some(buf.as_mut_ptr() as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    if ok.is_err() {
-        return None;
-    }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    if len == 0 {
-        return None;
-    }
-    let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]));
-    let img = minicard_draw::image::decode_file(&path).ok()?;
-    minicard_shell::mlog!("live：壁纸 {}×{} ← {}", img.w, img.h, path.display());
-    Some(glass::Wall { bgra: img.bgra, w: img.w, h: img.h })
-}
-
 /// 卡片自己的圆角半径 —— **必须**从对应卡的 `Tokens` 取。
 /// 曾经统一按性能卡的公式算（`min(w/240, h/120)`），而网络/番茄钟的基准是 120×120
 /// （k=1 → 半径 16），于是窗口裁剪半径只有 8，比卡片本身还紧，圆角里多出一块硬边。
@@ -908,14 +860,9 @@ fn disk_height_for(
 ///
 /// 只改窗口和 Gfx，**不写回 config**（写回去就成了「3 盘机器上跑一次 → 5 盘机器按 3 盘高显示」）。
 /// 换尺寸必须重造 Gfx：swapchain / D2D 目标位图都是按窗口像素建的，
-/// 旧的得先 `detach` 再丢掉，否则 `CreateTargetForHwnd` 报 WINDOW_ALREADY_COMPOSED
+/// 旧的得先 `detach` 再丢掉，否则同一 HWND 上再建 `DesktopWindowTarget` 会撞车
 /// （`dock_rebuild` 同一条路）。
-fn set_card_height(
-    win: &mut CardWin,
-    new_h: f32,
-    wall: &Option<glass::Wall>,
-    blur: f32,
-) -> Result<()> {
+fn set_card_height(win: &mut CardWin, new_h: f32) -> Result<()> {
     let old_h = win.h;
     let w_px = (win.w * win.dpi / 96.0).round().max(1.0) as i32;
     let old_h_px = (old_h * win.dpi / 96.0).round().max(1.0) as i32;
@@ -975,36 +922,11 @@ fn set_card_height(
             return Err(e);
         }
     }
-    // 玻璃是按窗口像素切的：高度变了必须重切，否则磨砂层错位
-    reslice(win, wall, blur);
+    // 背板由合成器按窗口实际位置采样：高度变了不用重切任何东西
     win.next_draw = Instant::now();
     Ok(())
 }
 
-/// 卡片落在哪块屏（物理像素）：返回 (left, top, w, h)
-fn monitor_of(x: i32, y: i32) -> (f32, f32, f32, f32) {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    unsafe {
-        let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(m, &mut info).as_bool() {
-            let r = info.rcMonitor;
-            (
-                r.left as f32,
-                r.top as f32,
-                (r.right - r.left) as f32,
-                (r.bottom - r.top) as f32,
-            )
-        } else {
-            (0.0, 0.0, 1920.0, 1080.0)
-        }
-    }
-}
 
 /// 指数逼近：滑块的「当前值 → 目标值」补间。`dt` 是本帧间隔（秒），`tau` 是时间常数；
 /// 差距 ≤0.05 直接吸附，避免长尾每帧白重绘。抽成纯函数便于验证「不跳变 / 会收敛」。
@@ -1258,7 +1180,6 @@ fn spawn_notify_panel(
     cls: windows::core::PCWSTR,
     hinst: windows::Win32::Foundation::HMODULE,
     cfg: &Config,
-    wall: &Option<glass::Wall>,
     blur: f32,
     dpi_sys: f32,
 ) -> Result<CardWin> {
@@ -1301,13 +1222,14 @@ fn spawn_notify_panel(
     let radius = radius_of(CardKind::Notify, w, h);
     let mut gfx = Gfx::new_scaled(hwnd, w_px, h_px, dpi, radius, ss_factor())?;
     gfx.text_dx = 0.0;
+    gfx.set_backdrop_sigma(blur);
     if matches!(cfg.dock.z, minicard_core::config::ZOrder::Desktop) {
         if let Err(e) = minicard_shell::desktop::insert_above_desktop(hwnd) {
             minicard_shell::mlog!("通知面板桌面层插入失败: {e:?}");
         }
     }
     let now = Instant::now();
-    let mut win = CardWin {
+    let win = CardWin {
         hwnd,
         gfx: Some(gfx),
         kind: CardKind::Notify,
@@ -1319,13 +1241,9 @@ fn spawn_notify_panel(
             per_app: cfg.settings.notify_max_per_app.clamp(1, 3) as usize,
             clear_armed: None,
         },
-        glass: None,
-        glass_small: None,
-        glass_raw: None,
-        glass_k: 1.0,
-        glass_k_at: None,
         panel: true,
         panel_anim: None,
+        panel_sigma: 0.0,
         next_draw: now,
         refresh: Duration::from_millis(1000),
         timing: crate::display::detect(hwnd),
@@ -1333,12 +1251,13 @@ fn spawn_notify_panel(
         fps: FpsProbe::enabled().then(FpsProbe::new),
         cfg_idx: usize::MAX,
         dpi,
-        slice_origin: (px, py),
-        glass_off: (0.0, 0.0),
         cover_at: now,
         covered: false,
     };
-    reslice(&mut win, wall, blur);
+    // 面板默认隐藏：起雾动画从「清晰」起步，σ 归零
+    if let Some(g) = win.gfx.as_ref() {
+        g.set_backdrop_sigma(0.0);
+    }
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
@@ -1347,10 +1266,10 @@ fn spawn_notify_panel(
     Ok(win)
 }
 
-/// 打开面板：摆到 Dock 上方 → 重切玻璃 → 显示（不抢焦点）→ 跟随 Dock 层级。
+/// 打开面板：摆到 Dock 上方 → 显示（不抢焦点）→ 跟随 Dock 层级。
 /// 显示后从「右下角锚点 0.80 倍 + 全透明」按两端零速度的弹簧形状长到 1.0（`PANEL_OPEN_S`），
-/// 窗口几何全程不变；第一帧真正画出来时把时间基对到当下（见 `panel_anim_step`）。
-fn panel_show(wins: &mut [CardWin], cfg: &Config, wall: &Option<glass::Wall>, blur: f32) {
+/// 窗口几何全程不变；玻璃从「几乎不糊」按同一条弹簧连续起雾到目标 σ（见帧循环里的 k）。
+fn panel_show(wins: &mut [CardWin], cfg: &Config) {
     let Some(win) = wins.iter_mut().find(|w| w.panel) else { return };
     // 面板盖在条上方，到达提醒改成淡出（不瞬消，否则两个浮层一起「跳」一下）
     if let Some(st) = TICKER.lock().unwrap().as_mut() {
@@ -1370,10 +1289,15 @@ fn panel_show(wins: &mut [CardWin], cfg: &Config, wall: &Option<glass::Wall>, bl
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
-    reslice(win, wall, blur);
     // 起点进度：隐藏 = 0（第一次弹出从零长）；已在收起中途 = 当前值（接着长大，不回跳）；
     // 已经开着 = 1（不重播动画，热载重摆位置时不闪）。
     let visible = unsafe { IsWindowVisible(win.hwnd).as_bool() };
+    // 从「隐藏」开始的一段新动画：把合成器背板 σ 归零，起雾从清晰起步（之后每帧由 k 推）
+    if !visible {
+        if let Some(g) = win.gfx.as_ref() {
+            g.set_backdrop_sigma(0.0);
+        }
+    }
     // 起点透明度同理：隐藏 = `PANEL_OPEN_ALPHA0`（点下去就看得见，不是从全透明慢慢淡）、
     // 正在跑上一段 = 上一段此刻的值、静止开着 = 1
     let (cur, alpha_from) = if !visible {
@@ -1384,8 +1308,7 @@ fn panel_show(wins: &mut [CardWin], cfg: &Config, wall: &Option<glass::Wall>, bl
             None => (1.0, 1.0),
         }
     };
-    // 时间基在**重切玻璃之后**才起：reslice 要截壁纸 + 高斯模糊（几十毫秒），
-    // 用函数开头那个 now 会让观众看到的动画比标称时长短一截。
+    // 时间基从「现在」起：背板由合成器给，不再有切壁纸/糊底图的几十毫秒
     let anim_now = Instant::now();
     if cur < 0.999 {
         win.panel_anim = Some(PanelAnim {
@@ -1493,11 +1416,11 @@ fn panel_anim_step(win: &mut CardWin, now: Instant) {
     minicard_shell::mlog!("通知面板：{}完成", if opening { "展开" } else { "收起" });
 }
 
-fn panel_toggle(wins: &mut [CardWin], cfg: &Config, wall: &Option<glass::Wall>, blur: f32) {
+fn panel_toggle(wins: &mut [CardWin], cfg: &Config) {
     if PANEL_OPEN.load(Ordering::Relaxed) {
         panel_hide(wins);
     } else {
-        panel_show(wins, cfg, wall, blur);
+        panel_show(wins, cfg);
     }
 }
 
@@ -1717,8 +1640,6 @@ pub fn run(
             );
             return Err(windows::core::Error::from_thread());
         }
-
-        let wall = load_wallpaper();
         let dpi_sys = GetDpiForSystem() as f32;
         // 通知融合进 Dock 时，不再单建通知卡窗（改由贴靠面板承载）
         let dock_notify = dock_notify_integrated(&cfg);
@@ -1769,6 +1690,8 @@ pub fn run(
             let radius = radius_of(card.kind, win_w, win_h);
             let mut gfx = Gfx::new_scaled(hwnd, w_px, h_px, dpi, radius, ss_factor())?;
             gfx.text_dx = 0.0;
+            // σ 跟外观页的「模糊」走（WUC 合成器背板）
+            gfx.set_backdrop_sigma(blur);
 
             // 玻璃缓存：建窗后由 reslice 一次切好（固定 pad + 1/6 降采样），
             // 之后模糊滑条逐帧只糊小图，不再重切壁纸（见 reblur）。
@@ -1841,27 +1764,18 @@ pub fn run(
                 w: win_w,
                 h: win_h,
                 state,
-                glass: None,
-                glass_small: None,
-                glass_raw: None,
-                glass_k: 1.0,
-                glass_k_at: None,
                 panel: false,
                 panel_anim: None,
+                panel_sigma: 0.0,
                 next_draw: Instant::now(),
                 refresh: Duration::from_millis(card.refresh_ms.clamp(200, 60_000)),
                 timing,
                 fps: FpsProbe::enabled().then(FpsProbe::new),
                 cfg_idx,
                 dpi,
-                slice_origin: (card.pos[0].round() as i32, card.pos[1].round() as i32),
-                glass_off: (0.0, 0.0),
                 cover_at: Instant::now(),
                 covered: false,
             });
-            if let Some(win) = wins.last_mut() {
-                reslice(win, &wall, blur);
-            }
         }
         // 磁吸参数 + 辅助线窗口
         SNAP_ON.store(cfg.settings.snap_on_drag, std::sync::atomic::Ordering::Relaxed);
@@ -1914,15 +1828,28 @@ pub fn run(
                     } as f32;
                     let w_p = (dk.w * dpi / 96.0).round() as u32;
                     let h_p = (dk.h * dpi / 96.0).round() as u32;
-                    let mut gfx = Gfx::new_scaled(
+                    // 背板先不显示：Dock 的玻璃只盖「条」，等下面算出条的几何再交给合成器
+                    let mut gfx = Gfx::new_scaled_with_backdrop(
                         hwnd,
                         w_p,
                         h_p,
                         dpi,
                         minicard_cards::dock::RADIUS,
                         ss_factor(),
+                        None,
                     )?;
                     gfx.text_dx = 0.0;
+                    gfx.set_backdrop_sigma(blur);
+                    {
+                        let geo0 = dk.geo(&d, None, 0.0);
+                        gfx.set_backdrop_dip(
+                            geo0.bar.left,
+                            geo0.bar.top,
+                            geo0.bar.right - geo0.bar.left,
+                            geo0.bar.bottom - geo0.bar.top,
+                            dk.radius,
+                        );
+                    }
                     // 图标：与外壳同一套缓存命名
                     let mut icons: Vec<Option<ID2D1Bitmap1>> = Vec::new();
                     for it in &d.items {
@@ -1936,7 +1863,6 @@ pub fn run(
                             });
                         icons.push(bmp);
                     }
-                    // 玻璃缓存：建窗后由 dock_reslice 一次切好（滑条逐帧只糊小图）。
                     if matches!(d.z, minicard_core::config::ZOrder::Desktop) {
                         if let Err(e) = minicard_shell::desktop::insert_above_desktop(hwnd) {
                             minicard_shell::mlog!("Dock 桌面层插入失败: {e:?}");
@@ -1956,8 +1882,6 @@ pub fn run(
                         gfx: Some(gfx),
                         t: dk,
                         icons,
-                        glass: None,
-                        glass_small: None,
                         origin: (x, y),
                         dpi: dk_dpi,
                         timing,
@@ -1994,7 +1918,6 @@ pub fn run(
                     DOCK_HWND.store(dw.hwnd.0 as isize, Ordering::Relaxed);
                     dock_set_hit(&dw.t, false);
                     dw.next_draw = Instant::now();
-                    dock_reslice(&mut dw, &cfg, &wall, blur);
                     // 验收钩子：把 Dock 首帧读回成 BGRA（真机角标/铃铛取证，不依赖截图）
                     if let Ok(path) = std::env::var("MC_DOCK_DUMP") {
                         if let Some(gfx) = dw.gfx.as_mut() {
@@ -2027,13 +1950,13 @@ pub fn run(
         // 主程序那边会把它固定隐藏（见 src-tauri 的 toggle_cards）。
         // 只要走原生 Dock 就先建好（`dock.notify` 动态开关时不用重启）。
         if cfg.dock.native {
-            match spawn_notify_panel(cls, hinst, &cfg, &wall, blur, dpi_sys) {
+            match spawn_notify_panel(cls, hinst, &cfg, blur, dpi_sys) {
                 Ok(panel) => wins.push(panel),
                 Err(e) => minicard_shell::mlog!("通知面板创建失败: {e:?}"),
             }
             // 验收钩子：启动即打开面板（离屏/真机截图用，正常路径靠点铃铛）
             if std::env::var("MC_DOCK_NOTIFY_OPEN").is_ok() {
-                panel_show(&mut wins, &cfg, &wall, blur);
+                panel_show(&mut wins, &cfg);
             }
             // 验收钩子：注入一条假到达提醒（不依赖真通知；只影响本次进程）
             if std::env::var("MC_DOCK_TICKER_DEMO").is_ok() {
@@ -2106,7 +2029,7 @@ pub fn run(
                 match ev {
                     UiEvent::DisplayChanged => {
                         // 屏/DPI 变了：按当前窗口 DPI 重采样 + 重切玻璃 + 夹回工作区
-                        handle_display_changed(&mut wins, dock_win.as_mut(), &cfg, &wall, blur);
+                        handle_display_changed(&mut wins, dock_win.as_mut(), &cfg, blur);
                     }
                     UiEvent::Click { hwnd, x, y } => {
                         click(&mut wins, &mut cfg, &te, &pal, HWND(hwnd as *mut _), x, y);
@@ -2145,7 +2068,7 @@ pub fn run(
                         if let Some((tk, geo)) = snap {
                             // 铃铛：开/收通知面板（常驻入口）
                             if minicard_cards::dock::hit_bell(&tk, &geo, x, y) {
-                                panel_toggle(&mut wins, &cfg, &wall, blur);
+                                panel_toggle(&mut wins, &cfg);
                                 if let Some(dw) = dock_win.as_mut() {
                                     dw.last_sig = 0;
                                     dw.next_draw = Instant::now();
@@ -2172,7 +2095,7 @@ pub fn run(
                                     st.until = Instant::now();
                                 }
                                 if !PANEL_OPEN.load(Ordering::Relaxed) {
-                                    panel_show(&mut wins, &cfg, &wall, blur);
+                                    panel_show(&mut wins, &cfg);
                                 }
                                 if let Some(dw) = dock_win.as_mut() {
                                     dw.last_sig = 0;
@@ -2272,7 +2195,7 @@ pub fn run(
                             }
                         }
                     }
-                    UiEvent::DockMenu { x, y, sx, sy } => {
+                    UiEvent::DockMenu { x, y, .. } => {
                         let snap = DOCK_SNAP.lock().unwrap().clone();
                         if let Some((tk, geo)) = snap {
                             let hwnd = dock_win.as_ref().map(|d| d.hwnd.0 as isize).unwrap_or(0);
@@ -2317,9 +2240,7 @@ pub fn run(
                                         &te,
                                         &pal,
                                         hwnd,
-                                        wall.as_ref(),
                                         blur,
-                                        monitor_of(sx, sy),
                                     );
                                     minicard_shell::mlog!("dock 右键选择：{pick:?}");
                                     match pick {
@@ -2366,9 +2287,7 @@ pub fn run(
                                         &te,
                                         &pal,
                                         hwnd,
-                                        wall.as_ref(),
                                         blur,
-                                        monitor_of(sx, sy),
                                     );
                                     minicard_shell::mlog!("dock 空白区菜单选择：{pick:?}");
                                     match pick {
@@ -2400,7 +2319,7 @@ pub fn run(
                         }
                     }
                     UiEvent::DragEnd { hwnd } => {
-                        drag_end(&mut wins, &mut cfg, &wall, blur, HWND(hwnd as *mut _));
+                        drag_end(&mut wins, &mut cfg, HWND(hwnd as *mut _));
                     }
                 }
             }
@@ -2472,7 +2391,7 @@ pub fn run(
                 let elapsed_ms = t_start.elapsed().as_millis() as u64;
                 if let Some(at) = at_ms("MC_DOCK_NOTIFY_OPEN_AT_MS") {
                     if elapsed_ms >= at && !DONE_OPEN.swap(true, Ordering::Relaxed) {
-                        panel_show(&mut wins, &cfg, &wall, blur);
+                        panel_show(&mut wins, &cfg);
                         minicard_shell::mlog!("MC_DOCK_NOTIFY_OPEN_AT_MS：打开面板（{elapsed_ms}ms）");
                         if let Some(dw) = dock_win.as_mut() {
                             dw.last_sig = 0;
@@ -2545,7 +2464,7 @@ pub fn run(
             }
             if dock_need_rebuild {
                 if let Some(dw) = dock_win.as_mut() {
-                    if let Err(e) = dock_rebuild(dw, &cfg, &wall, blur) {
+                    if let Err(e) = dock_rebuild(dw, &cfg, blur) {
                         minicard_shell::mlog!("dock 重建失败：{e:?}");
                     }
                 }
@@ -2629,7 +2548,7 @@ pub fn run(
                     else {
                         continue;
                     };
-                    match set_card_height(win, want, &wall, blur) {
+                    match set_card_height(win, want) {
                         Ok(()) => minicard_shell::mlog!(
                             "磁盘卡高度：{disk_n} 盘 → {want:.0}px（窗口 {:.0}×{:.0}）",
                             win.w,
@@ -2668,38 +2587,6 @@ pub fn run(
                 if g.hover != hov {
                     g.hover = hov;
                     win.next_draw = now;
-                }
-            }
-
-            // 拖动中：玻璃位图按窗口位移平移（实时跟手），越界才重切
-            {
-                let dragging = DRAG
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .filter(|d| d.moved)
-                    .map(|d| d.hwnd);
-                if let Some(dh) = dragging {
-                    for win in wins.iter_mut() {
-                        if win.hwnd.0 as isize != dh {
-                            continue;
-                        }
-                        let mut r = RECT::default();
-                        if GetWindowRect(win.hwnd, &mut r).is_err() {
-                            break;
-                        }
-                        let k = 96.0 / win.dpi.max(1.0);
-                        let off = (
-                            (r.left - win.slice_origin.0) as f32 * k,
-                            (r.top - win.slice_origin.1) as f32 * k,
-                        );
-                        if off.0.abs() > DRAG_MARGIN * 0.55 || off.1.abs() > DRAG_MARGIN * 0.55 {
-                            reslice(win, &wall, blur);
-                        } else {
-                            win.glass_off = off;
-                        }
-                        win.next_draw = now;
-                    }
                 }
             }
 
@@ -2788,7 +2675,6 @@ pub fn run(
                                             0,
                                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                                         );
-                                        reslice(win, &wall, blur);
                                         // 位置热载可能把卡搬到另一块屏：刷新率跟着重探
                                         retime_card(win);
                                     }
@@ -2829,7 +2715,7 @@ pub fn run(
                     if dock_geom_changed {
                         if cfg.dock.enabled {
                             if let Some(dw) = dock_win.as_mut() {
-                                match dock_rebuild(dw, &cfg, &wall, blur) {
+                                match dock_rebuild(dw, &cfg, blur) {
                                     Ok(()) => minicard_shell::mlog!("config 热载：Dock 重建"),
                                     Err(e) => minicard_shell::mlog!("config 热载：Dock 重建失败 {e:?}"),
                                 }
@@ -2841,7 +2727,7 @@ pub fn run(
                         }
                         if cfg.dock.enabled && cfg.dock.native && cfg.dock.notify {
                             if PANEL_OPEN.load(Ordering::Relaxed) {
-                                panel_show(&mut wins, &cfg, &wall, blur);
+                                panel_show(&mut wins, &cfg);
                             }
                         } else {
                             panel_hide(&mut wins);
@@ -2851,7 +2737,7 @@ pub fn run(
             }
 
             // ── 玻璃厚度 / 模糊的逐帧补间 ───────────────────────────────────
-            // 白纱 alpha 直接重算调色板（廉价，每帧追）；模糊只糊缓存的 1/6 小图（~0.5ms/卡）。
+            // 白纱 alpha 直接重算调色板（廉价，每帧追）；模糊 σ 交给合成器（换 effect brush，0.02ms 级）。
             // 两者都追到目标后就完全静默，不额外烧 CPU。
             let mut glass_tweening: bool;
             {
@@ -2874,12 +2760,14 @@ pub fn run(
                         .with_theme(dark)
                         .with_accent(cfg.settings.accent, dark);
                 }
-                // 小图重糊 ~0.5ms/卡，逐帧做即可；不再节流到 30Hz（那正是「帧间隔很久」）。
-                // 白纱厚度补间也要逐帧重画卡面（palette 变了，不推 next_draw 会等到 refresh 才生效）。
+                // 合成器背板：σ 一改就是换一支 effect brush（实测 0.02ms），逐帧跟手没有成本。
+                // 白纱厚度补间要逐帧重画卡面（palette 变了，不推 next_draw 会等到 refresh 才生效）。
                 if blur_moved || glass_tweening {
                     for win in wins.iter_mut() {
                         if blur_moved {
-                            reblur(win, blur);
+                            if let Some(g) = win.gfx.as_ref() {
+                                g.set_backdrop_sigma(blur);
+                            }
                         }
                         win.next_draw = now;
                     }
@@ -2887,8 +2775,9 @@ pub fn run(
                 if glass_tweening || blur_moved {
                     if let Some(dw) = dock_win.as_mut() {
                         if blur_moved {
-                            // 只换玻璃位图，Gfx/窗口/图标一律不动 → 不闪。
-                            dock_reblur(dw, blur);
+                            if let Some(g) = dw.gfx.as_ref() {
+                                g.set_backdrop_sigma(blur);
+                            }
                         }
                         dw.last_sig = 0;   // 强制重画（静置时 Dock 1s 才画一次）
                     }
@@ -3340,7 +3229,6 @@ pub fn run(
                         gfx,
                         t: tk,
                         icons,
-                        glass,
                         badges,
                         unread,
                         badge_k,
@@ -3349,11 +3237,18 @@ pub fn run(
                     let refs: Vec<Option<&ID2D1Bitmap1>> =
                         icons.iter().map(|o| o.as_ref()).collect();
                     let running = dw.running.clone();
-                    let gg = if std::env::var("MC_DOCK_NOGLASS").is_ok() {
-                        None
-                    } else {
-                        glass.as_ref().map(|(b, r)| (b, *r))
-                    };
+                    // 背板由合成器采样 + GPU 模糊，内容层不画壁纸切片
+                    let gg: Option<(&ID2D1Bitmap1, D2D_RECT_F)> = None;
+                    // 背板矩形跟着条的几何走（hover 时条会变宽/变高）
+                    if let Some(g) = gfx.as_ref() {
+                        g.set_backdrop_dip(
+                            geo.bar.left,
+                            geo.bar.top,
+                            geo.bar.right - geo.bar.left,
+                            geo.bar.bottom - geo.bar.top,
+                            tk.radius,
+                        );
+                    }
                     let paint_t0 = Instant::now();
                     *DOCK_SNAP.lock().unwrap() = Some((*tk, geo.clone()));
                     // 通知层：铃铛 hover 由当前指针判；ticker 锁要活到 paint 返回
@@ -3544,14 +3439,8 @@ pub fn run(
                 }
                 drawn += 1;
                 // 面板开合动画：玻璃跟着进度「起雾 / 退雾」。
-                // 2026-11-29 用户：「打开的时候背景的模糊是固定死的，不是跟着动画变的」——
-                // 之前只在 `panel_show` 里按最终 σ 糊一次，动画里整块（含模糊图）一起缩放，
-                // 模糊强度全程不变。这里改成按进度连续重糊（1/3 底图 + 分数半径，~30fps 节流）。
-                //
-                // 2026-11-30 用户：「现在是一帧转换」—— 原因是动画跑完时这里切回了 1/6 小图那条
-                // `reblur` 路径（1/6 底图本身还带 ~2.5px 降采样糊，成品比 1/3 那条更糊），
-                // 最后一帧整体「啪」地糊一档。现在**面板可见期间始终走 1/3 这条**，静止档就是
-                // 同一条路径 k=1，不留清晰度台阶。
+                // 现在背板在合成器里：每帧把 σ 设成 `目标 σ × 起雾系数` 就是连续雾化，
+                // 换 effect brush 实测 0.0–0.2ms，不用节流、也不再有「一帧转换」的台阶。
                 if win.panel {
                     let k = match win.panel_anim.as_ref() {
                         Some(a) => {
@@ -3563,13 +3452,11 @@ pub fn run(
                         }
                         None => 1.0,
                     };
-                    let due = win
-                        .glass_k_at
-                        .map_or(true, |t| now.duration_since(t) >= Duration::from_millis(33));
-                    if (win.glass_k - k).abs() > 0.004 && due {
-                        blur_panel_by(win, blur, k);
-                        win.glass_k = k;
-                        win.glass_k_at = Some(now);
+                    if (win.panel_sigma - k).abs() > 0.002 {
+                        if let Some(g) = win.gfx.as_ref() {
+                            g.set_backdrop_sigma(blur * k);
+                        }
+                        win.panel_sigma = k;
                     }
                 }
                 let st_draw_t0 = Instant::now();
@@ -3685,7 +3572,7 @@ pub fn run(
                     st_cover_skips = 0;
                 }
             }
-            // 注意：DComp 桌面层窗的 Present(1) **不等 vblank**（实测不睡会跑成 200fps），
+            // 注意：合成窗的 Present(1) **不等 vblank**（实测不睡会跑成 200fps），
             // 所以节拍必须自己用 deadline 控；`dock_painted` 只用来决定卡片要不要让路。
 
             st_busy_us += st_iter_t0.elapsed().as_micros() as u64;
@@ -3712,22 +3599,12 @@ fn draw_one(
     lunar_txt: &str,
 ) -> Result<bool> {
     let (y, mo, d, hh, mm) = t;
-    let (gox, goy) = win.glass_off;
-    let glass_pair = win.glass.as_ref().map(|(b, r)| {
-        (
-            b,
-            D2D_RECT_F {
-                left: r.left - gox,
-                top: r.top - goy,
-                right: r.right - gox,
-                bottom: r.bottom - goy,
-            },
-        )
-    });
     // 磁盘卡换高度的那一拍没有 Gfx（旧的已拆、新的还没建好）：这一帧跳过
     let Some(gfx) = win.gfx.as_ref() else {
         return Ok(false);
     };
+    // 背板由合成器给（真背板 + GPU 模糊），内容层不再画壁纸切片
+    let glass_pair: Option<(&ID2D1Bitmap1, D2D_RECT_F)> = None;
     // 性能 / 磁盘 / 网络：采样没到 → 「等待数据…」，3.5s 没新值 → 「数据异常」。
     // 浏览器口径是整卡替换（`card.html::computeState` + `.empty`），内容/进度条都不画。
     if let Some(txt) = health.text() {
@@ -4342,8 +4219,8 @@ fn click(
     win.next_draw = Instant::now();
 }
 
-/// 拖完：写回 config 的位置，并按新位置重切玻璃
-fn drag_end(wins: &mut [CardWin], cfg: &mut Config, wall: &Option<glass::Wall>, blur: f32, hwnd: HWND) {
+/// 拖完：写回 config 的位置（背板由合成器按新窗口位置自动采样，不用重切任何东西）
+fn drag_end(wins: &mut [CardWin], cfg: &mut Config, hwnd: HWND) {
     let Some(win) = wins.iter_mut().find(|w| w.hwnd == hwnd) else {
         return;
     };
@@ -4358,147 +4235,9 @@ fn drag_end(wins: &mut [CardWin], cfg: &mut Config, wall: &Option<glass::Wall>, 
             save_cfg(cfg);
         }
     }
-    reslice(win, wall, blur);
     // 拖到另一块屏：动画节拍跟着那块屏的刷新率走
     retime_card(win);
     win.next_draw = Instant::now();
-}
-
-/// 玻璃切片在四周多留这么多（逻辑点）——拖动时先平移复用，越界了才重切
-const DRAG_MARGIN: f32 = 160.0;
-
-/// 模糊滑条逐帧重算：壁纸切片只按「最大半径」切一次并降到 1/6，之后每帧只糊这张小图
-/// （~0.5ms），放大交给 DrawBitmap 的线性插值。否则 σ=100 时单卡重切要 60ms×9 卡 = 帧间半秒。
-const GLASS_SCALE: usize = 6;
-/// 面板「起雾」动画专用的降采样：1/2 底图 + 分数半径，模糊强度能连续摊开且起点比 1/3 更早
-/// （1/3 时 σ 低于 1.23px 全被降采样噪声吃掉，雾要到 70ms 才「啪」地开始）。
-/// 成本靠 33ms 节流兜住：13~14 次重糊/整段动画，实测不影响面板动效帧率。
-const PANEL_GLASS_SCALE: usize = 3;
-/// 面板起雾那张底图的边距（DIP）：卡片是给拖动留的 460px，面板拖不动，只留一小圈
-const PANEL_GLASS_PAD_DIP: f32 = 64.0;
-const GLASS_MAX_BLUR: f32 = 100.0;
-/// 固定 pad（DIP）：切片范围不随滑条变化，滑条只改小图上的模糊半径。
-fn glass_pad_dip() -> f32 {
-    (GLASS_MAX_BLUR * 3.0).max(60.0) + DRAG_MARGIN
-}
-
-/// 按窗口当前屏幕位置重切玻璃位图
-/// 窗口位置 / 尺寸 / 壁纸变了才调用：切一张固定 pad 的**未模糊**壁纸切片，
-/// 并预存 1/6 降采样。模糊滑条省掉的就是这一步（旧实现每帧重切 + 重糊，σ=100 单卡 60ms）。
-fn recrop(win: &mut CardWin, wall: &Option<glass::Wall>) -> bool {
-    let Some(w) = wall else { return false };
-    let mut r = RECT::default();
-    if unsafe { GetWindowRect(win.hwnd, &mut r) }.is_err() {
-        return false;
-    }
-    let k = win.dpi / 96.0;
-    let pad_px = (glass_pad_dip() * k).round() as f32;
-    let mon = monitor_of(r.left, r.top);
-    let cap = glass::from_wallpaper(
-        w,
-        (mon.2, mon.3),
-        ((r.left as f32 - mon.0), (r.top as f32 - mon.1)),
-        ((win.w * k).round() as u32, (win.h * k).round() as u32),
-        pad_px,
-        0.0, // 不在这里糊：只留降采样小图，逐帧糊它
-    );
-    win.glass_small = Some(glass::downsample(&cap, GLASS_SCALE));
-    // 面板还要一张「清晰底图」：开合动画里按进度连续糊它（见 `blur_panel_by`）。
-    // 这里**单独切一张小 pad 的图**：卡片的 `glass_pad_dip()` 有 460px（给拖动留的），
-    // 拿整张去糊是 12 万像素、每次 19ms（实测），而面板根本拖不动 —— 只留 64px 边，
-    // 1/3 降采样后 163×196，糊一次 ~2ms。
-    win.glass_raw = if win.panel {
-        let pad_px = (PANEL_GLASS_PAD_DIP * k).round() as f32;
-        let small = glass::from_wallpaper(
-            w,
-            (mon.2, mon.3),
-            ((r.left as f32 - mon.0), (r.top as f32 - mon.1)),
-            ((win.w * k).round() as u32, (win.h * k).round() as u32),
-            pad_px,
-            0.0,
-        );
-        Some((glass::downsample(&small, PANEL_GLASS_SCALE), PANEL_GLASS_PAD_DIP))
-    } else {
-        None
-    };
-    win.slice_origin = (r.left, r.top);
-    win.glass_off = (0.0, 0.0);
-    true
-}
-
-/// 模糊滑条逐帧走这条：只糊缓存的 1/6 小图，上传位图。
-/// 放大交给 DrawBitmap 的线性插值 —— 小图上 σ_low = √(σ²−(0.41s)²)/s，放大后等效 σ。
-fn reblur(win: &mut CardWin, blur: f32) {
-    let Some(gfx) = win.gfx.as_ref() else { return };
-    let Some(small) = &win.glass_small else { return };
-    let mut cap = glass::Capture { bgra: small.bgra.clone(), w: small.w, h: small.h };
-    glass::blur(&mut cap, glass::low_sigma(blur * win.dpi / 96.0, GLASS_SCALE));
-    let pad = glass_pad_dip();
-    match gfx.bitmap_from_bgra(&cap.bgra, cap.w, cap.h) {
-        Ok(b) => {
-            win.glass = Some((
-                b,
-                D2D_RECT_F {
-                    left: -pad,
-                    top: -pad,
-                    right: win.w + pad,
-                    bottom: win.h + pad,
-                },
-            ));
-        }
-        Err(e) => minicard_shell::mlog!("玻璃上传失败: {e:?}"),
-    }
-}
-
-fn reslice(win: &mut CardWin, wall: &Option<glass::Wall>, blur: f32) {
-    if recrop(win, wall) {
-        reblur(win, blur);
-        win.glass_k = 1.0;
-    }
-}
-
-/// 面板「起雾」动画：把 1/2 的清晰底图按 `k∈0..1` 连续糊一次再上传（σ = k × 目标模糊）。
-///
-/// 用 `blur_frac`（分数半径）而不是 `blur`：1/6 小图上 `blur` 只有 0/1/2 三档半径，
-/// 起雾会一跳一跳；1/2 底图 + 分数半径能把 0→目标值 摊成连续的几十档。
-fn blur_panel_by(win: &mut CardWin, blur: f32, k: f32) {
-    let Some(gfx) = win.gfx.as_ref() else { return };
-    let Some((raw, pad)) = win.glass_raw.as_ref() else { return };
-    let pad = *pad;
-    let mut cap = glass::Capture {
-        bgra: raw.bgra.clone(),
-        w: raw.w,
-        h: raw.h,
-    };
-    let sigma = (blur * win.dpi / 96.0).max(0.0) * k.clamp(0.0, 1.0);
-    let t_blur0 = Instant::now();
-    glass::blur_frac(&mut cap, glass::low_sigma_frac(sigma, PANEL_GLASS_SCALE));
-    let t_blur = t_blur0.elapsed().as_secs_f64() * 1000.0;
-    let t_up0 = Instant::now();
-    match gfx.bitmap_from_bgra(&cap.bgra, cap.w, cap.h) {
-        Ok(b) => {
-            win.glass = Some((
-                b,
-                D2D_RECT_F {
-                    left: -pad,
-                    top: -pad,
-                    right: win.w + pad,
-                    bottom: win.h + pad,
-                },
-            ));
-        }
-        Err(e) => minicard_shell::mlog!("面板起雾上传失败: {e:?}"),
-    }
-    if std::env::var_os("MC_FOG_TIME").is_some() {
-        minicard_shell::mlog!(
-            "面板起雾 k={:.2} 糊 {:.1}ms 上传 {:.1}ms（{}×{}）",
-            k,
-            t_blur,
-            t_up0.elapsed().as_secs_f64() * 1000.0,
-            cap.w,
-            cap.h
-        );
-    }
 }
 
 /// 「起雾系数」：`t` = 本段归一化**时间**（0→1），返回 0.10→1.00。
@@ -4519,13 +4258,12 @@ fn clamp_pos(pos: (i32, i32), size: (i32, i32), work: crate::guide::R4) -> (i32,
 }
 
 /// 显示器增删 / DPI 变化后的保底处理（0.1.3）：
-/// 逐卡按「当前窗口 DPI」重设物理尺寸 → 重建 Gfx（swapchain 跟 DPI 走）→ 重切玻璃 →
+/// 逐卡按「当前窗口 DPI」重设物理尺寸 → 重建 Gfx（swapchain 跟 DPI 走）→
 /// 位置夹回可见工作区；Dock 按 config 重建一次。逐像素重排留给后续版本，这里只保证不跑丢/不错位。
 fn handle_display_changed(
     wins: &mut [CardWin],
     dock_win: Option<&mut DockWin>,
     cfg: &Config,
-    wall: &Option<glass::Wall>,
     blur: f32,
 ) {
     // 每个窗口都会收到一次 WM_DPICHANGED / WM_DISPLAYCHANGE → 合并成一次处理
@@ -4599,7 +4337,6 @@ fn handle_display_changed(
                 }
             }
         }
-        reslice(win, wall, blur);
         // 显示器增删/改刷新率/跨屏之后，这张卡的节拍要按新屏重探
         retime_card(win);
         win.next_draw = Instant::now();
@@ -4609,13 +4346,13 @@ fn handle_display_changed(
         if new_dpi > 0.0 {
             dw.dpi = new_dpi;
         }
-        if let Err(e) = dock_rebuild(dw, cfg, wall, blur) {
+        if let Err(e) = dock_rebuild(dw, cfg, blur) {
             minicard_shell::mlog!("显示器变化后 Dock 重建失败: {e:?}");
         }
     }
     // 面板跟着 Dock 所在屏/DPI 重摆（打开中才需要；隐藏时下次 panel_show 会重算）
     if PANEL_OPEN.load(Ordering::Relaxed) {
-        panel_show(wins, cfg, wall, blur);
+        panel_show(wins, cfg);
     }
 }
 
@@ -4661,74 +4398,9 @@ fn dock_icon_path(it: &minicard_core::config::DockItem) -> Option<std::path::Pat
     crate::icon::ensure(&it.path)
 }
 
-/// 只重切 Dock 的磨砂玻璃位图：不碰窗口几何、Gfx（swapchain）或图标。
-/// 模糊强度变化走这条 —— dock_rebuild 里的 detach + 新建 Gfx 会在合成器上留一帧空档，
-/// 就是用户看到的「Dock 闪」。玻璃位图换了但承载它的 swapchain 不变，就没有空档。
-fn dock_recrop(dw: &mut DockWin, cfg: &Config, wall: &Option<glass::Wall>) -> bool {
-    if dw.gfx.is_none() {
-        return false;
-    }
-    use minicard_core::config::Dock;
-    let d = &cfg.dock;
-    let dk = minicard_cards::dock::Tokens::dock(d);
-    let s = dw.dpi / 96.0;
-    let w_px = (dk.w * s).round() as i32;
-    let h_px = (dk.h * s).round() as i32;
-    let x = (d.cx - dk.w / 2.0).round() as i32;
-    let y = (d.y + Dock::MARGIN - dk.top).round() as i32;
-    let Some(w) = wall else { return false };
-    let pad_px = (glass_pad_dip() * s).round() as f32;
-    let mon = monitor_of(x, y);
-    let cap = glass::from_wallpaper(
-        w,
-        (mon.2, mon.3),
-        (x as f32 - mon.0, y as f32 - mon.1),
-        (w_px as u32, h_px as u32),
-        pad_px,
-        0.0,
-    );
-    dw.glass_small = Some(glass::downsample(&cap, GLASS_SCALE));
-    true
-}
-
-/// Dock 磨砂逐帧更新：只糊缓存的小图，不碰窗口 / Gfx / 图标（不闪），代价 <1ms。
-fn dock_reblur(dw: &mut DockWin, blur: f32) {
-    let Some(gfx) = dw.gfx.as_ref() else { return };
-    let Some(small) = &dw.glass_small else { return };
-    let mut cap = glass::Capture { bgra: small.bgra.clone(), w: small.w, h: small.h };
-    glass::blur(&mut cap, glass::low_sigma(blur * dw.dpi / 96.0, GLASS_SCALE));
-    let pad = glass_pad_dip();
-    let dk = &dw.t;
-    match gfx.bitmap_from_bgra(&cap.bgra, cap.w, cap.h) {
-        Ok(b) => {
-            dw.glass = Some((
-                b,
-                D2D_RECT_F {
-                    left: -pad,
-                    top: -pad,
-                    right: dk.w + pad,
-                    bottom: dk.h + pad,
-                },
-            ));
-        }
-        Err(_) => {}
-    }
-}
-
-fn dock_reslice(dw: &mut DockWin, cfg: &Config, wall: &Option<glass::Wall>, blur: f32) {
-    if dock_recrop(dw, cfg, wall) {
-        dock_reblur(dw, blur);
-    }
-}
-
 /// 条目增减（右键「从 Dock 移除」/改分隔线）后重建 Dock 窗：
-/// 尺寸变了 → SetWindowPos + 换一份 Gfx（swapchain 跟着尺寸）+ 重切玻璃 + 重载图标。
-fn dock_rebuild(
-    dw: &mut DockWin,
-    cfg: &Config,
-    wall: &Option<glass::Wall>,
-    blur: f32,
-) -> Result<()> {
+/// 尺寸变了 → SetWindowPos + 换一份 Gfx（swapchain 跟着尺寸）+ 重载图标。
+fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
     use minicard_core::config::Dock;
     let d = cfg.dock.clone();
     let dk = minicard_cards::dock::Tokens::dock(&d);
@@ -4754,16 +4426,29 @@ fn dock_rebuild(
         old.detach();
     }
     dw.gfx = None; // 先把旧 Gfx 丢干净，否则 CreateTargetForHwnd 会报 WINDOW_ALREADY_COMPOSED
-    dw.gfx = Some(Gfx::new_scaled(
-        dw.hwnd,
-        w_px as u32,
-        h_px as u32,
-        dw.dpi,
-        minicard_cards::dock::RADIUS,
-        ss_factor(),
-    )?);
+    {
+        // 背板先不显示：条几何下面再补（与建窗同一口径）
+        let g = Gfx::new_scaled_with_backdrop(
+            dw.hwnd,
+            w_px as u32,
+            h_px as u32,
+            dw.dpi,
+            minicard_cards::dock::RADIUS,
+            ss_factor(),
+            None,
+        )?;
+        g.set_backdrop_sigma(blur);
+        let geo0 = dk.geo(&d, None, 0.0);
+        g.set_backdrop_dip(
+            geo0.bar.left,
+            geo0.bar.top,
+            geo0.bar.right - geo0.bar.left,
+            geo0.bar.bottom - geo0.bar.top,
+            dk.radius,
+        );
+        dw.gfx = Some(g);
+    }
     // 玻璃：与建窗时同一口径（Gfx 刚重建完，这里只补一份玻璃位图）
-    dock_reslice(dw, cfg, wall, blur);
     // 图标重载（下标全变了）
     dw.icons.clear();
     for it in &d.items {
@@ -4839,7 +4524,7 @@ fn work_area(hwnd: HWND) -> Option<crate::guide::R4> {
     }
 }
 
-/// 显式收尾：D2D/DComp 的窗口资源在进程退出路径上不一定能干净释放，
+/// 显式收尾：D2D/合成器的窗口资源在进程退出路径上不一定能干净释放，
 /// 直接 exit(0) 让脚本/托盘拿到确定的返回码（实测 return Ok 会得到 122/2170 这种怪码）。
 fn clean_exit() -> ! {
     std::process::exit(0)
@@ -5062,8 +4747,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = EVENTS.lock().unwrap().push(UiEvent::DockMenu {
                     x: (pt.x - r.left) as f32 / s,
                     y: (pt.y - r.top) as f32 / s,
-                    sx: pt.x,
-                    sy: pt.y,
                 });
                 return LRESULT(0);
             }
@@ -5685,21 +5368,15 @@ mod gfx_tests {
             w,
             h,
             state,
-            glass: None,
-            glass_small: None,
-            glass_raw: None,
-            glass_k: 1.0,
-            glass_k_at: None,
             panel: false,
             panel_anim: None,
+            panel_sigma: 0.0,
             next_draw: Instant::now(),
             refresh: Duration::from_millis(5000),
             timing: DisplayTiming::new(60, crate::display::TimingSource::Fallback),
             fps: None,
             cfg_idx: 0,
             dpi,
-            slice_origin: (0, 0),
-            glass_off: (0.0, 0.0),
             cover_at: Instant::now(),
             covered: false,
         })
@@ -5727,7 +5404,7 @@ mod gfx_tests {
             return;
         };
         let Some(mut win) = test_win(hwnd, CardKind::Disks, 240.0, 180.0) else {
-            eprintln!("跳过：D3D/DComp 不可用");
+            eprintln!("跳过：D3D/WUC 不可用");
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -5737,7 +5414,7 @@ mod gfx_tests {
             let target = disk_height_for(win.kind, win.h, n, DataHealth::Fresh, false)
                 .unwrap_or_else(|| panic!("{n} 盘应该换高度"));
             assert_eq!(target, want, "{n} 盘的目标高度");
-            set_card_height(&mut win, target, &None, 30.0).expect("换高度");
+            set_card_height(&mut win, target).expect("换高度");
             let mut r = RECT::default();
             unsafe { GetWindowRect(hwnd, &mut r) }.expect("GetWindowRect");
             let got = (r.bottom - r.top) as f32 * 96.0 / win.dpi;
@@ -5767,7 +5444,7 @@ mod gfx_tests {
             return;
         };
         let Some(mut win) = test_win(hwnd, CardKind::Disks, 240.0, 60.0) else {
-            eprintln!("跳过：D3D/DComp 不可用");
+            eprintln!("跳过：D3D/WUC 不可用");
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -5858,7 +5535,7 @@ mod gfx_tests {
             return;
         };
         let Some(mut win) = test_win(hwnd, CardKind::Weather, 240.0, 180.0) else {
-            eprintln!("跳过：D3D/DComp 不可用");
+            eprintln!("跳过：D3D/WUC 不可用");
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }

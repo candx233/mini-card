@@ -1187,7 +1187,7 @@ pub fn menu_sheet(
         g.d2d.FillRectangle(&full, &g.brush);
         g.end()?;
     }
-    crate::menu::paint(g, te, pal, &items, hover, 208.0, 108.0, None, 0.0)
+    crate::menu::paint(g, te, pal, &items, hover, 208.0, 108.0)
 }
 
 // ── 通知卡动效探针：合成时间轴 + `--dump-seq` 逐帧落盘 ────────────────────

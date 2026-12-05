@@ -6,7 +6,7 @@
 
 use minicard_core::config::CardKind;
 use minicard_draw::color::srgb8;
-use minicard_draw::gradient::{fill_round as grad_fill_round, linear_two, Grad, Radial, Stop};
+use minicard_draw::gradient::{fill_round as grad_fill_round, Grad, Radial, Stop};
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable};
@@ -50,24 +50,16 @@ pub const KINDS: [CardKind; 9] = [
     CardKind::Todo,
 ];
 
-fn preview_bg(
+/// 预览条的强调色光晕：底色现在是窗口 WUC 背板（当前桌面），光晕只负责给
+/// 每类卡一点身份色；仍然裁在预览圆角里，不往浅色页面上漏。
+fn preview_glow(
     g: &Gfx,
-    data: &PreviewData,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     accent: Rgb,
 ) -> Result<()> {
-    if let Some(wall) = data.wallpaper.as_ref() {
-        g.push_clip_round(d(x, y, w, h), 12.0)?;
-        let _ = crate::imgcache::draw_cover(g, wall, d(x, y, w, h), 12.0);
-        theme::fill_a(g, d(x, y, w, h), 12.0, (12, 18, 26), 0.56)?;
-        g.pop_clip_round();
-    } else {
-        let (grad, stops) = linear_two(160.0, d(x, y, w, h), srgb8(38, 50, 66), srgb8(15, 21, 30));
-        grad_fill_round(g, d(x, y, w, h), 12.0, &grad, &stops)?;
-    }
     let mut a = srgb8(accent.0, accent.1, accent.2);
     a.a = 0.16;
     let mut z = a;
@@ -273,7 +265,16 @@ pub fn paint_content(
                 (0.0, -lift),
             );
         }
-        fill(g, x, y, tw, TH, 12.0, PANEL)?;
+        // tile 白底只铺 footer：预览条是**透明洞**，透出主窗 WUC 背板
+        // （窗口背后的当前桌面 + 同一档模糊），卡片预览叠在这块实时背景上。
+        g.push_clip_round(d(x, y, tw, TH), 12.0)?;
+        fill(g, x, y + PREV_H, tw, TH - PREV_H, 0.0, PANEL)?;
+        g.pop_clip_round();
+        // 挖洞必须在描边之前：挖完再把 tile 的外圈描边补上，顶部圆角才完整。
+        g.punch_round(d(x, y, tw, PREV_H), 12.0)?;
+        // 0.1.5 的 tile 预览是深蓝灰玻璃；现在底是当前桌面（实时），用同一档深纱
+        // 把亮度压回设计值，浅壁纸上卡片里的白字才立得住。
+        theme::fill_a(g, d(x, y, tw, PREV_H), 12.0, (12, 19, 28), 0.55)?;
         stroke(
             g,
             x,
@@ -298,12 +299,23 @@ pub fn paint_content(
             )?;
         }
 
-        preview_bg(g, data, x, y, tw, PREV_H, accent)?;
         let meta = data
             .first_enabled(kind)
             .cloned()
             .unwrap_or_else(|| synthetic(kind));
         let (cx, cy, cw, ch, scale) = preview::fit(&meta, x, y, tw, PREV_H, 1.0);
+        // 光晕只留在卡片外侧：卡片自己的白纱要直接叠在 WUC 背板上。
+        g.push_clip_round_hole(
+            d(x, y, tw, PREV_H),
+            12.0,
+            d(cx, cy, cw, ch),
+            preview::card_radius(scale),
+        )?;
+        preview_glow(g, x, y, tw, PREV_H, accent)?;
+        g.pop_clip_round();
+        // 卡面白纱要直接叠在 WUC 背板上，先把 tile 预览底下的深纱挖掉；
+        // 否则白纱厚度/模糊都会被这层 0.55 深纱盖住（与桌面卡材质不一致）。
+        preview::punch_card(g, cx, cy, cw, ch, scale)?;
         preview::paint_card(
             g,
             te,

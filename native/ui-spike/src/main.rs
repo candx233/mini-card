@@ -10,6 +10,11 @@
 //! 用法：
 //!   ui-spike.exe [--exit-after 20000] [--out <dir>] [--no-screen]
 //! 产物：<out>/first.bgra、resize.bgra、scroll.bgra、restore.bgra、ui-spike.log
+//!
+//! 主界面验收（2026-12-05 加，配合 `docs/verify/_bgra_shots.py` 转 PNG）：
+//!   MC_MAINUI=1            画 `minicard-mainui` 的桌面卡片页（真五页代码，demo 数据）
+//!   MC_MAINUI_SHOTS=<dir>  窗口显示前把「标题栏三键 hover / 卡堆静止 + 滑动中途」落盘
+//!   MC_NO_SHOW=1           只画不弹窗：不抢焦点、不盖住正在用的窗口
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -237,21 +242,73 @@ impl App {
         self.last_paint_ms = t.elapsed().as_secs_f32() * 1000.0;
     }
 
-    fn paint_inner(&self, hits: &mut Vec<Hit>) -> Result<()> {
-        let g = &self.gfx;
+    /// 验收用（`MC_MAINUI_SHOTS=<目录>`）：窗口显示**之前**，把标题栏三键 hover 与
+    /// 卡堆滑动逐个状态直接落盘。不弹窗、不动鼠标 —— 正在用电脑的人不会被打断。
+    ///
+    /// 依赖：`desk::anim_reset()` 之后第一帧的补间「首见即终值」，所以 hover / 静止
+    /// 位置是终态；滑动中途靠真等 190ms（轨道补间是时间轴，不是帧数）。
+    fn mainui_shots(&mut self, dir: &std::path::Path) {
+        use minicard_mainui::desk;
+        if std::fs::create_dir_all(dir).is_err() {
+            self.log("MC_MAINUI_SHOTS：建目录失败");
+            return;
+        }
+        let shot = |app: &mut Self, name: &str| {
+            app.paint(Some(dir.join(format!("{name}.bgra"))));
+        };
+        // 与真实桌面页一致的计数/开关（demo 有 8 张卡）。
+        self.mainui_state.cards_on_desk = self.mainui_data.cards.len();
+        self.mainui_state.show_on_desk = !self.mainui_data.cards.is_empty();
+        // 1) 标题栏三键：同一套几何，只有关闭键是红底白叉。
+        for (id, name) in [
+            (desk::ID_TB_MIN, "tb-min"),
+            (desk::ID_TB_MAX, "tb-max"),
+            (desk::ID_TB_CLOSE, "tb-close"),
+        ] {
+            self.mainui_state.hover = Some(id);
+            desk::anim_reset();
+            shot(self, name);
+        }
+        self.mainui_state.hover = None;
+        desk::anim_reset();
+        shot(self, "tb-rest");
+        // 2) 卡堆：静止第 0 张 → 滑向第 1 张的中途 → 静止第 1 张。
+        self.mainui_state.selected_card = 0;
+        self.mainui_data.select(0);
+        desk::anim_reset();
+        shot(self, "deck-0");
+        self.mainui_state.selected_card = 1;
+        self.mainui_data.select(1);
+        self.paint(None); // 起跑
+        std::thread::sleep(std::time::Duration::from_millis(190));
+        shot(self, "deck-mid");
+        std::thread::sleep(std::time::Duration::from_millis(520));
+        shot(self, "deck-1");
+        self.mainui_state.selected_card = 0;
+        self.mainui_data.select(0);
+        desk::anim_reset();
+        self.log(&format!("MC_MAINUI_SHOTS 已落盘：{}", dir.display()));
+    }
+
+    fn paint_inner(&self, hits: &mut Vec<Hit>) -> Result<()> {        let g = &self.gfx;
         let (w, h) = (g.w, g.h);
         g.begin()?;
 
         if self.mainui {
+            // 与正式主窗一致：整窗 18px 圆角靠几何遮罩裁出来（正式版在 native_main 里
+            // `gfx.push_clip()`；spike 以前没裁，标题栏关闭键的 hover 底会画出方角）。
+            g.push_clip()?;
             let mut ui_hits = minicard_ui::HitTable::default();
-            minicard_mainui::desk::paint_body(
-            g,
-            &self.te,
-            &self.mainui_state,
-            &self.mainui_data,
-            &mut ui_hits,
-            minicard_mainui::desk::Anim::done(&self.mainui_state),
-        )?;
+            let painted = minicard_mainui::desk::paint_body(
+                g,
+                &self.te,
+                &self.mainui_state,
+                &self.mainui_data,
+                &mut ui_hits,
+                minicard_mainui::desk::Anim::done(&self.mainui_state),
+            );
+            g.pop_clip();
+            painted?;
             // 把 minicard-ui 的命中表接进 spike 的点击分发（P1 证明：绘制与命中同源）
             for h in ui_hits.hits() {
                 hits.push(Hit {
@@ -2130,6 +2187,12 @@ fn main() -> Result<()> {
         });
         let ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        // 主界面预览区现在直接露 WUC 背板：σ 跟外观页同一档，台架也要一致。
+        if (*ptr).mainui {
+            (*ptr)
+                .gfx
+                .set_backdrop_sigma((*ptr).mainui_state.glass_blur as f32);
+        }
         if (*ptr).mainui && std::env::var("MC_STATE").as_deref() == Ok("config") {
             let s = &(*ptr).mainui_state;
             (*ptr).log(&format!(
@@ -2138,8 +2201,14 @@ fn main() -> Result<()> {
             ));
         }
         (*ptr).paint(Some(out.join("first-frame.bgra")));
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        if let Ok(dir) = std::env::var("MC_MAINUI_SHOTS") {
+            (*ptr).mainui_shots(std::path::Path::new(&dir));
+        }
+        // MC_NO_SHOW=1：只画不弹窗（验收落盘用；不会抢走当前窗口的焦点）。
+        if std::env::var("MC_NO_SHOW").is_err() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
         let _ = SetTimer(Some(hwnd), 1, 100, None);
         let mut tq = HANDLE::default();
         FRAME_ON.store(true, Ordering::Relaxed);

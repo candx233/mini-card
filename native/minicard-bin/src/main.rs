@@ -734,7 +734,7 @@ fn main() -> Result<()> {
         } as f32;
         let w_px = (args.w * dpi / 96.0).round() as u32;
         let h_px = (args.h * dpi / 96.0).round() as u32;
-        // 超采样：Gfx 内部按 ss× 建 swapchain + ss 倍基础变换，DComp 1/ss 缩放显示；
+        // 超采样：Gfx 内部按 ss× 建 swapchain + ss 倍基础变换，合成器 Fill 拉伸回窗口尺寸；
         // 逻辑坐标不变，玻璃/图片位图仍按 1× 素材（被 2× 采样后再缩回）。
         let ss = args.ss.max(1);
         SetWindowPos(
@@ -767,7 +767,7 @@ fn main() -> Result<()> {
         let mut gfx = gfx::Gfx::new_scaled(hwnd, w_px, h_px, dpi, clip_radius, ss)?;
         if ss > 1 {
             mlog!(
-                "超采样 ss={}：swapchain {}×{}（窗口 1×，DComp 1/{} 缩放）",
+                "超采样 ss={}：swapchain {}×{}（窗口 1×，合成器 1/{} 拉伸）",
                 ss,
                 w_px * ss,
                 h_px * ss,
@@ -784,7 +784,7 @@ fn main() -> Result<()> {
             gfx.dump_seq = Some(d.clone());
             gfx.dump_seq_left.set(400);
         }
-        mem::log("D3D11+D2D+DComp 后");
+        mem::log("D3D11+D2D+WUC 后");
 
         // 玻璃：窗口还没 show，此刻拿到的就是「窗口背后那块」
         let mut glass_bmp = None;
@@ -911,7 +911,7 @@ fn main() -> Result<()> {
         let ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
 
-        // 超采样时窗口内容由 DComp 缩回 1×，可以正常显示（真机 1× 对照就靠它）
+        // 超采样时窗口内容由合成器缩回 1×，可以正常显示（真机 1× 对照就靠它）
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if args.desktop_layer {
             match desktop::insert_above_desktop(hwnd) {

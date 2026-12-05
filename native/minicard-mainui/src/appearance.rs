@@ -1,13 +1,11 @@
 //! 外观页（P1 第四屏）：玻璃/明暗/强调色。
 
-use minicard_draw::gradient::{fill_round as grad_fill_round, linear_two};
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable};
 use windows::core::Result;
 
-use crate::desk::{d, fill, r, segmented, stroke, text, SegItem};
-use crate::imgcache;
+use crate::desk::{fill, r, segmented, stroke, text, SegItem};
 use crate::layout::Layout;
 use crate::state::MainState;
 use crate::theme;
@@ -82,17 +80,15 @@ pub fn paint_content(
     l: &Layout,
     hits: &mut HitTable,
 ) -> Result<()> {
+    // 外观页不再有玻璃样本；保留参数是为了五页统一签名。
+    let _ = data;
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
     let px = l.panel_x();
     let dw = l.panel_w();
     let inner = px + 16.0;
     let right = px + dw;
-    // 玻璃面板：左侧两条滑杆，右侧一块壁纸 + 白纱的实时样本（标题行不被压住）。
-    let pv_w = 252.0;
-    let pv_h = 150.0;
-    let pv_x = right - 16.0 - pv_w;
-    let pv_y = 150.0;
-    let slider_w = (pv_x - inner - 24.0).max(180.0);
+    // 玻璃面板：原先右侧那块「壁纸 + 白纱」样本按用户决定去掉，两条滑杆占满整行。
+    let slider_w = dw - 32.0;
     let reset_x = right - 84.0;
     text(g, te, "外观", 18.0, 27.0, 600, l.x, 30.0, 300.0, 27.0, FG)?;
     text(
@@ -138,73 +134,7 @@ pub fn paint_content(
         z: 90,
     });
 
-    // 实时玻璃样本：壁纸 + 一块玻璃面板；白纱厚度直接作用在面板上。
-    fill(g, pv_x, pv_y, pv_w, pv_h, 12.0, (30, 38, 50))?;
-    g.push_clip_round(d(pv_x, pv_y, pv_w, pv_h), 12.0)?;
-    if let Some(wall) = data.wallpaper.as_ref() {
-        let _ = imgcache::draw_cover(g, wall, d(pv_x, pv_y, pv_w, pv_h), 12.0);
-    } else {
-        let (sg, ss) = linear_two(
-            150.0,
-            d(pv_x, pv_y, pv_w, pv_h),
-            minicard_draw::color::srgb8(52, 62, 78),
-            minicard_draw::color::srgb8(28, 34, 44),
-        );
-        grad_fill_round(g, d(pv_x, pv_y, pv_w, pv_h), 12.0, &sg, &ss)?;
-    }
-    // 玻璃板：168×92，圆角 16；白纱越厚越白，外加 1px 方向性高光。
-    let pane_w = 168.0;
-    let pane_h = 92.0;
-    let pane_x = pv_x + (pv_w - pane_w) * 0.5;
-    let pane_y = pv_y + (pv_h - pane_h) * 0.5;
-    theme::fill_a(
-        g,
-        d(pane_x, pane_y + 2.0, pane_w, pane_h),
-        16.0,
-        (10, 16, 24),
-        0.18,
-    )?;
-    theme::fill_a(g, d(pane_x, pane_y, pane_w, pane_h), 16.0, (255, 255, 255), st.glass_thickness as f32 / 100.0 * 0.46)?;
-    theme::inner_highlight(g, d(pane_x, pane_y, pane_w, pane_h), 16.0)?;
-    stroke(
-        g,
-        pane_x,
-        pane_y,
-        pane_w,
-        pane_h,
-        16.0,
-        (255, 255, 255),
-        1.0,
-    )?;
-    // 玻璃里的内容骨架：三条浅色横条，让「玻璃盖在内容上」一眼可读。
-    fill(g, pane_x + 18.0, pane_y + 24.0, 84.0, 8.0, 4.0, (255, 255, 255))?;
-    fill(g, pane_x + 18.0, pane_y + 40.0, 56.0, 8.0, 4.0, (238, 242, 248))?;
-    fill(g, pane_x + 18.0, pane_y + 58.0, 118.0, 6.0, 3.0, (232, 238, 246))?;
-    fill(
-        g,
-        pane_x + pane_w - 40.0,
-        pane_y + pane_h - 30.0,
-        24.0,
-        8.0,
-        4.0,
-        (255, 255, 255),
-    )?;
-    g.pop_clip_round();
-    stroke(g, pv_x, pv_y, pv_w, pv_h, 12.0, theme::LINE, 1.0)?;
-    text(
-        g,
-        te,
-        "壁纸 + 白纱 · 拖动实时生效",
-        12.5,
-        18.0,
-        500,
-        pv_x,
-        pv_y + pv_h + 8.0,
-        pv_w,
-        18.0,
-        MUTED2,
-    )?;
-    // 标题行下边线（0.1.5 有这一条，预览/滑杆行才分开）
+    // 标题行下边线（0.1.5 有这一条，滑杆行才分开）
     fill(g, inner, 157.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
 
     let val_x = inner + slider_w - 20.0;
@@ -302,7 +232,7 @@ pub fn paint_content(
     text(
         g,
         te,
-        "卡片按壁纸切片自绘模糊，滑块实时生效",
+        "合成器采样窗口背后的实时画面并做高斯模糊，滑块实时生效",
         13.5,
         20.0,
         500,

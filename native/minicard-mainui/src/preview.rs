@@ -2,12 +2,12 @@
 //!
 //! desk 的大卡与 library 的小卡共用这一份渲染，区别只有目标尺寸/缩放。
 //!
-//! 关键点（2026-12-04 用户反馈「预览好像还不是接的桌面的卡片」）：
-//! 之前预览自己铺「整张壁纸 + 一层深色纱 + 固定 16px 圆角」，和桌面卡的材质无关；
-//! 现在底图直接由外壳用 `PreviewData::prepare_glass()` 按**卡片在桌面上的真实位置**
-//! 从壁纸切片并按同一档 `glass_blur` 糊好，再交给各卡 `paint_body` 的 `glass` 参数——
-//! 与 `minicard-bin --live` 画桌面卡走的是同一条「壁纸切片 → 白纱 → 描边 → 内容」路径。
-//! 预览只做「缩放 + 平移到目标矩形」，不再伪造卡面。
+//! 材质（2026-12-05 WUC 收口）：
+//! 预览区（卡堆舞台 / 卡片库预览条 / Dock 舞台）在 D2D 里是**透明的洞**，
+//! 露出主窗 WUC 合成根的背板 —— 也就是**窗口背后的当前桌面**（动态壁纸也实时），
+//! 模糊 σ 跟外观页的 `glass_blur` 同一档。卡片 `paint_body` 的 `glass` 传 `None`，
+//! 卡面就是「WUC 背板 + 白纱 + 描边 + 内容」，与 `minicard-bin --live` 的桌面卡
+//! 走同一条材质路径；主界面不再解码壁纸、不切切片、不自己糊图。
 
 use std::time::Instant;
 
@@ -49,31 +49,32 @@ fn d(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     }
 }
 
-/// 取不到壁纸切片时的中性底：深蓝灰 + accent 低透明斜向光。
-/// **只在玻璃底图缺失时用**；有壁纸时卡面由真玻璃负责，不再画这一层。
-fn fallback_bg(
-    g: &Gfx,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-    accent: (u8, u8, u8),
-) -> Result<()> {
-    g.set_color(minicard_draw::color::srgb8(30, 37, 48))?;
-    g.fill_round(d(x, y, w, h), radius)?;
-    let mut a = minicard_draw::color::srgb8(accent.0, accent.1, accent.2);
-    a.a = 0.10;
-    g.set_color(a)?;
-    g.fill_round(d(x, y, w, h), radius)?;
-    Ok(())
-}
-
 /// 与桌面卡同源的主题色：玻璃厚度、明暗主题、强调色。
 fn palette(glass: f32, dark: bool, accent: (u8, u8, u8)) -> Palette {
     Palette::new(glass, false)
         .with_theme(dark)
         .with_accent([accent.0, accent.1, accent.2], dark)
+}
+
+/// 卡片圆角：与桌面卡 `paint_body` 的 16 同源，按预览缩放。
+pub(crate) fn card_radius(scale: f32) -> f32 {
+    (16.0 * scale.max(0.01)).min(28.0)
+}
+
+/// 把卡片矩形从预览底色里**挖成透明洞**，让卡自己的白纱直接叠在 WUC 背板上。
+///
+/// 调用点必须在任何 `push_clip` / `push_clip_round` / `push_opacity` 图层**外面**：
+/// D2D 图层里的 COPY 只清图层，pop 后页面底色又盖回来。注意别在 `paint_card`
+/// 内部调用 —— 那里已经 push 了自己的圆角图层。
+pub fn punch_card(
+    g: &Gfx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+) -> Result<()> {
+    g.punch_round(d(x, y, w, h), card_radius(scale))
 }
 
 /// 画一张卡（含真玻璃底）到 (x,y,w,h)。`kind` 决定 body；`data` 提供真实快照。
@@ -94,16 +95,14 @@ pub fn paint_card(
     dark: bool,
 ) -> Result<()> {
     let scale = scale.max(0.01);
-    let radius = (16.0 * scale).min(28.0);
+    let radius = card_radius(scale);
     // 卡片逻辑尺寸：桌面卡的 Tokens 就是按这个尺寸算的，预览只叠一个缩放。
     let lw = w / scale;
     let lh = h / scale;
-    let glass_pair = card.and_then(|c| data.glass_for(c));
+    // 预览区已经是透明洞（露出 WUC 背板），卡面只画自己的白纱/描边/内容。
+    // 不再额外压一层固定深色 tint：那会让「白纱厚度」滑到 0 时卡面仍然发黑，
+    // 和桌面卡的材质（背板 + `Palette.veil`）对不上（用户 2026-12-05 反馈）。
     g.push_clip_round(d(x, y, w, h), radius)?;
-    if glass_pair.is_none() {
-        // 没有壁纸切片（或还没准备）：给一块中性底，别让卡面变成透明浮框。
-        fallback_bg(g, x, y, w, h, radius, accent)?;
-    }
     g.set_anim_transform((0.0, 0.0), scale, 0.0, (x, y));
     let pal = palette(glass, dark, accent);
     let now = data.now;
@@ -121,7 +120,7 @@ pub fn paint_card(
                     pct: m.pct,
                 })
                 .collect();
-            perf_paint(g, te, &pal, &t, &rows, glass_pair, false)?;
+            perf_paint(g, te, &pal, &t, &rows, None, false)?;
         }
         CardKind::Disks => {
             let t = DiskTokens::disks(lw, lh, data.disks.len().max(1));
@@ -140,7 +139,7 @@ pub fn paint_card(
                 &pal,
                 &t,
                 &disks,
-                glass_pair,
+                None,
                 card.map(|c| c.warn90).unwrap_or(true),
                 false,
             )?;
@@ -156,21 +155,21 @@ pub fn paint_card(
                 &data.clock.date_text,
                 &data.clock.lunar_text,
                 now,
-                glass_pair,
+                None,
             )?;
         }
         CardKind::Weather => {
             let t = WeatherTokens::weather(lw, lh);
-            weather_paint(g, te, &pal, &t, &data.weather, glass_pair)?;
+            weather_paint(g, te, &pal, &t, &data.weather, None)?;
         }
         CardKind::NetRate => {
             let t = NetTokens::net(lw, lh, 0.9, 0.2);
             let st = minicard_cards::net::NetState::new(data.net.1, data.net.0, Instant::now());
-            net_paint(g, te, &pal, &t, &st, Instant::now(), glass_pair)?;
+            net_paint(g, te, &pal, &t, &st, Instant::now(), None)?;
         }
         CardKind::Pomodoro => {
             let t = PomoTokens::pomo(lw, lh);
-            pomo_paint(g, te, &pal, &t, &data.pomo, Instant::now(), glass_pair)?;
+            pomo_paint(g, te, &pal, &t, &data.pomo, Instant::now(), None)?;
         }
         CardKind::Music => {
             let t = MusicTokens::music(lw, lh);
@@ -184,18 +183,18 @@ pub fn paint_card(
                 &pal,
                 &t,
                 &data.music,
-                glass_pair,
+                None,
                 cover.as_ref(),
                 None,
             )?;
         }
         CardKind::Calendar => {
             let t = CalendarTokens::cal(lw, lh);
-            calendar_paint(g, te, &pal, &t, &data.calendar, glass_pair)?;
+            calendar_paint(g, te, &pal, &t, &data.calendar, None)?;
         }
         CardKind::Todo => {
             let t = TodoTokens::todo(lw, lh);
-            todo_paint(g, te, &pal, &t, &data.todo, Instant::now(), glass_pair)?;
+            todo_paint(g, te, &pal, &t, &data.todo, Instant::now(), None)?;
         }
         CardKind::Notify => {
             // 通知卡 S1 先给空态，不伪造通知；S2 视觉单独做。
@@ -204,7 +203,7 @@ pub fn paint_card(
                 minicard_cards::todo::Item::new("通知融合未启用", true),
                 minicard_cards::todo::Item::new("设置页打开通知后在此展示", false),
             ];
-            todo_paint(g, te, &pal, &t, &items, Instant::now(), glass_pair)?;
+            todo_paint(g, te, &pal, &t, &items, Instant::now(), None)?;
         }
     }
     g.reset_transform();

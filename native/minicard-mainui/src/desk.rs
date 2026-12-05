@@ -8,7 +8,6 @@
 
 use minicard_draw::color::srgb8;
 use minicard_draw::gradient::{fill_round as grad_fill_round, linear_two, Grad, Radial, Stop};
-use minicard_draw::image;
 use minicard_draw::layout::TextSpec;
 use minicard_draw::text::{draw_text, Mode, TextEngine};
 use minicard_shell::gfx::Gfx;
@@ -38,6 +37,42 @@ pub const ID_LOCATE: u32 = 63;
 pub const ID_TB_MIN: u32 = 210;
 pub const ID_TB_MAX: u32 = 211;
 pub const ID_TB_CLOSE: u32 = 212;
+
+// ─── 卡堆（桌面卡片页的预览）几何 ───────────────────────────────────────────
+/// 轨道步长（DIP）：WebView 版 `.slide` 264 + `.deck-track` gap 16 = 280。
+pub const DECK_STEP: f32 = 280.0;
+/// 非选中卡的减光幅度：WebView 版 `.slide:not(.on)` 的 opacity .42 → 1 − .58。
+pub const DECK_DIM: f32 = 0.58;
+/// 舞台上下渐隐高度：邻居在边上被吃掉，看起来才像一条能上下滚的轨道。
+pub const DECK_FADE_H: f32 = 56.0;
+
+/// 卡堆里第 `index` 张卡的纵向中心（未减卡片半高）：选中卡落在舞台正中，
+/// 上下邻居各差整数个 [`DECK_STEP`]。
+pub fn deck_slide_center(deck_center_y: f32, pos: f32, index: usize) -> f32 {
+    deck_center_y + (index as f32 - pos) * DECK_STEP
+}
+
+/// 卡堆里第 `index` 张卡的不透明度：正中 1.0，相邻 0.42，再远不再更淡。
+pub fn deck_slide_alpha(pos: f32, index: usize) -> f32 {
+    1.0 - DECK_DIM * (index as f32 - pos).abs().clamp(0.0, 1.0)
+}
+
+// ─── 标题栏三键几何 ─────────────────────────────────────────────────────────
+/// 三键每格宽度：满高、无缝相接（0.1.5 WebView 版 `.tb-btn` 同值）。
+pub const TB_CELL_W: f32 = 48.0;
+/// 三格高度 = 顶栏高度；hover 底靠整窗圆角裁出右上角。
+pub const TB_CELL_H: f32 = 30.0;
+
+/// 第 `i` 格（0=最小化，1=最大化，2=关闭）的左缘：三格右缘贴齐窗口，最后一格
+/// 正好吃住右上角。
+pub fn titlebar_cell_x(w: f32, i: usize) -> f32 {
+    w - TB_CELL_W * (3 - i.clamp(0, 2)) as f32
+}
+
+/// 卡堆舞台（DIP）：`(x, y, w, h)`。滚轮命中 / 窗口位置都用这一份，别再各写一遍。
+pub fn deck_stage(l: &Layout) -> (f32, f32, f32, f32) {
+    (l.x, 97.8, 400.0, 526.0)
+}
 
 type Rgb = (u8, u8, u8);
 
@@ -189,24 +224,6 @@ pub(crate) fn rgba(c: Rgb, a: f32) -> D2D1_COLOR_F {
     x
 }
 
-fn text_a(
-    g: &Gfx,
-    te: &TextEngine,
-    s: &str,
-    size: f32,
-    line: f32,
-    weight: u16,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    c: D2D1_COLOR_F,
-) -> Result<()> {
-    let mut spec = TextSpec::new(s, size, line);
-    spec.weight = weight;
-    draw_text(g, &spec, x, y, w, h, Mode::Clip, c, te)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn text(
     g: &Gfx,
@@ -225,20 +242,9 @@ pub(crate) fn text(
     spec.weight = weight;
     let col = srgb8(c.0, c.1, c.2);
     draw_text(g, &spec, x, y, w, h, Mode::Clip, col, te)?;
-    // 分级补墨（P2 §2.1）：13.5 档 0.18/50%，14–15.5 档 0.22/55%，标题/粗体不补。
-    let (dx, alpha) = if size < 14.0 {
-        (0.18, 0.50)
-    } else if size <= 15.5 && weight < 600 {
-        (0.22, 0.55)
-    } else {
-        (0.0, 0.0)
-    };
-    if dx > 0.0 {
-        let mut c2 = col;
-        c2.a = alpha;
-        draw_text(g, &spec, x + dx, y, w, h, Mode::Clip, c2, te)?;
-        draw_text(g, &spec, x - dx, y, w, h, Mode::Clip, c2, te)?;
-    }
+    // 不再做「±0.18/0.22px 双描边补墨」：1× 下那层半透明副绘会把字缘拖出一条
+    // 灰影，小字看起来加厚发黑、笔画还像重影（用户 2026-12-05：「有一些看起来有点变形」）。
+    // 主界面现在只画真字形，字重交给 DWrite 的真实字面。
     Ok(())
 }
 
@@ -536,28 +542,45 @@ pub fn paint_body(
         MUTED2,
     )?;
 
-    // 标题栏按钮（最小化 / 最大化 / 关闭）
-    // 位置对齐 0.1.5：三键中心 x = w−120 / w−71.5 / w−24，图标中心 y=15。
-    let tb_y = 8.0;
-    let tb_x = [w - 127.0, w - 79.0, w - 31.0];
+    // 标题栏三键（最小化 / 最大化 / 关闭）
+    //
+    // 几何对齐 0.1.5（WebView 版 `index.html` 的 .tb-btn）：三格 **48×30 满高、彼此无缝、
+    // 右缘贴齐窗口**，图标中心 x = w−120 / w−72 / w−24、y = 15。整窗 18px 圆角由外壳
+    // `gfx.push_clip()` 裁出来，所以关闭键的底会顺着窗口圆角把右上角「填满」——
+    // 不再是三颗各自浮着、离右缘还差 10px 的 28×28 小胶囊（那样圆角处还会被斜切一刀）。
+    //
+    // 风格统一：三键同一套「hover 实底 + 图标反色」规则，只有关闭键按 Windows 习惯用
+    // 危险色（红底白叉）。
+    const TB_HOVER: Rgb = (228, 230, 234);
+    let tb_x0 = |i: usize| titlebar_cell_x(w, i);
+    let mut tb_h = [0.0f32; 3];
     for (i, id) in [ID_TB_MIN, ID_TB_MAX, ID_TB_CLOSE].iter().enumerate() {
-        if st.hover == Some(*id) || st.pressed == Some(*id) {
-            let pressed = st.pressed == Some(*id);
-            let bg = if *id == ID_TB_CLOSE {
-                if pressed {
-                    (242, 210, 210)
-                } else {
-                    (250, 232, 232)
-                }
-            } else if pressed {
-                (226, 229, 234)
+        let on = st.hover == Some(*id) || st.pressed == Some(*id);
+        tb_h[i] = crate::anim::hover(*id, on);
+        if tb_h[i] > 0.004 {
+            let close = *id == ID_TB_CLOSE;
+            let bg = if close { theme::DANGER } else { TB_HOVER };
+            let bg = if st.pressed == Some(*id) {
+                mix(bg, (0, 0, 0), if close { 0.16 } else { 0.10 })
             } else {
-                (238, 240, 243)
+                bg
             };
-            fill(g, tb_x[i] - 7.0, 1.0, 28.0, 28.0, 6.0, bg)?;
+            theme::fill_a(
+                g,
+                d(tb_x0(i), 0.0, TB_CELL_W, TB_CELL_H),
+                0.0,
+                bg,
+                tb_h[i],
+            )?;
         }
     }
-    icons::draw(g, Icon::Minimize, tb_x[0], tb_y, 14.0, MUTED2, 1.5)?;
+    // 图标：三键同尺寸同线宽（14 / 1.5）；hover 时墨色跟着抬高（关闭键反白）。
+    let tb_ink = |i: usize, hot: Rgb| mix(MUTED2, hot, tb_h[i]);
+    let min_ink = tb_ink(0, FG);
+    let max_ink = tb_ink(1, FG);
+    let close_ink = tb_ink(2, (255, 255, 255));
+    let tb_y = 8.0;
+    icons::draw(g, Icon::Minimize, tb_x0(0) + 17.0, tb_y, 14.0, min_ink, 1.5)?;
     icons::draw(
         g,
         if anim.maxed {
@@ -565,22 +588,17 @@ pub fn paint_body(
         } else {
             Icon::Maximize
         },
-        tb_x[1],
+        tb_x0(1) + 17.0,
         tb_y,
-        13.0,
-        MUTED2,
-        1.4,
+        14.0,
+        max_ink,
+        1.5,
     )?;
-    let close_color = if st.hover == Some(ID_TB_CLOSE) {
-        theme::DANGER
-    } else {
-        MUTED2
-    };
-    icons::draw(g, Icon::Close, tb_x[2], tb_y, 14.0, close_color, 1.5)?;
+    icons::draw(g, Icon::Close, tb_x0(2) + 17.0, tb_y, 14.0, close_ink, 1.5)?;
     for (i, id) in [ID_TB_MIN, ID_TB_MAX, ID_TB_CLOSE].iter().enumerate() {
         hits.push(Hit {
             id: *id,
-            rect: r(tb_x[i] - 7.0, 1.0, 28.0, 28.0),
+            rect: r(tb_x0(i), 0.0, TB_CELL_W, TB_CELL_H),
             clip: None,
             z: 95,
         });
@@ -596,9 +614,20 @@ pub fn paint_body(
         });
     }
     if st.page == Page::Dock {
+        let viewport = r(64.0, 30.0, w - 64.0, h - 30.0);
+        let sdisp = crate::anim::tween(crate::anim::SCROLL_NS, st.dock_scroll, 0.18);
+        // 预览舞台的透明洞必须在滚动图层 / 淡入图层**外面**挖：图层里的 COPY 只清图层，
+        // pop 后图层按 source-over 合成，页面底色又会把洞盖回去（Dock 预览背景
+        // 之前一直是一块死白底，就是这个原因）。洞的位置跟舞台一起滚。
+        let stage = crate::dock::preview_stage(&l);
+        let sy = stage.1 - sdisp + page_dy;
+        g.punch_round(d(stage.0, sy, stage.2, stage.3), 12.0)?;
+        // 舞台滚到视口上沿以上时，洞会越过视口；把视口上方补回页面底色。
+        // 舞台本身在图层里已被视口裁掉，补这一块不会盖到它。
+        if sy < viewport.y {
+            fill(g, viewport.x, 0.0, viewport.w, viewport.y, 0.0, BG)?;
+        }
         return page_layer(g, page_p, 0.0, || {
-            let viewport = r(64.0, 30.0, w - 64.0, h - 30.0);
-            let sdisp = crate::anim::tween(crate::anim::SCROLL_NS, st.dock_scroll, 0.18);
             g.push_clip_round(d(viewport.x, viewport.y, viewport.w, viewport.h), 0.0)?;
             g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, -sdisp + page_dy));
             hits.set_offset(0.0, -sdisp);
@@ -763,26 +792,13 @@ pub fn paint_body(
         z: 90,
     });
 
-    // deck stage：壁纸切片优先，取不到用中性深蓝灰材质。
-    let deck = (l.x, 97.8, 400.0, 526.0);
+    // deck stage：**透明洞 + 窗口 WUC 背板** —— 舞台里看到的是当前桌面（实时合成），
+    // 不再铺静态壁纸切片。背板模糊 σ 由外壳按外观页 `glass_blur` 同步到合成器；
+    // 这一层深纱把舞台压回 0.1.5 的暗玻璃调，保证卡堆里白字的对比。
+    let deck = deck_stage(&l);
     let deck_rect = d(deck.0, deck.1, deck.2, deck.3);
-    if let Some(wall) = data.wallpaper.as_ref() {
-        g.push_clip_round(deck_rect, 14.0)?;
-        if let Ok(bmp) = image::bitmap(g, wall) {
-            let src = image::cover_src(wall, deck.2, deck.3);
-            let _ = image::draw(g, &bmp, src, deck_rect);
-        }
-        theme::fill_a(g, deck_rect, 14.0, (12, 18, 26), 0.52)?;
-        g.pop_clip_round();
-    } else {
-        let (grad, stops) = linear_two(
-            180.0,
-            deck_rect,
-            srgb8(36, 48, 62),
-            srgb8(18, 26, 36),
-        );
-        grad_fill_round(g, deck_rect, 14.0, &grad, &stops)?;
-    }
+    g.punch_round(deck_rect, 14.0)?;
+    theme::fill_a(g, deck_rect, 14.0, (10, 16, 24), 0.55)?;
     // 玻璃顶部反光
     let (sheen, sheen_stops) = linear_two(
         180.0,
@@ -797,111 +813,62 @@ pub fn paint_body(
         &sheen,
         &sheen_stops,
     )?;
-    // 卡堆背景：真实时间的虚化时钟（装饰层，不是假数据卡）
-    let hhmm = format!("{:02}:{:02}", data.clock.hour, data.clock.minute);
-    let clock_blur = rgba((205, 218, 232), 0.045);
-    for (dx, dy) in [
-        (-3.0, 0.0),
-        (3.0, 0.0),
-        (0.0, 3.0),
-        (2.0, 2.0),
-        (-2.0, -2.0),
-        (0.0, -3.0),
-    ] {
-        text_a(
-            g,
-            te,
-            &hhmm,
-            96.0,
-            110.0,
-            600,
-            deck.0 + 36.0 + dx,
-            deck.1 + 360.0 + dy,
-            deck.2 - 72.0,
-            110.0,
-            clock_blur,
-        )?;
-    }
-    text_a(
-        g,
-        te,
-        &hhmm,
-        96.0,
-        110.0,
-        600,
-        deck.0 + 36.0,
-        deck.1 + 360.0,
-        deck.2 - 72.0,
-        110.0,
-        rgba((205, 218, 232), 0.17),
-    )?;
-    text_a(
-        g,
-        te,
-        &data.clock.date_text,
-        12.0,
-        18.0,
-        500,
-        deck.0 + 56.0,
-        deck.1 + 470.0,
-        deck.2 - 112.0,
-        18.0,
-        rgba((205, 218, 232), 0.30),
-    )?;
+    // 背景就是窗口背后的实时桌面（WUC 背板），不再叠虚化时钟/日期装饰
+    // （用户 2026-12-05：预览背景里那块「19:23 + 日期」要去掉）。
 
-    // 选中卡：真实数据 + 真实尺寸，按 1.4× 命中舞台；
-    // 无卡时给出空态，不再拿性能卡占位。
+    // ─── 卡堆：上下滚切换 ────────────────────────────────────────────────────
+    // 轨道位置是一个**浮点下标**：滚轮/点右侧芯片只改 `st.selected_card`，这里 460ms
+    // 缓出追上去，整条轨道一起上下推 —— 与 WebView 版 `.deck-track` 的 translateY 同款。
+    // 非选中卡按离中心的距离减光（1 → 0.42），滑走的那张边滑边淡，滑进来的边进边亮。
+    let deck_pos = crate::anim::tween(crate::anim::DECK_NS, st.selected_card as f32, 0.46);
+    let deck_center = deck.1 + deck.3 * 0.5;
+    // 选中卡（命中框 / 底部说明都用它；位置跟着轨道走）。
     let selected = data.selected_card().cloned();
-    let (cx, cy, cw, ch, scale) = if let Some(card) = selected.as_ref() {
-        preview::fit(card, deck.0 + 20.0, deck.1 + 20.0, deck.2 - 40.0, deck.3 - 40.0, 1.4)
-    } else {
-        (deck.0 + 100.0, deck.1 + 200.0, 200.0, 120.0, 1.0)
+    let (scx, scy, scw, sch, sscale) = match selected.as_ref() {
+        Some(card) => {
+            let (cx, _, cw, ch, scale) =
+                preview::fit(card, deck.0 + 20.0, deck.1 + 20.0, deck.2 - 40.0, deck.3 - 40.0, 1.4);
+            let cy = deck_slide_center(deck_center, deck_pos, data.selected) - ch * 0.5;
+            (cx, cy, cw, ch, scale)
+        }
+        None => (deck.0 + 100.0, deck.1 + 200.0, 200.0, 120.0, 1.0),
     };
+    // 本帧要画的卡：只取 |i − pos| < 2.05（最多上下各两张），远的没必要付绘制钱。
+    let mut slides: Vec<(usize, f32, f32, f32, f32, f32)> = Vec::with_capacity(3);
+    for (i, card) in data.cards.iter().enumerate() {
+        let dist = i as f32 - deck_pos;
+        if dist.abs() >= 2.05 {
+            continue;
+        }
+        let (cx, _, cw, ch, scale) =
+            preview::fit(card, deck.0 + 20.0, deck.1 + 20.0, deck.2 - 40.0, deck.3 - 40.0, 1.4);
+        let cy = deck_slide_center(deck_center, deck_pos, i) - ch * 0.5;
+        if cy > deck.1 + deck.3 || cy + ch < deck.1 {
+            continue;
+        }
+        slides.push((i, cx, cy, cw, ch, scale));
+    }
+    // 远 → 近：选中卡最后画，永远压在邻居上面（WebView 版靠 DOM 顺序，这里靠排序）。
+    slides.sort_by(|a, b| {
+        let da = (a.0 as f32 - deck_pos).abs();
+        let db = (b.0 as f32 - deck_pos).abs();
+        db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // 把每张卡下面的舞台深纱挖掉：卡自己的白纱要直接叠在 WUC 背板上。
+    // 不挖的话舞台 0.55 深纱会从半透明卡面透上来，白纱厚度滑到 0 卡面还是黑的，
+    // 模糊也被这层深纱压得看不出来（用户 2026-12-05：预览白纱/模糊跟设置不统一）。
+    // 洞必须在下面 `push_clip_round` 图层外面挖；用**矩形轴对齐裁剪**把挖洞限制在
+    // 舞台内：上下邻居有一部分在舞台外，整卡挖会把标题/「实际大小」那行挖穿；
+    // 但不能把洞改成直角 —— 卡片自己的圆角要和洞对齐，否则上下两张卡会露直角。
+    g.push_clip_rect(deck_rect);
+    for &(_, cx, cy, cw, ch, scale) in &slides {
+        preview::punch_card(g, cx, cy, cw, ch, scale)?;
+    }
+    g.pop_clip_rect();
+
     g.push_clip_round(deck_rect, 14.0)?;
-    if let Some(card) = selected.as_ref() {
-        // 卡后强调色辉光 + 软阴影
-        let rg = Grad::Radial(Radial {
-            cx: cx + cw * 0.5,
-            cy: cy + ch * 0.42,
-            rx: cw * 0.95,
-            ry: ch * 1.5,
-            fx: 0.0,
-            fy: 0.0,
-        });
-        let glow_stops = [
-            Stop {
-                pos: 0.0,
-                color: rgba(accent, 0.11),
-            },
-            Stop {
-                pos: 1.0,
-                color: rgba(accent, 0.0),
-            },
-        ];
-        grad_fill_round(
-            g,
-            d(cx - 150.0, cy - 160.0, cw + 300.0, ch + 320.0),
-            120.0,
-            &rg,
-            &glow_stops,
-        )?;
-        theme::shadow(g, d(cx, cy, cw, ch), 16.0 * scale, 6.0, 12.0, 0.22)?;
-        preview::paint_card(
-            g,
-            te,
-            &card.kind,
-            data,
-            Some(card),
-            cx,
-            cy,
-            cw,
-            ch,
-            scale,
-            st.glass_thickness as f32,
-            accent,
-            st.theme_dark,
-        )?;
-    } else {
+    if slides.is_empty() {
         text(
             g,
             te,
@@ -929,6 +896,99 @@ pub fn paint_body(
             (190, 202, 215),
         )?;
     }
+    for (i, cx, cy, cw, ch, scale) in slides.iter().copied() {
+        let card = &data.cards[i];
+        let alpha = deck_slide_alpha(deck_pos, i);
+        let dim = alpha < 0.999;
+        if dim {
+            g.push_opacity(alpha)?;
+        }
+        if i == data.selected {
+            // 卡后强调色辉光 + 软阴影（只给选中这张）。
+            // 必须裁掉卡片自己的矩形：这两层是「卡片外的景」，不能从半透明卡面
+            // 透进来（否则白纱又会被染深，和桌面卡材质不一致）。
+            g.push_clip_round_hole(
+                deck_rect,
+                14.0,
+                d(cx, cy, cw, ch),
+                preview::card_radius(scale),
+            )?;
+            let rg = Grad::Radial(Radial {
+                cx: cx + cw * 0.5,
+                cy: cy + ch * 0.42,
+                rx: cw * 0.95,
+                ry: ch * 1.5,
+                fx: 0.0,
+                fy: 0.0,
+            });
+            let glow_stops = [
+                Stop {
+                    pos: 0.0,
+                    color: rgba(accent, 0.11),
+                },
+                Stop {
+                    pos: 1.0,
+                    color: rgba(accent, 0.0),
+                },
+            ];
+            grad_fill_round(
+                g,
+                d(cx - 150.0, cy - 160.0, cw + 300.0, ch + 320.0),
+                120.0,
+                &rg,
+                &glow_stops,
+            )?;
+            theme::shadow(g, d(cx, cy, cw, ch), 16.0 * scale, 6.0, 12.0, 0.22)?;
+            g.pop_clip_round();
+        }
+        preview::paint_card(
+            g,
+            te,
+            &card.kind,
+            data,
+            Some(card),
+            cx,
+            cy,
+            cw,
+            ch,
+            scale,
+            st.glass_thickness as f32,
+            accent,
+            st.theme_dark,
+        )?;
+        if dim {
+            g.pop_opacity();
+        }
+    }
+    // 上下渐隐：邻居在舞台边缘「被吃掉」，才像一条能滚的轨道（WebView 版 .deck::after 同款）。
+    let fade_h = DECK_FADE_H.min(deck.3 * 0.5);
+    let (ftop, ftop_stops) = linear_two(
+        180.0,
+        d(deck.0, deck.1, deck.2, fade_h),
+        rgba((10, 15, 22), 0.50),
+        rgba((10, 15, 22), 0.0),
+    );
+    grad_fill_round(
+        g,
+        d(deck.0, deck.1, deck.2, fade_h),
+        0.0,
+        &ftop,
+        &ftop_stops,
+    )?;
+    let fbot_y = deck.1 + deck.3 - fade_h;
+    let (fbot, fbot_stops) = linear_two(
+        180.0,
+        d(deck.0, fbot_y, deck.2, fade_h),
+        rgba((10, 15, 22), 0.0),
+        rgba((10, 15, 22), 0.50),
+    );
+    grad_fill_round(
+        g,
+        d(deck.0, fbot_y, deck.2, fade_h),
+        0.0,
+        &fbot,
+        &fbot_stops,
+    )?;
     g.pop_clip_round();
     stroke_a(
         g,
@@ -943,7 +1003,7 @@ pub fn paint_body(
     if selected.is_some() {
         hits.push(Hit {
             id: ID_CARD,
-            rect: r(cx, cy, cw, ch),
+            rect: r(scx, scy, scw, sch),
             clip: Some(r(deck.0, deck.1, deck.2, deck.3)),
             z: 80,
         });
@@ -954,7 +1014,7 @@ pub fn paint_body(
             te,
             &format!(
                 "实际大小 {} × {} · 这里放大 {:.1} 倍",
-                card.size[0] as i32, card.size[1] as i32, scale
+                card.size[0] as i32, card.size[1] as i32, sscale
             ),
             theme::FS_HINT,
             theme::LH_HINT,
@@ -1325,3 +1385,49 @@ pub fn paint_body(
     })
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 三键必须是「满宽 48 + 无缝 + 右缘贴齐窗口」：hover 底才能顺着右上角圆角填满。
+    #[test]
+    fn titlebar_three_cells_fill_the_right_corner() {
+        let w = 992.0;
+        let xs: Vec<f32> = (0..3).map(|i| titlebar_cell_x(w, i)).collect();
+        assert_eq!(xs, vec![848.0, 896.0, 944.0]);
+        assert!((xs[1] - (xs[0] + TB_CELL_W)).abs() < 1e-3);
+        assert!((xs[2] + TB_CELL_W - w).abs() < 1e-3, "右缘没贴齐窗口");
+        assert_eq!(TB_CELL_H, 30.0);
+        // 图标中心 x = w−120 / w−72 / w−24（0.1.5 对齐的位置没动）
+        for (i, x) in xs.iter().enumerate() {
+            let center = x + (TB_CELL_W - 14.0) * 0.5 + 7.0;
+            let want = w - 120.0 + 48.0 * i as f32;
+            assert!((center - want).abs() < 1e-3, "i={i} center={center} want={want}");
+        }
+    }
+
+    /// 轨道：选中卡永远落在舞台正中，邻居各差整数个步长；动画中途按浮点下标插值。
+    #[test]
+    fn deck_keeps_selected_centered_and_neighbours_one_step_away() {
+        let center = 100.0 + 526.0 * 0.5;
+        assert!((deck_slide_center(center, 2.0, 2) - center).abs() < 1e-3);
+        assert!((deck_slide_center(center, 2.0, 3) - (center + DECK_STEP)).abs() < 1e-3);
+        assert!((deck_slide_center(center, 2.0, 1) - (center - DECK_STEP)).abs() < 1e-3);
+        assert!((deck_slide_center(center, 2.5, 2) - (center - DECK_STEP * 0.5)).abs() < 1e-3);
+        assert!((deck_slide_center(center, 2.5, 3) - (center + DECK_STEP * 0.5)).abs() < 1e-3);
+    }
+
+    /// 减光口径与 WebView 版一致：选中 1.0、邻居 .42，再远不再更淡；中途平滑过渡。
+    #[test]
+    fn deck_dim_matches_webview_opacity() {
+        assert!((deck_slide_alpha(2.0, 2) - 1.0).abs() < 1e-6);
+        assert!((deck_slide_alpha(2.0, 1) - 0.42).abs() < 1e-6);
+        assert!((deck_slide_alpha(2.0, 3) - 0.42).abs() < 1e-6);
+        assert!((deck_slide_alpha(2.0, 5) - 0.42).abs() < 1e-6);
+        let mid = deck_slide_alpha(2.5, 3);
+        assert!(mid > 0.42 && mid < 1.0, "mid={mid}");
+        let leaving = deck_slide_alpha(2.5, 2);
+        assert!(leaving > 0.42 && leaving < 1.0, "leaving={leaving}");
+    }
+}
