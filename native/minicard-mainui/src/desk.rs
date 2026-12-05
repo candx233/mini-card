@@ -463,7 +463,6 @@ fn chip(
 pub fn paint_body(
     g: &Gfx,
     te: &TextEngine,
-    te_settings: &TextEngine,
     st: &MainState,
     data: &PreviewData,
     hits: &mut HitTable,
@@ -667,7 +666,7 @@ pub fn paint_body(
             g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, -sdisp + page_dy));
             hits.set_offset(0.0, -sdisp);
             hits.set_clip(Some(viewport));
-            let r = crate::settings::paint_content(g, te_settings, st, data, &l, hits);
+            let r = crate::settings::paint_content(g, te, st, data, &l, hits);
             hits.clear_offset();
             hits.set_clip(None);
             g.reset_transform();
@@ -675,7 +674,7 @@ pub fn paint_body(
             if page_dy.abs() > 0.01 {
                 g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, page_dy));
             }
-            let _ = crate::settings::paint_header(g, te_settings, &l);
+            let _ = crate::settings::paint_header(g, te, &l);
             if page_dy.abs() > 0.01 {
                 g.reset_transform();
             }

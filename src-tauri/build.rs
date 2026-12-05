@@ -13,7 +13,6 @@ use std::path::PathBuf;
 /// release 构建必须先把 `native/minicard-bin` 编出来，否则直接 panic。
 fn main() {
     println!("cargo:rerun-if-changed=../web");
-    println!("cargo:rerun-if-changed=../native/assets/fonts");
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -41,9 +40,8 @@ fn main() {
                 bin.display()
             );
         }
-        // 2026-12-05：设置页改用 MiSans 真 Medium/Semibold（雅黑 500/600 会塌成
-        // Regular/Bold，字形不统一）。只内嵌三档界面字面（约 5 MiB），
-        // 不是 0.1.4 那 49 MiB 全量字体；卡片与其余页面仍用系统雅黑。
+        // 2026-12-05：设置页只用雅黑真实存在的 400/700 两档（不再请求 500/600，
+        // 也不再内嵌 MiSans）。层级靠字号/颜色，正文同角色始终同一字面。
         let src = bin;
         println!("cargo:rerun-if-changed={}", src.display());
         let dst = native_dir.join(src.file_name().expect("文件名"));
@@ -57,37 +55,6 @@ fn main() {
     } else {
         generated.push_str("pub const NATIVE_BIN: &[u8] = &[];\n");
     }
-
-    // 设置页用 MiSans 的真 Medium/Semibold 字面（雅黑只有 400/700，500/600 会塌成
-    // Regular/Bold，同一个「片」在两处字形不一致）。三份 TTF 随主 exe 内嵌，
-    // 首次运行由 `native_embed::ensure_fonts()` 解到 `%APPDATA%\mini-card\native\<版本>\fonts`。
-    // 文件缺失时 FONTS 为空，设置页自动回落雅黑（不会阻断构建）。
-    let font_names = [
-        "MiSans-Regular.ttf",
-        "MiSans-Medium.ttf",
-        "MiSans-Semibold.ttf",
-    ];
-    let mut font_consts = String::new();
-    let mut font_entries = String::new();
-    for (i, name) in font_names.iter().enumerate() {
-        let src = root.join("native/assets/fonts").join(name);
-        let dst = native_dir.join(name);
-        if src.exists() {
-            fs::copy(&src, &dst).unwrap_or_else(|e| {
-                panic!("复制 {} 到 OUT_DIR 失败：{e}", src.display());
-            });
-            font_consts.push_str(&format!(
-                "pub const FONT_{i}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/native/{name}\"));\n"
-            ));
-        } else {
-            font_consts.push_str(&format!("pub const FONT_{i}: &[u8] = &[];\n"));
-        }
-        font_entries.push_str(&format!("(\"{name}\", FONT_{i}),\n"));
-    }
-    generated.push_str(&font_consts);
-    generated.push_str(&format!(
-        "pub const FONTS: &[(&str, &[u8])] = &[{font_entries}];\n"
-    ));
 
     fs::write(native_dir.join("assets.rs"), generated).expect("写 native/assets.rs");
 

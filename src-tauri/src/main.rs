@@ -16,11 +16,8 @@ pub use minicard_core::{config, data};
 /// `%APPDATA%\mini-card\native\<版本>\`。这样 0.1.1 的旧更新器只换主 exe 也不会
 /// 出现「没有绘制进程、九张卡全没」；debug 构建拿到空常量，走开发态路径。
 ///
-/// 2026-12-05：设置页需要真 Medium/Semibold 字面（雅黑只有 400/700，500/600 会塌成
-/// Regular/Bold，同一个字在两处字形不一致），所以重新内嵌 **MiSans 三档界面字面**
-/// （约 5 MiB，不是 0.1.4 那 49 MiB 全量字体）；其余页面与卡片仍走系统雅黑。
-/// release 构建时 `build.rs` 把 `native/assets/fonts/*.ttf` 写进 `OUT_DIR/native/assets.rs`，
-/// 首次启动由 `ensure_fonts()` 解到 `%APPDATA%\mini-card\native\<版本>\fonts\`。
+/// 2026-12-05：设置页只用雅黑真实存在的 400/700 两档，不再请求 500/600，
+/// 也不内嵌 MiSans；同一角色（正文/说明）始终是同一个字面，层级靠字号和颜色。
 mod native_embed {
     include!(concat!(env!("OUT_DIR"), "/native/assets.rs"));
 
@@ -28,7 +25,6 @@ mod native_embed {
     use std::sync::OnceLock;
 
     static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    static FONT_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
     fn base_dir() -> PathBuf {
         let base = std::env::var_os("APPDATA")
@@ -38,39 +34,6 @@ mod native_embed {
         base.join("mini-card")
             .join("native")
             .join(env!("CARGO_PKG_VERSION"))
-    }
-
-    /// 把随主 exe 内嵌的 MiSans 三份 TTF 解到 `native/<版本>/fonts/`。
-    /// 返回字体目录；未内嵌（debug / 缺字体文件）时返回 None，调用方回落雅黑。
-    pub fn ensure_fonts() -> Option<PathBuf> {
-        FONT_CACHE
-            .get_or_init(|| {
-                if FONTS.is_empty() || FONTS.iter().any(|(_, b)| b.is_empty()) {
-                    return None;
-                }
-                let dir = base_dir().join("fonts");
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    crate::spawn_log(&format!("native embed: 建字体目录失败 {e}"));
-                    return None;
-                }
-                for (name, bytes) in FONTS {
-                    let p = dir.join(name);
-                    let need = std::fs::read(&p)
-                        .map(|old| old != *bytes)
-                        .unwrap_or(true);
-                    if need {
-                        if let Err(e) = std::fs::write(&p, bytes) {
-                            crate::spawn_log(&format!(
-                                "native embed: 写字体 {} 失败 {e}",
-                                p.display()
-                            ));
-                            return None;
-                        }
-                    }
-                }
-                Some(dir)
-            })
-            .clone()
     }
 
     /// 返回绘制进程 exe 路径；debug / 未嵌入时返回 None。
