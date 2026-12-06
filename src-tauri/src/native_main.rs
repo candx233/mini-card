@@ -470,7 +470,9 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         (cr.right - cr.left).max(1) as u32,
         (cr.bottom - cr.top).max(1) as u32,
     );
-    let mut gfx = Gfx::new_scaled(hwnd, cw, ch, dpi, WIN_RADIUS, 1)?;
+    // 2× 超采样：主界面文字/开关/描边整体 2× 绘制再降采样，配合 SS 灰阶补偿，
+    // 解决 1× 下小字笔画偏细、字缘发虚的问题（用户 2026-12-06 要求）。
+    let mut gfx = Gfx::new_scaled(hwnd, cw, ch, dpi, WIN_RADIUS, 2)?;
     if cfg.main_maxed {
         let _ = gfx.set_radius(0.0);
     }
