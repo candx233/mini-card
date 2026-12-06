@@ -16,7 +16,7 @@ use std::slice;
 
 use freetype_sys::{
     FT_Done_Face, FT_Done_FreeType, FT_Face, FT_Init_FreeType, FT_Library, FT_Load_Glyph,
-    FT_New_Memory_Face, FT_Render_Glyph, FT_Set_Pixel_Sizes, FT_LOAD_DEFAULT, FT_LOAD_NO_HINTING,
+    FT_New_Memory_Face, FT_Render_Glyph, FT_Set_Char_Size, FT_LOAD_DEFAULT, FT_LOAD_NO_HINTING,
     FT_PIXEL_MODE_GRAY, FT_RENDER_MODE_NORMAL,
 };
 use minicard_shell::gfx::Gfx;
@@ -329,6 +329,15 @@ impl IDWriteTextRenderer_Impl for Renderer_Impl {
         if ok {
             Ok(())
         } else {
+            if std::env::var_os("MC_FT_LOG").is_some() {
+                let run = unsafe { &*glyphrun };
+                minicard_shell::mlog!(
+                    "FT fallback: glyphCount={} fontEmSize={:.2} firstGlyph={}",
+                    run.glyphCount,
+                    run.fontEmSize,
+                    unsafe { *run.glyphIndices }
+                );
+            }
             unsafe { self.fallback(baselineoriginx, baselineoriginy, glyphrun, measuringmode) }
         }
     }
@@ -361,6 +370,10 @@ fn draw_glyph(
 ) {
     let x = baseline_x + off.advanceOffset + pen + (left as f32) / ppd;
     let y = baseline_y + off.ascenderOffset - (top as f32) / ppd;
+    // 字形位图按整数像素生成；必须把目标原点也吸到物理像素网格。否则 DWrite 的
+    // 分数 advance 会让相邻字形在 1× 下共用/压掉一列像素（「加」的右口被「卡」吃掉）。
+    let x = (x * ppd).round() / ppd;
+    let y = (y * ppd).round() / ppd;
     let dw = w as f32 / ppd;
     let dh = h as f32 / ppd;
     let dest = D2D_RECT_F { left: x, top: y, right: x + dw, bottom: y + dh };
@@ -387,7 +400,7 @@ unsafe fn draw_run_ft(g: &Gfx, baseline_x: f32, baseline_y: f32, glyphrun: *cons
     };
     let ppd = (g.dpi / 96.0) * g.scale;
     let px = run.fontEmSize * ppd;
-    let px_u = px.round().max(1.0) as u32;
+    let px_u = (px * 64.0).round().max(64.0) as u32;
     let hint_flag = if no_hint() { FT_LOAD_NO_HINTING } else { FT_LOAD_DEFAULT };
     let advances = if run.glyphAdvances.is_null() {
         return false;
@@ -408,7 +421,7 @@ unsafe fn draw_run_ft(g: &Gfx, baseline_x: f32, baseline_y: f32, glyphrun: *cons
             Ok(r) => r,
             Err(_) => return false,
         };
-        if FT_Set_Pixel_Sizes(face, 0, px_u) != 0 {
+        if FT_Set_Char_Size(face, 0, px_u as i32, 72, 72) != 0 {
             return false;
         }
         let col = g.brush.GetColor();

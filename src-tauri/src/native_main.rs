@@ -411,14 +411,16 @@ struct NativeMain {
 }
 
 unsafe fn create_window() -> windows::core::Result<HWND> {
-    // 主界面默认：FreeType 1×、无 hinting（Phase 1 实测 1× 墨量已超过 DWrite 2×，
-    // 边缘能量不差）。卡片进程 inherit 到该环境变量，会在自己 main 里强制回 DWrite。
+    // 主界面默认：FreeType 1×、native hinting。native 在 14.5px 的「加」等窄口字上
+    // 能保住口字框；nohint 会把口填成一条竖线。卡片进程 inherit 到该环境变量，会在
+    // 自己 main 里强制回 DWrite。
     if std::env::var_os("MC_TEXT_RASTER").is_none() {
         std::env::set_var("MC_TEXT_RASTER", "ft");
     }
-    if std::env::var_os("MC_FT_HINT").is_none() {
-        std::env::set_var("MC_FT_HINT", "none");
-    }
+    // A/B 用 MC_FT_HINT_AB=none；主路径强制 native，避免外部/上次试验残留的
+    // MC_FT_HINT=none 污染默认值。
+    let ft_hint = std::env::var("MC_FT_HINT_AB").unwrap_or_else(|_| "native".to_string());
+    std::env::set_var("MC_FT_HINT", ft_hint);
     let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
     let main_class = w!("MiniCardNativeMain");
     let edit_class = w!("MiniCardNativeMainEdit");
@@ -500,6 +502,11 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         gfx.dump_seq_left.set(n);
     }
     let te = TextEngine::from_system("Microsoft YaHei")?;
+    log(&format!(
+        "文字栅格：raster={:?} hint={:?}",
+        std::env::var("MC_TEXT_RASTER").ok(),
+        std::env::var("MC_FT_HINT").ok()
+    ));
     let state = MainState::from_config(&cfg);
     let mut state = state;
     if let Some(latest) = cfg.settings.pending_update.clone() {
