@@ -578,6 +578,9 @@ fn main() -> Result<()> {
     // 用户看到的就是「点了没反应」。启动器不该把宿主内部开关传给被启动的应用。
     // 取证脚本：docs/verify/verify_hermes_start.ps1
     std::env::remove_var("ELECTRON_RUN_AS_NODE");
+    // 桌面真卡继续用 DWrite：主界面 Phase 1 的 FreeType 只接管主窗文字；卡进程
+    // 可能从主 exe 继承 `MC_TEXT_RASTER=ft`，这里显式压回 DWrite。
+    std::env::set_var("MC_TEXT_RASTER", "dwrite");
 
     let t0 = Instant::now();
     minicard_shell::log::init(&std::env::temp_dir().join("minicard-native.log"));

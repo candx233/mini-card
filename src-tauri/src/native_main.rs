@@ -411,6 +411,14 @@ struct NativeMain {
 }
 
 unsafe fn create_window() -> windows::core::Result<HWND> {
+    // 主界面默认：FreeType 1×、无 hinting（Phase 1 实测 1× 墨量已超过 DWrite 2×，
+    // 边缘能量不差）。卡片进程 inherit 到该环境变量，会在自己 main 里强制回 DWrite。
+    if std::env::var_os("MC_TEXT_RASTER").is_none() {
+        std::env::set_var("MC_TEXT_RASTER", "ft");
+    }
+    if std::env::var_os("MC_FT_HINT").is_none() {
+        std::env::set_var("MC_FT_HINT", "none");
+    }
     let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
     let main_class = w!("MiniCardNativeMain");
     let edit_class = w!("MiniCardNativeMainEdit");
@@ -472,7 +480,13 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     );
     // 2× 超采样：主界面文字/开关/描边整体 2× 绘制再降采样，配合 SS 灰阶补偿，
     // 解决 1× 下小字笔画偏细、字缘发虚的问题（用户 2026-12-06 要求）。
-    let mut gfx = Gfx::new_scaled(hwnd, cw, ch, dpi, WIN_RADIUS, 2)?;
+    // MC_MAINUI_SS=2 可回到 2× A/B；默认 1×：FreeType 栅格已经够实，省 4× 像素。
+    let ss = std::env::var("MC_MAINUI_SS")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1)
+        .clamp(1, 2);
+    let mut gfx = Gfx::new_scaled(hwnd, cw, ch, dpi, WIN_RADIUS, ss)?;
     if cfg.main_maxed {
         let _ = gfx.set_radius(0.0);
     }

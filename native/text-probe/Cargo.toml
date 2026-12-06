@@ -1,0 +1,23 @@
+[package]
+name = "text-probe"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Phase -1：隔离 DWrite 1×/2×、透明/不透明、DPI、子像素的文字探针"
+
+[[bin]]
+name = "text-probe"
+path = "src/main.rs"
+
+[dependencies]
+windows = { version = "0.62.2", default-features = false, features = [
+  "Foundation",
+  "Win32_Foundation",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Imaging",
+  "Win32_System_Com",
+] }
+windows-numerics = "0.3.1"
