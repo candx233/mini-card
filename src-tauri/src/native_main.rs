@@ -565,6 +565,7 @@ fn ptr(hwnd: HWND) -> *mut NativeMain {
 
 impl NativeMain {
     fn paint(&mut self) -> windows::core::Result<()> {
+        let paint_t0 = Instant::now();
         // 主窗背板（WUC 合成根）= 预览区里的「当前背景」：σ 跟外观页「毛玻璃模糊强度」
         // 同一档，和桌面卡完全一致；滑条一变，预览区里的背景立刻跟着糊/清。
         let sigma = self.state.glass_blur as f32;
@@ -609,6 +610,19 @@ impl NativeMain {
         paint_res?;
         self.gfx.end()?;
         self.frame_count += 1;
+        if self.frame_count <= 8 || std::env::var_os("MC_PAINT_LOG").is_some() {
+            log(&format!(
+                "paint #{} {:.2} ms（{}{}）",
+                self.frame_count,
+                paint_t0.elapsed().as_secs_f64() * 1000.0,
+                if std::env::var("MC_TEXT_RASTER").map(|v| v == "ft").unwrap_or(false) {
+                    "FT"
+                } else {
+                    "DWrite"
+                },
+                if self.gfx.scale > 1.5 { " 2×" } else { " 1×" }
+            ));
+        }
         if self
             .anim
             .as_ref()
