@@ -5,7 +5,7 @@ use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable};
 use windows::core::Result;
 
-use crate::desk::{fill, mix, r, segmented, stroke, switch, text, SegItem};
+use crate::desk::{fill, mix, r, segmented, stroke, switch, text, text_aligned, SegItem};
 use crate::layout::Layout;
 use crate::state::MainState;
 use crate::theme;
@@ -61,16 +61,18 @@ fn button(
     let bg = if pressed { (236, 239, 243) } else { bg };
     fill(g, x, y, w, 32.0, 7.0, bg)?;
     stroke(g, x, y, w, 32.0, 7.0, LINE, 1.0)?;
-    text(
+    // 按钮文字按整宽居中（与 0.1.5 的 .btn 一致；以前 x+10 左对齐，短文案明显偏左）
+    text_aligned(
         g,
         te,
         label,
         13.5,
         20.0,
         500,
-        x + 10.0,
+        2,
+        x,
         y + 6.0,
-        w - 16.0,
+        w,
         20.0,
         mix(MUTED, FG, if pressed { 1.0 } else { h }),
     )

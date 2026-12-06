@@ -17,6 +17,7 @@ use std::slice;
 use freetype_sys::{
     FT_Done_Face, FT_Done_FreeType, FT_Face, FT_Init_FreeType, FT_Library, FT_Load_Glyph,
     FT_New_Memory_Face, FT_Render_Glyph, FT_Set_Char_Size, FT_LOAD_DEFAULT, FT_LOAD_NO_HINTING,
+    FT_LOAD_TARGET_LIGHT,
     FT_PIXEL_MODE_GRAY, FT_RENDER_MODE_NORMAL,
 };
 use minicard_shell::gfx::Gfx;
@@ -42,7 +43,7 @@ struct GlyphKey {
     face: u64,
     glyph: u16,
     px: u32,
-    no_hint: bool,
+    hint: u8,
     color: u32,
 }
 
@@ -253,24 +254,152 @@ pub fn enabled() -> bool {
     })
 }
 
-fn no_hint() -> bool {
-    static NO_HINT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NO_HINT.get_or_init(|| {
-        std::env::var("MC_FT_HINT")
-            .map(|v| v.eq_ignore_ascii_case("none"))
-            .unwrap_or(false)
+/// hinting 档：0 = native（TrueType bytecode，双向 grid fit，默认）、
+/// 1 = none（无 hinting）、2 = light（light autohinter，只对齐竖直主干、尽量保形）。
+///
+/// `light` 是 2026-12-06 的 A/B 新增：DWrite 的 `NATURAL_SYMMETRIC` 只做纵向
+/// grid fit，FreeType 的 native 会连横向主干一起吸附，粗体 CJK 会明显变胖
+/// （15px/700 实测墨量比 Chromium 高 16%）。light 是同口径的对照档。
+fn hint_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("MC_FT_HINT") {
+        Ok(v) if v.eq_ignore_ascii_case("none") => 1,
+        Ok(v) if v.eq_ignore_ascii_case("light") => 2,
+        _ => 0,
     })
 }
 
+fn load_flags_for(mode: u8) -> i32 {
+    match mode {
+        1 => FT_LOAD_NO_HINTING,
+        2 => FT_LOAD_TARGET_LIGHT,
+        _ => FT_LOAD_DEFAULT,
+    }
+}
+
+/// 粗体（>=600）的 hinting 档：**按字号分两档**。
+///
+/// - 15px 及以上的粗体（设置页/外观页节标题）走 `light`：雅黑 Bold 在 15px 的横干
+///   约 2.2px，native 双向 grid fit 会吸附成 2–3 整像素，字腔糊死（2026-12-06 反馈）。
+/// - 14px 以下的小粗体（卡片库 tile 标题 13.5px/600）走 `native`：`light` 会把
+///   「盘」顶上那一撇这类又短又细的笔画压没（实测 raw 覆盖率只剩 26/11，合成后
+///   几乎不可见）；native 保住 3px 的撇，且「加」的口字框也仍然通透。
+///
+/// `MC_FT_HINT_BOLD=native|light|none` 仍可强制覆盖（A/B 与故障兜底）。
+fn hint_mode_bold(em: f32) -> u8 {
+    static MODE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("MC_FT_HINT_BOLD") {
+        Ok(v) if v.eq_ignore_ascii_case("native") => Some(0),
+        Ok(v) if v.eq_ignore_ascii_case("none") => Some(1),
+        Ok(v) if v.eq_ignore_ascii_case("light") => Some(2),
+        _ => None,
+    }) {
+        Some(m) => m,
+        None if em <= 14.0 => 0,
+        None => 2,
+    }
+}
+
+// ───────────────────── 覆盖率 LUT（Skia mask gamma 的最小实现） ─────────────────────
+
+/// sRGB 编/解码（与 Skia 同口径的分段函数）。
+fn srgb_encode(x: f32) -> f32 {
+    if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn srgb_decode(x: f32) -> f32 {
+    if x <= 0.040_45 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// 深色卡面的名义背板（#1E2026）的 sRGB 编码亮度。
+const DARK_BG_ENC: f32 = (0.299 * 30.0 + 0.587 * 32.0 + 0.114 * 38.0) / 255.0;
+
+/// 把 FreeType 的线性覆盖率弯成「在 sRGB 编码表面上做线性混合后看起来正确」的覆盖率。
+///
+/// 背景是猜测值（Skia 同样靠猜）：浅字 → 假设深背板；深字 → 假设白底。
+/// 2026-12-06 实测（`--probe text-specimen`）：FT native 1× 的原始覆盖率比
+/// Chromium 灰阶少 18%，过这张表后 12–17px 与 400 字重落在 ±3% 内。
+/// 粗体覆盖率微调（`MC_TEXT_BOLD_TRIM`，默认 **0.10**）：对 LUT 输出做 `out^(1+t)`，`t>0` 收细。
+/// 15px 雅黑 Bold 在浅色页上偏厚（设置页「玻璃/卡片明暗/强调色」2026-12-06 用户反馈），
+/// 0.10 ≈ −2~4% 覆盖率；`=0` 可关，取值上限 0.4。
+fn bold_trim() -> f32 {
+    static TRIM: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *TRIM.get_or_init(|| {
+        std::env::var("MC_TEXT_BOLD_TRIM")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.10)
+            .clamp(0.0, 0.4)
+    })
+}
+
+fn build_lut(light_text: bool, trim: f32) -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let bg_lin = srgb_decode(DARK_BG_ENC);
+    // Skia 的对比度项随「猜的背板亮度」缩放：白字压深底时趋近 0，黑字压白底时取满。
+    // 卡片（浅字）不加，主界面浅色页（深字）加满——否则深字的边缘会被 sRGB 校压得过淡。
+    let c = if light_text { 0.0 } else { 1.0 };
+    for (i, slot) in t.iter_mut().enumerate() {
+        let a = i as f32 / 255.0;
+        let a1 = a + c * a * (1.0 - a);
+        let out = if light_text {
+            let lin = a1 + (1.0 - a1) * bg_lin;
+            let target = srgb_encode(lin);
+            (target - DARK_BG_ENC) / (1.0 - DARK_BG_ENC)
+        } else {
+            1.0 - srgb_encode(1.0 - a1)
+        };
+        // 粗体微调：雅黑 Bold 在 15px 下一档本身偏厚，按需再收一点覆盖率
+        let out = out.clamp(0.0, 1.0).powf(1.0 + trim);
+        *slot = (out * 255.0 + 0.5) as u8;
+    }
+    t
+}
+
+fn ink_lut(light_text: bool, bold: bool) -> &'static [u8; 256] {
+    static LIGHT: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    static DARK: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    static IDENTITY: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    static LIGHT_BOLD: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    static DARK_BOLD: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    if std::env::var("MC_TEXT_LUT").map(|v| v == "0").unwrap_or(false) {
+        return IDENTITY.get_or_init(|| {
+            let mut t = [0u8; 256];
+            for (i, v) in t.iter_mut().enumerate() {
+                *v = i as u8;
+            }
+            t
+        });
+    }
+    let trim = if bold { bold_trim() } else { 0.0 };
+    if light_text {
+        if bold { LIGHT_BOLD.get_or_init(|| build_lut(true, trim)) } else { LIGHT.get_or_init(|| build_lut(true, 0.0)) }
+    } else if bold {
+        DARK_BOLD.get_or_init(|| build_lut(false, trim))
+    } else {
+        DARK.get_or_init(|| build_lut(false, 0.0))
+    }
+}
+
 /// 用 FreeType 画一次 DWrite layout。`x/y` 是 layout 原点（DIP）。
-pub fn draw_layout(g: &Gfx, layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, x: f32, y: f32) -> Result<()> {
-    let renderer: IDWriteTextRenderer = Renderer { gfx: g }.into();
+pub fn draw_layout(g: &Gfx, layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, x: f32, y: f32, weight: u16) -> Result<()> {
+    let renderer: IDWriteTextRenderer = Renderer { gfx: g, weight }.into();
     unsafe { layout.Draw(None, &renderer, x, y) }
 }
 
 #[implement(IDWriteTextRenderer)]
 struct Renderer {
     gfx: *const Gfx,
+    /// 本次 draw_text 请求的字重（决定 hinting 档；glyph run 本身不带字重）
+    weight: u16,
 }
 
 impl Renderer {
@@ -325,7 +454,7 @@ impl IDWriteTextRenderer_Impl for Renderer_Impl {
         _clientdrawingeffect: Ref<windows::core::IUnknown>,
     ) -> Result<()> {
         let g = unsafe { &*self.gfx };
-        let ok = unsafe { draw_run_ft(g, baselineoriginx, baselineoriginy, glyphrun) };
+        let ok = unsafe { draw_run_ft(g, baselineoriginx, baselineoriginy, glyphrun, self.weight) };
         if ok {
             Ok(())
         } else {
@@ -390,7 +519,7 @@ fn draw_glyph(
     }
 }
 
-unsafe fn draw_run_ft(g: &Gfx, baseline_x: f32, baseline_y: f32, glyphrun: *const DWRITE_GLYPH_RUN) -> bool {
+unsafe fn draw_run_ft(g: &Gfx, baseline_x: f32, baseline_y: f32, glyphrun: *const DWRITE_GLYPH_RUN, weight: u16) -> bool {
     let run = &*glyphrun;
     if run.glyphCount == 0 || run.fontEmSize <= 0.0 || run.isSideways.as_bool() {
         return false;
@@ -401,7 +530,9 @@ unsafe fn draw_run_ft(g: &Gfx, baseline_x: f32, baseline_y: f32, glyphrun: *cons
     let ppd = (g.dpi / 96.0) * g.scale;
     let px = run.fontEmSize * ppd;
     let px_u = (px * 64.0).round().max(64.0) as u32;
-    let hint_flag = if no_hint() { FT_LOAD_NO_HINTING } else { FT_LOAD_DEFAULT };
+    // 粗体分档：≤14px 走 native（保住「盘」顶撇、口字框），≥15px 走 light（保住字腔）。
+    let hint = if weight >= 600 { hint_mode_bold(run.fontEmSize) } else { hint_mode() };
+    let hint_flag = load_flags_for(hint);
     let advances = if run.glyphAdvances.is_null() {
         return false;
     } else {
@@ -425,6 +556,9 @@ unsafe fn draw_run_ft(g: &Gfx, baseline_x: f32, baseline_y: f32, glyphrun: *cons
             return false;
         }
         let col = g.brush.GetColor();
+        // 覆盖率曲线：浅字压深底 / 深字压浅底两档（Skia mask gamma 的最小实现）
+        let luma = 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;
+        let lut = ink_lut(luma > 0.5, weight >= 600);
         let color_key = ((col.r * 255.0).round() as u32) << 24
             | ((col.g * 255.0).round() as u32) << 16
             | ((col.b * 255.0).round() as u32) << 8
@@ -432,7 +566,7 @@ unsafe fn draw_run_ft(g: &Gfx, baseline_x: f32, baseline_y: f32, glyphrun: *cons
         let mut pen = 0.0f32;
         for i in 0..run.glyphCount as usize {
             let gid = *run.glyphIndices.add(i);
-            let key = GlyphKey { face: face_key, glyph: gid, px: px_u, no_hint: no_hint(), color: color_key };
+            let key = GlyphKey { face: face_key, glyph: gid, px: px_u, hint, color: color_key };
             let off = offsets.map(|o| o[i]).unwrap_or_default();
             if let Some(e) = cache.glyphs.get(&key) {
                 draw_glyph(g, &e.bmp, e.left, e.top, e.w, e.h, ppd, baseline_x, baseline_y, off, pen);
@@ -458,12 +592,12 @@ unsafe fn draw_run_ft(g: &Gfx, baseline_x: f32, baseline_y: f32, glyphrun: *cons
                         let src = slice::from_raw_parts(bm.buffer.add(yy * pitch), w);
                         let dst = &mut bgra[yy * w * 4..(yy + 1) * w * 4];
                         for xx in 0..w {
-                            let a = src[xx] as f32 / 255.0;
+                            let a = lut[src[xx] as usize] as f32 / 255.0;
                             // DrawBitmap 需要预乘颜色；alpha 单独保留。
                             dst[xx * 4] = (col.b * a * 255.0).round() as u8;
                             dst[xx * 4 + 1] = (col.g * a * 255.0).round() as u8;
                             dst[xx * 4 + 2] = (col.r * a * 255.0).round() as u8;
-                            dst[xx * 4 + 3] = src[xx];
+                            dst[xx * 4 + 3] = lut[src[xx] as usize];
                         }
                     }
                     let props = D2D1_BITMAP_PROPERTIES {

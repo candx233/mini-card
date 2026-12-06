@@ -39,20 +39,17 @@ use minicard_shell::gfx::Gfx;
 
 use crate::display::{advance_deadline, DisplayTiming};
 
-/// 超采样倍率（环境变量控制，默认 **2×**）：卡片/Dock 按 2× 像素渲染、
-/// 合成器 Fill 拉伸回窗口尺寸 —— 文字斜边多 4 倍采样，抹平 1× 原生栅格下可见的阶梯毛刺。
+/// 超采样倍率（环境变量控制，默认 **1×**）。
 ///
-/// 历史：0.1.3 起默认 2×（磨掉 MiSans 大字锯齿台阶，release 实测 9 卡只 +0.9～1.8 单核百分点、
-/// 私有内存 +1.4～1.9 MB）。2026-11-19 全栈换系统雅黑后曾一度改回默认 1×（认为雅黑 hinting
-/// 够用、1× 小字更锐），但实测（`.engineering/card-text-edge-burrs/edge_zoom_ss1_vs_ss2.png`）
-/// 1× 下大字斜边/曲边阶梯毛刺明显、2× 盒降后平滑，用户明确要求修掉毛刺，故恢复默认 2×。
-/// 小字柔化代价见同目录 EVIDENCE AC5 量化（`MC_SMALL_EMBOLD` 在雅黑无 500 面时本就失效）。
-/// `MC_SS=1` 可显式退回 1×（A/B 对照 / 性能回退用）。
+/// 2026-12-06 起卡片/Dock 文字改走 **FreeType 1× 栅格 + 覆盖率 LUT**，不再靠窗口级
+/// 超采样补墨或抹毛刺：2× 的加墨来自合成器降采样，代价是边缘更软（实测在
+/// `.engineering/text-arch-20261206/EVIDENCE.md`：小字墨量 +31%，边缘能量 114.5→102.8）。
+/// 1× 下的字形质量由栅格器保证，所以 `ss` 回到 1，`MC_SS=2` 保留作 A/B。
 pub(crate) fn ss_factor() -> u32 {
     std::env::var("MC_SS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(2)
+        .unwrap_or(1)
         .clamp(1, 4)
 }
 
@@ -2612,6 +2609,11 @@ pub fn run(
                         pal = Palette::new(glass_cur, false)
                             .with_theme(dark)
                             .with_accent(nc.settings.accent, dark);
+                        // 主界面改强调色/主题不再重启绘制进程：Dock 有自己 1s 的静置节拍，
+                        // 这里显式作废签名，颜色当拍就跟上（卡片在下面统一 next_draw）。
+                        if let Some(dw) = dock_win.as_mut() {
+                            dw.last_sig = 0;
+                        }
                         minicard_shell::mlog!(
                             "config 热载：强调色 rgb{:?} / 主题 {:?}",
                             nc.settings.accent,
@@ -5036,9 +5038,9 @@ mod tests {
         assert_eq!(approach(v, 60.0, 0.02, 0.07), v, "到位后不再变化");
     }
 
-    /// 默认超采样 = 2×（2026-11-19 修字形边缘毛刺，从 1× 恢复）；MC_SS 仍可覆盖、clamp 1–4。
+    /// 默认超采样 = 1×（2026-12-06 文字改 FreeType 1× + LUT；`MC_SS=2` 留给 A/B）。
     #[test]
-    fn 默认超采样2倍且可环境变量覆盖() {
+    fn 默认超采样1倍且可环境变量覆盖() {
         // RAII：断言中途 panic 也能恢复 MC_SS，不污染同进程并行测试
         struct EnvGuard(Option<std::ffi::OsString>);
         impl Drop for EnvGuard {
@@ -5052,7 +5054,9 @@ mod tests {
         let _guard = EnvGuard(std::env::var_os("MC_SS"));
 
         std::env::remove_var("MC_SS");
-        assert_eq!(ss_factor(), 2, "无 MC_SS 时必须默认 2×（抹平字形斜边毛刺）");
+        assert_eq!(ss_factor(), 1, "无 MC_SS 时必须默认 1×（FT 栅格已接管清晰度）");
+        std::env::set_var("MC_SS", "2");
+        assert_eq!(ss_factor(), 2, "MC_SS=2 必须可回到 2× 做 A/B");
         std::env::set_var("MC_SS", "1");
         assert_eq!(ss_factor(), 1, "MC_SS=1 必须可退回原生 1×");
         std::env::set_var("MC_SS", "9");

@@ -10,7 +10,9 @@ use minicard_ui::{Hit, HitTable};
 use windows::core::Result;
 
 use crate::data::DockView;
-use crate::desk::{d, fill, mix, r, segmented, stroke, switch, text, SegItem};
+use crate::desk::{
+    d, fill, mix, r, segmented, slider_thumb_top, stroke, switch, text, SegItem, SLIDER_TRACK_H,
+};
 use crate::icons::{self, Icon};
 use crate::imgcache;
 use crate::layout::Layout;
@@ -472,13 +474,13 @@ pub fn paint_content(
         19.0,
         FG,
     )?;
-    fill(g, track_x, 345.8, track_w, 4.0, 2.0, (229, 232, 237))?;
+    fill(g, track_x, 345.8, track_w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
     fill(
         g,
         track_x,
         345.8,
         track_w * (st.dock_size.saturating_sub(32) as f32 / 24.0),
-        4.0,
+        SLIDER_TRACK_H,
         2.0,
         accent,
     )?;
@@ -487,10 +489,12 @@ pub fn paint_content(
         let fx = track_x + track_w * i as f32 / 3.0;
         let selected = *v == st.dock_size;
         let d = if selected && size_hot { 10.0 } else { 8.0 };
+        // 圆心落在轨道中心（以前多加了 4px，圆点整体压在条下方）。
+        let fy = slider_thumb_top(345.8, d);
         fill(
             g,
             fx - d * 0.5,
-            339.8 + 8.0 + 4.0 - d * 0.5,
+            fy,
             d,
             d,
             d * 0.5,
@@ -499,7 +503,7 @@ pub fn paint_content(
         stroke(
             g,
             fx - d * 0.5,
-            339.8 + 8.0 + 4.0 - d * 0.5,
+            fy,
             d,
             d,
             d * 0.5,
@@ -541,24 +545,24 @@ pub fn paint_content(
         19.0,
         FG,
     )?;
-    fill(g, track_x, 408.0, track_w, 4.0, 2.0, (229, 232, 237))?;
+    fill(g, track_x, 408.0, track_w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
     fill(
         g,
         track_x,
         408.0,
         track_w * st.dock_mag as f32 / 100.0,
-        4.0,
+        SLIDER_TRACK_H,
         2.0,
         accent,
     )?;
     let mag_hot = st.hover == Some(ID_MAG) || st.pressed == Some(ID_MAG);
     let md = if mag_hot { 17.0 } else { 15.0 };
     let mx = track_x + track_w * st.dock_mag as f32 / 100.0 - md * 0.5;
-    fill(g, mx, 410.0 - md * 0.5, md, md, md * 0.5, PANEL)?;
+    fill(g, mx, slider_thumb_top(408.0, md), md, md, md * 0.5, PANEL)?;
     stroke(
         g,
         mx,
-        410.0 - md * 0.5,
+        slider_thumb_top(408.0, md),
         md,
         md,
         md * 0.5,

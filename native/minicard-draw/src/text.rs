@@ -1104,7 +1104,7 @@ pub fn draw_text(
     if crate::ft::enabled() {
         // DWrite 只负责排版；如果 FT 里任何一步失败，draw_layout 会把该 run 回退
         // DWrite（见 ft::Renderer），这里再兜一层布局级失败。
-        if crate::ft::draw_layout(g, &lay, x, y).is_ok() {
+        if crate::ft::draw_layout(g, &lay, x, y, spec.weight).is_ok() {
             return Ok(());
         }
     }

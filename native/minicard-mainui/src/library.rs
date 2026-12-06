@@ -382,16 +382,19 @@ pub fn paint_content(
         if let Some(b) = border {
             stroke(g, bx, by, 47.0, 28.0, 7.0, b, 1.0)?;
         }
-        text(
+        // 添加/移除是同一颗按钮的两种文案：按按钮整宽居中，不能按左对齐画
+        // （「添加」「移除」等宽 2 字，但左右留白要等分；2026-12-06 用户反馈）。
+        crate::desk::text_aligned(
             g,
             te,
             label,
             theme::FS_TINY,
             theme::LH_TINY,
             500,
-            bx + 8.0,
+            2,
+            bx,
             by + 5.0,
-            34.0,
+            47.0,
             theme::LH_TINY,
             fg,
         )?;

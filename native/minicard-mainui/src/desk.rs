@@ -218,6 +218,20 @@ pub(crate) fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
 }
 
+/// 滑杆轨道高度：外观页 / 桌面卡片页 / Dock 页统一 4px。
+pub(crate) const SLIDER_TRACK_H: f32 = 4.0;
+
+/// 滑块圆圆心的 y = 轨道中心。滑块 top 必须用 [`slider_thumb_top`] 算，
+/// 不要再手写 `track_y - d/2`：那样圆心会落在轨道上沿之上 2px（2026-12-06 反馈）。
+pub(crate) fn slider_center_y(track_y: f32) -> f32 {
+    track_y + SLIDER_TRACK_H * 0.5
+}
+
+/// 直径 `d` 的滑块 top-left y（圆心落在轨道中心）。
+pub(crate) fn slider_thumb_top(track_y: f32, d: f32) -> f32 {
+    slider_center_y(track_y) - d * 0.5
+}
+
 pub(crate) fn rgba(c: Rgb, a: f32) -> D2D1_COLOR_F {
     let mut x = srgb8(c.0, c.1, c.2);
     x.a = a;
@@ -238,8 +252,30 @@ pub(crate) fn text(
     h: f32,
     c: Rgb,
 ) -> Result<()> {
+    text_aligned(g, te, s, size, line, weight, 0, x, y, w, h, c)
+}
+
+/// 带对齐方式的文字（0=左、1=右、2=居中）。分段控件这类「按格子居中」的
+/// 文字必须用 2：以前按左对齐 + 固定 9px 内缩画，label 长短不同时视觉中心
+/// 会偏左 3–6px（2026-12-06 用户：切换按钮里的字没有居中）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn text_aligned(
+    g: &Gfx,
+    te: &TextEngine,
+    s: &str,
+    size: f32,
+    line: f32,
+    weight: u16,
+    align: u8,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    c: Rgb,
+) -> Result<()> {
     let mut spec = TextSpec::new(s, size, line);
     spec.weight = weight;
+    spec.align = align;
     let col = srgb8(c.0, c.1, c.2);
     // 只画真字形，不再做双描边补墨：设置页改用 MiSans 真 Medium/Semibold 字面，
     // 其他页保持单遍；1× 下的字形边缘不会再出现对称重影。
@@ -298,6 +334,12 @@ pub(crate) struct SegItem<'a> {
     pub label: &'a str,
     pub on: bool,
     pub w: f32,
+}
+
+/// 分段控件格子的文字盒：宽度 = 整格、水平居中，垂直仍按 21px 行盒在 `h` 内居中
+/// （与改动前的 y 不变）。旧实现是 `cx + 9 / it.w - 14` 的左对齐，短标签会偏左 3–6px。
+pub(crate) fn seg_label_rect(cell_x: f32, cell_w: f32, y: f32, h: f32) -> (f32, f32, f32, f32) {
+    (cell_x, y + (h - 21.0) * 0.5 + 0.5, cell_w, 21.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -386,17 +428,20 @@ pub(crate) fn segmented(
                 mix(PANEL, accent, if pressed { 0.22 } else { 0.10 }),
             )?;
         }
-        text(
+        // 每段文字在**自己的格子**里居中（以前左对齐 + 9px 内缩，短标签整体偏左）。
+        let (lx, ly, lw, lh) = seg_label_rect(cx, it.w, y, h);
+        text_aligned(
             g,
             te,
             it.label,
             13.0,
             20.0,
             500,
-            cx + 9.0,
-            y + (h - 21.0) * 0.5 + 0.5,
-            it.w - 14.0,
-            21.0,
+            2,
+            lx,
+            ly,
+            lw,
+            lh,
             if it.on { theme::accent_ink(accent) } else { muted },
         )?;
         hits.push(Hit {
@@ -1338,10 +1383,27 @@ pub fn paint_body(
         // 滑轨 + 白 thumb（S0 仍沿用 0.1.5 的视觉比例；拖动逻辑在 S1 接）
         let fill_w = slider_w * frac;
         let thumb_x = slider_x + fill_w - 7.5;
-        fill(g, slider_x, *ry, slider_w, 4.0, 2.0, (229, 232, 237))?;
-        fill(g, slider_x, *ry, fill_w.max(4.0), 4.0, 2.0, accent)?;
-        fill(g, thumb_x, *ry - 5.5, 15.0, 15.0, 7.5, PANEL)?;
-        stroke(g, thumb_x, *ry - 5.5, 15.0, 15.0, 7.5, (201, 207, 216), 1.0)?;
+        fill(g, slider_x, *ry, slider_w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
+        fill(g, slider_x, *ry, fill_w.max(4.0), SLIDER_TRACK_H, 2.0, accent)?;
+        fill(
+            g,
+            thumb_x,
+            slider_thumb_top(*ry, 15.0),
+            15.0,
+            15.0,
+            7.5,
+            PANEL,
+        )?;
+        stroke(
+            g,
+            thumb_x,
+            slider_thumb_top(*ry, 15.0),
+            15.0,
+            15.0,
+            7.5,
+            (201, 207, 216),
+            1.0,
+        )?;
         let id = [ID_X, ID_Y, ID_GAP][i];
         hits.push(Hit {
             id,
@@ -1429,5 +1491,44 @@ mod tests {
         assert!(mid > 0.42 && mid < 1.0, "mid={mid}");
         let leaving = deck_slide_alpha(2.5, 2);
         assert!(leaving > 0.42 && leaving < 1.0, "leaving={leaving}");
+    }
+
+    /// 滑杆小球圆心必须在轨道中心。
+    ///
+    /// 0.1.5 的 `<input type=range>` 轨道 4px 高，浏览器把 15px thumb 垂直居中；
+    /// 以前外观页写 `track_y - d/2`（偏上 2px）、Dock 四档点写 `347.8 + 4 - d/2`
+    /// （偏下 4px），肉眼就是「小球没在条上」。
+    #[test]
+    fn slider_thumb_centers_on_track() {
+        for track_y in [203.0, 345.8, 408.0, 498.3, 536.3, 574.3] {
+            for d in [8.0, 10.0, 15.0, 17.0] {
+                let top = slider_thumb_top(track_y, d);
+                let center = top + d * 0.5;
+                assert!(
+                    (center - (track_y + SLIDER_TRACK_H * 0.5)).abs() < 1e-6,
+                    "track_y={track_y} d={d} center={center}"
+                );
+            }
+        }
+    }
+
+    /// 分段控件每格的标签盒必须占满整格、中心与格子中心重合。
+    /// 旧实现 `cx + 9 / it.w - 14` 是左对齐，短标签（浅色/深色）偏左 4px 左右。
+    #[test]
+    fn segmented_label_is_centered_in_cell() {
+        for (x, w) in [
+            (851.0, 51.0),  // 外观页：浅色
+            (523.0, 94.5),  // 设置页：隐藏到托盘
+            (646.0, 80.0),  // 设置页：退出程序
+            (737.0, 65.5),  // 设置页：桌面层
+        ] {
+            let (lx, _, lw, _) = seg_label_rect(x, w, 415.5, 28.0);
+            assert!((lx - x).abs() < 1e-6, "x={x} lx={lx}");
+            assert!((lw - w).abs() < 1e-6, "w={w} lw={lw}");
+            assert!(
+                ((lx + lw * 0.5) - (x + w * 0.5)).abs() < 1e-6,
+                "格中心没有对齐：x={x} w={w}"
+            );
+        }
     }
 }

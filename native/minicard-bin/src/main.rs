@@ -349,13 +349,16 @@ impl App {
                     }
                 }
             }
-            if name == "shapes" || name == "shapes2" || name == "text" || name == "image"
+            if name == "shapes" || name == "shapes2" || name == "text" || name == "text-specimen" || name == "image"
                 || name == "motion" || name == "disks" || name == "clock"
                 || name == "clock-roll" || name == "net" || name == "pomo" || name == "todo" || name == "weather" || name == "music" || name == "music-flip" || name == "calendar" || name == "dock" || name == "dock-motion" || name == "cal-flip" || name == "menu" || name == "menu-hover" || name == "notify" || name == "notify-live" || name == "notify-motion" || name == "notify-pop"
             {
                 let r = match name.as_str() {
                     "shapes" => probe::shapes(&self.gfx, &self.te, self.tokens.w, self.tokens.h),
                     "shapes2" => probe::shapes2(&self.gfx, &self.te, self.tokens.w, self.tokens.h),
+                    "text-specimen" => {
+                        probe::text_specimen(&self.gfx, &self.te, self.tokens.w, self.tokens.h)
+                    }
                     "image" => match &self.cover {
                         Some(p) => probe::image_sheet(&self.gfx, p),
                         None => {
@@ -578,17 +581,20 @@ fn main() -> Result<()> {
     // 用户看到的就是「点了没反应」。启动器不该把宿主内部开关传给被启动的应用。
     // 取证脚本：docs/verify/verify_hermes_start.ps1
     std::env::remove_var("ELECTRON_RUN_AS_NODE");
-    // 桌面真卡继续用 DWrite：主界面 Phase 1 的 FreeType 只接管主窗文字；卡进程
-    // 可能从主 exe 继承 `MC_TEXT_RASTER=ft`，这里显式压回 DWrite。
-    std::env::set_var("MC_TEXT_RASTER", "dwrite");
 
     let t0 = Instant::now();
     minicard_shell::log::init(&std::env::temp_dir().join("minicard-native.log"));
     // 液态玻璃 demo（独立窗口，不碰产品路径）：minicard-bin --liquid-demo [auto]
     if std::env::args().any(|a| a == "--liquid-demo") {
+        std::env::set_var("MC_TEXT_RASTER", "dwrite");
         return liquid_demo::run();
     }
     let mut args = Args::parse();
+    // 文字栅格：2026-12-06 起卡片/Dock/通知默认走 FreeType 1× + 覆盖率 LUT，和主窗同一套。
+    // `MC_TEXT_RASTER=dwrite` 保留一整条回退路径（A/B 与故障兜底）；探针不受影响。
+    if args.probe.is_none() && std::env::var_os("MC_TEXT_RASTER").is_none() {
+        std::env::set_var("MC_TEXT_RASTER", "ft");
+    }
     // 日历探针没显式给尺寸时按卡片固定尺寸 240×180 建窗（Args 的全局默认 240×120 是给
     // 性能卡的）。`--probe calendar --ss 3` 这类不带 --w/--h 的复验命令要靠它才画得全；
     // `cal-flip` 同样按 240×180 画，一起兜住。

@@ -408,6 +408,10 @@ struct NativeMain {
     deck_wheel_at: Option<Instant>,
     /// 卡堆翻页锁：翻一张后 460ms 内不再翻（与 WebView 版 DECK_LOCK 一致）。
     deck_lock_until: Option<Instant>,
+    /// 外观滑杆拖动时上一次把玻璃参数**流式**写盘的时间。
+    /// 绘制进程按 config mtime 热载并逐帧补间，滑杆拖动即可实时看到白纱/模糊变化
+    /// （2026-12-06 用户：以前只在松手时落盘 + 重启绘制进程，卡片会消失再出现）。
+    last_glass_save: Option<Instant>,
 }
 
 unsafe fn create_window() -> windows::core::Result<HWND> {
@@ -509,6 +513,18 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     ));
     let state = MainState::from_config(&cfg);
     let mut state = state;
+    // 视觉回归钩子：固定首屏页（`MC_MAINUI_PAGE=appearance|settings|lib|dock|desk`）。
+    // 只影响首帧，不写 config；默认行为不变。
+    if let Ok(p) = std::env::var("MC_MAINUI_PAGE") {
+        state.page = match p.to_ascii_lowercase().as_str() {
+            "desk" => Page::Desk,
+            "lib" => Page::Lib,
+            "dock" => Page::Dock,
+            "appearance" => Page::Appearance,
+            "settings" => Page::Settings,
+            _ => state.page,
+        };
+    }
     if let Some(latest) = cfg.settings.pending_update.clone() {
         state.update_checked = true;
         state.update_has_new = true;
@@ -546,6 +562,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         deck_acc: 0.0,
         deck_wheel_at: None,
         deck_lock_until: None,
+        last_glass_save: None,
     });
     let ptr = Box::into_raw(me);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -1144,15 +1161,9 @@ impl NativeMain {
             || self.state.y != self.baseline.y
             || self.state.rate_secs != self.baseline.rate_secs
             || self.state.gap != self.baseline.gap;
-        let style_changed = self.state.accent != self.baseline.accent
-            || self.state.glass_thickness != self.baseline.glass_thickness
-            || self.state.glass_blur != self.baseline.glass_blur
-            || self.state.theme_dark != self.baseline.theme_dark
-            || self.state.z_desktop != self.baseline.z_desktop
-            || self.state.z_top != self.baseline.z_top
-            || self.state.notify != self.baseline.notify
-            || self.state.notify_body != self.baseline.notify_body
-            || self.state.notify_per_app != self.baseline.notify_per_app;
+        // 外观（强调色/玻璃/模糊/主题/层级/通知）**不再重启绘制进程**：
+        // `minicard-bin --live` 已按 config mtime 热载这些设置（白纱/模糊还带逐帧补间）。
+        // 旧逻辑在松手时 stop + ensure 整个进程，桌面卡片会整体消失再出现（2026-12-06 反馈）。
         match cfg.save() {
             Ok(()) => {
                 self.config = cfg;
@@ -1164,9 +1175,6 @@ impl NativeMain {
                     }
                     if card_changed {
                         crate::sync_cards(app, &self.config);
-                    }
-                    if style_changed {
-                        crate::restart_native_cards_style(app, &self.config);
                     }
                 }
             }
@@ -1478,6 +1486,7 @@ impl NativeMain {
     fn apply_drag(&mut self, x: f32) {
         let Some(d) = self.drag else { return };
         let t = ((x - d.track_x) / d.track_w).clamp(0.0, 1.0);
+        let old_glass = (self.state.glass_thickness, self.state.glass_blur);
         match d.kind {
             DragKind::DeskX => self.state.x = (t * 1920.0).round() as i32,
             DragKind::DeskY => self.state.y = (t * 1080.0).round() as i32,
@@ -1490,11 +1499,48 @@ impl NativeMain {
             }
             DragKind::DockMag => self.state.dock_mag = (t * 100.0).round() as u32,
         }
+        // 白纱/模糊：拖动过程中就流式写盘，绘制进程热载 + 补间实时跟手。
+        if matches!(d.kind, DragKind::Thickness | DragKind::Blur)
+            && (self.state.glass_thickness, self.state.glass_blur) != old_glass
+        {
+            self.stream_glass_live();
+        }
         let _ = self.paint();
+    }
+
+    /// 把当前白纱厚度 / 模糊强度写回 config（节流 ~25Hz）。
+    ///
+    /// 只写这两个字段，不碰页面状态；绘制进程（`minicard-bin --live`）看到 mtime
+    /// 变化会把调色板和合成器 σ 逐帧补间到目标值 —— 松手不再重启进程，卡片不闪。
+    fn stream_glass_live(&mut self) {
+        const STREAM_MS: u128 = 40;
+        let now = Instant::now();
+        if self
+            .last_glass_save
+            .is_some_and(|t| now.duration_since(t).as_millis() < STREAM_MS)
+        {
+            return;
+        }
+        self.last_glass_save = Some(now);
+        let mut cfg = Config::load();
+        let want = (
+            self.state.glass_thickness.min(255) as u8,
+            self.state.glass_blur.min(100) as u8,
+        );
+        if (cfg.settings.glass_alpha, cfg.settings.glass_blur) == want {
+            return;
+        }
+        cfg.settings.glass_alpha = want.0;
+        cfg.settings.glass_blur = want.1;
+        match cfg.save() {
+            Ok(()) => self.config = cfg,
+            Err(e) => log(&format!("stream glass ERR {e}")),
+        }
     }
 
     fn end_drag(&mut self) {
         if self.drag.take().is_some() {
+            self.last_glass_save = None;
             self.save_state();
             let _ = self.paint();
         }

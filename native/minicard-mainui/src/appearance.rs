@@ -5,7 +5,9 @@ use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable};
 use windows::core::Result;
 
-use crate::desk::{fill, r, segmented, stroke, text, SegItem};
+use crate::desk::{
+    fill, r, segmented, slider_thumb_top, stroke, text, SegItem, SLIDER_TRACK_H,
+};
 use crate::layout::Layout;
 use crate::state::MainState;
 use crate::theme;
@@ -49,13 +51,14 @@ fn panel(g: &Gfx, x: f32, y: f32, w: f32, h: f32) -> Result<()> {
 }
 
 fn slider(g: &Gfx, x: f32, y: f32, w: f32, frac: f32, accent: Rgb, active: bool) -> Result<()> {
-    fill(g, x, y, w, 4.0, 2.0, (229, 232, 237))?;
+    fill(g, x, y, w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
     let fill_w = (w * frac).clamp(4.0, w);
-    fill(g, x, y, fill_w, 4.0, 2.0, accent)?;
+    fill(g, x, y, fill_w, SLIDER_TRACK_H, 2.0, accent)?;
     // hover/拖动时滑块放大 2px，拖动中再加深描边。
+    // 竖直中心必须落在轨道中心（y + 2）：以前用 y，看起来小球「浮」在条上 2px。
     let d = if active { 17.0 } else { 15.0 };
     let tx = x + fill_w - d * 0.5;
-    let ty = y - d * 0.5;
+    let ty = slider_thumb_top(y, d);
     fill(g, tx, ty, d, d, d * 0.5, PANEL)?;
     stroke(
         g,

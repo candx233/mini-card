@@ -384,6 +384,47 @@ pub fn text_sheet(g: &Gfx, te: &TextEngine, _w: f32, _h: f32) -> Result<()> {
     Ok(())
 }
 
+/// 文字栅格 A/B 样张（2026-12-06，文字架构验收用）。
+///
+/// 固定版面（360×360，dpi 96）：按真实卡片的字号/字重画 10 行中英文与数字，
+/// 供 `{DWrite, FT} × {1×, 2×}` 四组 dump 做同口径度量（墨量 / 边缘宽度 / 阶梯 / 杂点）。
+///
+/// **必须走 `minicard_draw::text::draw_text`**（不是直接 `DrawTextLayout`），否则
+/// FreeType 栅格不生效，四组会全部变成 DWrite。
+pub fn text_specimen(g: &Gfx, te: &TextEngine, _w: f32, _h: f32) -> Result<()> {
+    use minicard_draw::layout::TextSpec;
+    use minicard_draw::text::{draw_text, Mode};
+
+    // (文字, 字号, 行高, 字重, y)
+    const ROWS: &[(&str, f32, f32, u16, f32)] = &[
+        ("开机自动启动 登录 Windows", 16.0, 20.0, 400, 10.0),
+        ("当前温度 24°C 湿度 62%", 15.0, 18.0, 400, 36.0),
+        ("周一 周二 周三 27 GB / 466 GB", 13.0, 16.0, 400, 62.0),
+        ("迷你卡片测试歌名很长很长", 11.0, 13.0, 400, 86.0),
+        ("开机自动启动 桌面卡片层级", 15.0, 18.0, 700, 104.0),
+        ("12:34", 72.0, 74.0, 700, 128.0),
+        ("24", 68.0, 70.0, 400, 210.0),
+        ("翻片加龘 迷你卡片", 17.0, 20.0, 400, 286.0),
+        ("卡片层级 桌面卡片显示在哪一层", 14.5, 17.0, 400, 312.0),
+        ("10 31 20 07:30 25:00", 12.0, 14.0, 400, 336.0),
+        // 卡片库 tile 标题真实字号/字重（600 → 雅黑 Bold）：「盘」顶上那一撇在
+        // 小字号 hinting 下容易被栅格化吞掉，固定进样张做回归（见 2026-12-06 反馈）。
+        ("磁盘容量 磁盘容量 加", 13.5, 20.0, 600, 356.0),
+    ];
+
+    g.begin()?;
+    g.push_clip()?;
+    for (s, size, line, weight, y) in ROWS {
+        let mut spec = TextSpec::new(*s, *size, *line);
+        spec.weight = *weight;
+        // 白字 / 透明底：alpha 通道即覆盖率，度量脚本按固定背景合成后与 Chromium 参考同口径
+        draw_text(g, &spec, 16.0, *y, 360.0, *line, Mode::Clip, WHITE, te)?;
+    }
+    g.pop_clip();
+    g.end()?;
+    Ok(())
+}
+
 /// 第四张测试图：图片解码 + 圆角裁剪。
 ///
 /// 版面（240×240）：把 `--cover` 给的图按 `object-fit:cover` 铺到 (20,20)-(220,220)、圆角 40。

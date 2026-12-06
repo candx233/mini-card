@@ -2464,15 +2464,9 @@ fn sync_cards(app: &AppHandle, cfg: &Config) {
     }
 }
 
-/// 主界面改外观（强调色/玻璃/主题/模糊）后，自绘卡进程只在启动时读这些值；
-/// 这里重启一次，保证滑杆松手就生效。
-pub(crate) fn restart_native_cards_style(app: &AppHandle, cfg: &Config) {
-    if !cfg.settings.native_cards {
-        return;
-    }
-    stop_native_cards();
-    ensure_native_cards(app, cfg);
-}
+/// 主界面改外观（强调色/玻璃/主题/模糊）后**不重启**自绘卡进程：
+/// `minicard-bin --live` 按 config mtime 热载这些设置（白纱/模糊逐帧补间），
+/// 松手重启会留下「卡片整体消失再出现」的空档（2026-12-06 用户反馈）。
 
 /* ───────────── Dock（玻璃启动栏，0.1.2）：窗口 / 落盘 / 同步 / 命令 ───────────── */
 /// 1px 尺寸抖动逼 WebView2 重算表面 bounds，再 show()（卡片与 Dock 共用，原因见 create_card 注释）
