@@ -306,6 +306,7 @@ pub(crate) fn segmented(
     te: &TextEngine,
     st: &MainState,
     accent: Rgb,
+    muted: Rgb,
     group: u32,
     x: f32,
     y: f32,
@@ -396,7 +397,7 @@ pub(crate) fn segmented(
             y + (h - 21.0) * 0.5 + 0.5,
             it.w - 14.0,
             21.0,
-            if it.on { theme::accent_ink(accent) } else { MUTED },
+            if it.on { theme::accent_ink(accent) } else { muted },
         )?;
         hits.push(Hit {
             id: it.id,

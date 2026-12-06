@@ -34,11 +34,11 @@ type Rgb = (u8, u8, u8);
 const PANEL: Rgb = (255, 255, 255);
 const LINE: Rgb = (227, 229, 233);
 const LINE_SOFT: Rgb = (239, 241, 244);
-const FG: Rgb = (28, 32, 39);
-const MUTED: Rgb = theme::MUTED;
-// 设置页的说明文字用 MUTED（比全局 MUTED2 深一档）：13.5px 小字在 1× 下
-// 用 MUTED2 太淡，用户 2026-12-05 反馈「开机自动启动 / 卡片层级那些字看不清」。
-const MUTED2: Rgb = theme::MUTED;
+const FG: Rgb = (22, 26, 32);
+// 设置页文字在 1× 下偏灰发虚：说明/按钮/分段统一压深一档（字号不动）。
+const MUTED: Rgb = (40, 48, 58);
+// 行说明比按钮再浅一点，但仍明显深于旧 MUTED2(79,88,101)。
+const MUTED2: Rgb = (46, 54, 65);
 
 fn panel(g: &Gfx, x: f32, y: f32, w: f32, h: f32) -> Result<()> {
     fill(g, x, y, w, h, 14.0, PANEL)?;
@@ -103,7 +103,7 @@ pub fn paint_header(g: &Gfx, te: &TextEngine, l: &Layout) -> Result<()> {
         60.0,
         500.0,
         20.0,
-        theme::MUTED,
+        MUTED,
     )
 }
 
@@ -192,6 +192,7 @@ pub fn paint_content(
         te,
         st,
         accent,
+        MUTED2,
         ID_CLOSE_TRAY,
         close_x,
         185.5,
@@ -246,6 +247,7 @@ pub fn paint_content(
         te,
         st,
         accent,
+        MUTED2,
         ID_Z_DESKTOP,
         z_x,
         253.0,
@@ -367,6 +369,7 @@ pub fn paint_content(
         te,
         st,
         accent,
+        MUTED2,
         ID_PERAPP1,
         perapp_x,
         468.5,

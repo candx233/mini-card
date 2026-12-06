@@ -386,6 +386,7 @@ pub fn paint_content(
         te,
         st,
         accent,
+        theme::MUTED,
         ID_LAYER_TOP,
         ox1,
         424.6,

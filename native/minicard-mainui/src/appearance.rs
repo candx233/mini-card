@@ -284,6 +284,7 @@ pub fn paint_content(
         te,
         st,
         accent,
+        theme::MUTED,
         ID_THEME_LIGHT,
         light_x,
         415.5,
