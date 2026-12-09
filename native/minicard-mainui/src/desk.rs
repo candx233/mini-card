@@ -30,6 +30,8 @@ pub const ID_CARD: u32 = 30;
 pub const ID_SHOW: u32 = 40;
 pub const ID_PIN: u32 = 41;
 pub const ID_RATE0: u32 = 50;
+/// 三档刷新间隔（秒）。绘制高亮、点击换算、落盘（`rate_secs * 1000`）共用这一张表。
+pub const RATE_SECS: [u32; 3] = [1, 2, 5];
 pub const ID_X: u32 = 60;
 pub const ID_Y: u32 = 61;
 pub const ID_GAP: u32 = 62;
@@ -1265,7 +1267,7 @@ pub fn paint_body(
     let rate_x = rx + rw - 169.0;
     for (i, s) in rates.iter().enumerate() {
         let x = rate_x + 2.1 + i as f32 * 49.3;
-        let on = (i + 1) as u32 == st.rate_secs;
+        let on = st.rate_secs == RATE_SECS[i];
         if on {
             fill(g, x, 331.1, 49.3, 28.0, 6.0, PANEL)?;
             stroke(g, x, 331.1, 49.3, 28.0, 6.0, LINE, 1.0)?;

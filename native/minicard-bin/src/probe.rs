@@ -64,6 +64,16 @@ pub fn notify_sheet(
             mk(1008, "画图", "Microsoft.Paint_8wekyb3d8bbwe!App", "导出完成", "海报.png · 4.2 MB", 90_000, false),
         );
     }
+    // 中英混排标题取证（2026-12-07 用户反馈）：真实 QQ 邮箱通知的 title 是
+    // 「新邮件来自 Xiaomi Corporation <noreply@...>」这种「中文 + 拉丁」混排，
+    // `MC_NOTIFY_MAIL=1` 用真实文案替换第一条，专门看混排字面/字重是否一致。
+    if std::env::var("MC_NOTIFY_MAIL").is_ok() {
+        items[0].app = "QQ".into();
+        items[0].title = "新邮件来自 Xiaomi Corporation <noreply@notice.xiaomi.com>".into();
+        items[0].body =
+            "MI Fitness - Copy of personal data Hi there! The copy of your personal data stored in MI Fitness is ready."
+                .into();
+    }
     // N3 取证：MC_NOTIFY_MANY=1 造 6 个应用、每应用 2 条，用来看分页/滚轮
     if std::env::var("MC_NOTIFY_MANY").is_ok() {
         items.clear();

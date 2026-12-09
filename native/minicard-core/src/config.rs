@@ -722,6 +722,16 @@ const MAIN_H_LEGACY: f32 = 628.0;
 /// 界面几何迁移版本：< UI_VERSION 时把 main_window 按字号比例放大一档（只做一次）
 pub const UI_VERSION: u32 = 1;
 
+/// 主窗几何的哨兵清洗：坏几何（最小化残影 / 太小）回退默认，合法负坐标原样保留。
+///
+/// 左侧副屏的主窗 x 是负的（1920 屏 → x≈-1920，4K → x≈-3840），不能当坏几何；
+/// 只有 `<= -30000`（最小化时 Windows 的 -32000 残影）才判坏。宽高下限不变。
+pub fn sanitize_main_window(w: &mut [f32; 4]) {
+    if w[2] < 400.0 || w[3] < 300.0 || w[0] <= -30000.0 || w[1] <= -30000.0 {
+        *w = [520.0, 250.0, MAIN_W, MAIN_H];
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -1092,14 +1102,9 @@ impl Config {
             Err(_) => Self::default(),
         };
         cfg.base_text = base_text;
-        // 最小化/关窗残影会写出 -32000 或 176x37 这种坏几何，回退默认
-        if cfg.main_window[2] < 400.0
-            || cfg.main_window[3] < 300.0
-            || cfg.main_window[0] < -1000.0
-            || cfg.main_window[1] < -1000.0
-        {
-            cfg.main_window = Self::default().main_window;
-        }
+        // 最小化/关窗残影会写出 -32000 或 176x37 这种坏几何，回退默认；
+        // 左侧副屏的负坐标（x≈-1920/-3840）是合法的，不能误杀（P1-5）。
+        sanitize_main_window(&mut cfg.main_window);
         // 界面几何迁移（只做一次）：主窗随字号同比例放大，按原中心扩张 —— 位置基本不动，
         // 不会因为「往右下长」把窗口顶出屏幕右边。
         if cfg.ui_version < UI_VERSION {
@@ -1506,6 +1511,33 @@ main_window = [520.0, 250.0, 992.0, 672.0]
         let (bounds, maxed) = back.main_restore();
         assert_eq!(bounds, [200.0, 120.0, 992.0, 672.0], "几何是上次正常窗口的外框，不是满屏");
         assert!(maxed, "恢复计划要带最大化标记（ensure_main 据此补 maximize()）");
+    }
+
+    /// 左侧副屏的合法负坐标不能被清洗掉；最小化残影（-32000）才回退默认。
+    #[test]
+    fn sanitize_keeps_left_secondary_monitor_coords() {
+        let mut w = [-1920.0, 100.0, 992.0, 672.0];
+        sanitize_main_window(&mut w);
+        assert_eq!(w, [-1920.0, 100.0, 992.0, 672.0], "4K 左副屏 x=-3840 同理");
+
+        let mut w = [-3840.0, -200.0, 992.0, 672.0];
+        sanitize_main_window(&mut w);
+        assert_eq!(w, [-3840.0, -200.0, 992.0, 672.0]);
+    }
+
+    #[test]
+    fn sanitize_resets_minimized_ghost_and_tiny_sizes() {
+        let mut w = [-32000.0, -32000.0, 992.0, 672.0];
+        sanitize_main_window(&mut w);
+        assert_eq!(w, [520.0, 250.0, MAIN_W, MAIN_H], "最小化残影必须回退默认");
+
+        let mut w = [100.0, 100.0, 176.0, 37.0];
+        sanitize_main_window(&mut w);
+        assert_eq!(w, [520.0, 250.0, MAIN_W, MAIN_H], "176x37 残影尺寸必须回退默认");
+
+        let mut w = [359.0, 223.0, 992.0, 672.0];
+        sanitize_main_window(&mut w);
+        assert_eq!(w, [359.0, 223.0, 992.0, 672.0], "正常几何不动");
     }
 
     fn dock_cfg_with_ids(ids: &[&str]) -> Config {

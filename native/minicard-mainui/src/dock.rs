@@ -29,6 +29,9 @@ pub const ID_NOTIFY: u32 = 306;
 pub const ID_SIZE: u32 = 307;
 pub const ID_MAG: u32 = 308;
 pub const ID_ICON0: u32 = 340;
+/// 主界面 Dock 页最多画/命中/可点击的图标数。绘制、命中、native 点击共用这一张表；
+/// 24 个图标占 `340..364`，与 `ID_ROW0(320..324)`、`ID_DOCK_ADD(300..308)`、设置页 500+ 不重叠。
+pub const MAX_ICONS: u32 = 24;
 pub const ID_ROW0: u32 = 320;
 pub const ID_ROW_UP: u32 = 321;
 pub const ID_ROW_DOWN: u32 = 322;
@@ -236,7 +239,7 @@ pub fn paint_content(
     g.set_color(pal.border)?;
     g.stroke_round(d(bar.0, bar.1, bar.2, bar.3), 20.0, 1.0)?;
     let icon_max = (st.dock_size as f32).clamp(32.0, 56.0);
-    let shown = data.dock.len().min(24);
+    let shown = data.dock.len().min(MAX_ICONS as usize);
     let gap = 8.0;
     // 铃铛槽与真 Dock 同口径：开着「通知融合」时右端留 36px，图标行在剩余区域居中，
     // 不能把铃铛直接压在最后一个图标上。
@@ -754,4 +757,20 @@ pub fn paint_content(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 图标 ID 段不能撞其它控件：行（320..324）、添加/开关（300..308）、设置页（500+）。
+    #[test]
+    fn icon_ids_do_not_overlap_other_controls() {
+        let icon_end = ID_ICON0 + MAX_ICONS;
+        assert!(ID_ICON0 > ID_ROW_REMOVE, "图标段必须排在行操作之后");
+        assert!(ID_ICON0 > ID_MAG, "图标段必须排在 Dock 开关之后");
+        assert!(icon_end <= 500, "图标段 {ID_ICON0}..{icon_end} 不能进设置页 ID 段");
+        assert_eq!(MAX_ICONS, 24);
+        assert_eq!(icon_end, 364);
+    }
 }

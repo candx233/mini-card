@@ -389,6 +389,7 @@ impl Default for MainState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minicard_core::config::CardKind;
 
     #[test]
     fn from_config_maps_real_fields() {
@@ -445,6 +446,29 @@ mod tests {
         assert_eq!(cfg.dock.size, 56);
         assert_eq!(cfg.dock.mag, 70);
         assert_eq!(cfg.settings.z_order, ZOrder::Normal);
+    }
+
+    #[test]
+    fn disk_five_seconds_round_trips_to_config() {
+        let mut cfg = Config::default();
+        cfg.cards[0].enabled = true;
+        cfg.cards[0].kind = CardKind::Disks;
+        cfg.cards[0].refresh_ms = 5000;
+        let s = MainState::from_config(&cfg);
+        assert_eq!(s.rate_secs, 5, "磁盘卡默认 5000ms 必须显示「5 秒」高亮");
+        let mut out = cfg.clone();
+        s.apply_to_config(&mut out);
+        assert_eq!(out.cards[0].refresh_ms, 5000, "5000ms 往返必须仍写 5000ms");
+    }
+
+    #[test]
+    fn disk_rate_three_seconds_reads_as_two_seconds() {
+        let mut cfg = Config::default();
+        cfg.cards[0].enabled = true;
+        cfg.cards[0].kind = CardKind::Disks;
+        cfg.cards[0].refresh_ms = 3000;
+        let s = MainState::from_config(&cfg);
+        assert_eq!(s.rate_secs, 2, "历史 3000ms 落「2 秒」档");
     }
 
     #[test]

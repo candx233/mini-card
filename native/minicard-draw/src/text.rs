@@ -63,6 +63,15 @@ static SMALL_EMBOLD: AtomicBool = AtomicBool::new(false);
 /// 掉墨只 −1.4%，不参与。
 pub const SMALL_EMBOLD_MAX_PX: f32 = 15.0;
 
+/// 小粗体标题里拉丁字母优先用的字族。
+///
+/// 雅黑 Bold 的拉丁比它的中文粗体轻、窄一档；混排标题（通知「新邮件来自 Xiaomi
+/// Corporation」）会像换了个字体。这里只覆盖 `weight >= 600 && size <= LATIN_TITLE_MAX_PX`
+/// 的拉丁字母区间，正文、数字 tabular 宽度都不动。
+pub const LATIN_TITLE_FAMILY: &str = "Segoe UI";
+/// 拉丁字族生效的最大字号（DIP），与 [`SMALL_EMBOLD_MAX_PX`] 同口径。
+pub const LATIN_TITLE_MAX_PX: f32 = 15.0;
+
 /// 开关小字补墨（进程级，启动时设一次；`--ss>1` 时开）。
 pub fn set_small_embold(on: bool) {
     SMALL_EMBOLD.store(on, Ordering::Relaxed);
@@ -92,6 +101,12 @@ pub struct TextEngine {
     pub factory: IDWriteFactory,
     pub collection: IDWriteFontCollection,
     pub family: HSTRING,
+    /// 小粗体标题里拉丁字母用的字族（系统字集 = Segoe UI；私有字集 = None）。
+    ///
+    /// 雅黑 Bold 的拉丁字形比其中文粗体轻一档，通知标题「新邮件来自 Xiaomi Corporation」
+    /// 这种中英混排会像换了字体。只在 `weight >= 600 && size <= 15` 的小标题上把
+    /// 拉丁区间换到 Segoe UI，避开正文/数字的宽度重标。
+    latin_family: Option<HSTRING>,
     /// 字体度量（单位 = em）
     pub ascent: f32,
     pub descent: f32,
@@ -133,6 +148,32 @@ fn declared_css_weight(os2: u16) -> u16 {
         // 其余未知刻度：按最近的百位归档，落在 100–900 之间
         _ => ((os2 as f32 / 100.0).round() as u16 * 100).clamp(100, 900),
     }
+}
+
+/// 粗体小标题里连续拉丁字母的 UTF-16 区间 `(start, len)`。
+///
+/// 只收拉丁字母（含 Latin-1 Supplement / Extended-A-B），空格、数字、标点与中文都不进来：
+/// 这样 `SetFontFamilyName` 只改字母的字形，不会动数字 tabular 宽度。
+fn latin_word_ranges(s: &str) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut start: Option<u32> = None;
+    let mut pos = 0u32;
+    for ch in s.chars() {
+        let latin = ch.is_ascii_alphabetic()
+            || matches!(ch as u32, 0x00C0..=0x024F | 0x1E00..=0x1EFF);
+        if latin {
+            if start.is_none() {
+                start = Some(pos);
+            }
+        } else if let Some(st) = start.take() {
+            out.push((st, pos - st));
+        }
+        pos += ch.len_utf16() as u32;
+    }
+    if let Some(st) = start {
+        out.push((st, pos - st));
+    }
+    out
 }
 
 /// 把 family 里的字面收成 `(声明的 CSS 字重, 内部 OS/2 字重)`，按声明档升序。
@@ -192,6 +233,7 @@ impl TextEngine {
                 factory,
                 collection,
                 family: fam,
+                latin_family: None,
                 faces,
                 typo,
                 fmt_cache: RefCell::new(HashMap::new()),
@@ -235,7 +277,10 @@ impl TextEngine {
             let mut last_err = None;
             for fam in &candidates {
                 match Self::from_collection(factory.clone(), collection.clone(), fam) {
-                    Ok(te) => return Ok(te),
+                    Ok(mut te) => {
+                        te.latin_family = Some(HSTRING::from(LATIN_TITLE_FAMILY));
+                        return Ok(te);
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -249,7 +294,8 @@ impl TextEngine {
                             let name = String::from_utf16_lossy(
                                 &buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())],
                             );
-                            if let Ok(te) = Self::from_collection(factory, collection, &name) {
+                            if let Ok(mut te) = Self::from_collection(factory, collection, &name) {
+                                te.latin_family = Some(HSTRING::from(LATIN_TITLE_FAMILY));
                                 return Ok(te);
                             }
                         }
@@ -332,6 +378,7 @@ impl TextEngine {
                 factory,
                 collection,
                 family: fam,
+                latin_family: None,
                 faces,
                 typo,
                 fmt_cache: RefCell::new(HashMap::new()),
@@ -568,6 +615,24 @@ impl TextEngine {
         }
         let fmt = self.format_spec(t, mode)?;
         let l = self.layout_num(&fmt, &t.s, width, height, t.tabular)?;
+        // 小粗体标题的拉丁字母换到 Segoe UI；字重对齐雅黑的实际描边（600/700 都落 Bold）。
+        // 雅黑 Bold 的拉丁比中文轻一档，混排会像换了字体；只覆盖字母区间，数字/中文不动。
+        if t.weight >= 600 && t.size <= LATIN_TITLE_MAX_PX {
+            if let Some(fam) = &self.latin_family {
+                for (start, len) in latin_word_ranges(&t.s) {
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: start,
+                        length: len,
+                    };
+                    unsafe {
+                        let _ = l.SetFontFamilyName(fam, range);
+                        // 600 在雅黑上落 Bold(700)；Segoe UI 有真 Semibold(600)，直接用 600 会
+                        // 比中文轻半档。这里跟雅黑的实际描边对齐，统一用 700。
+                        let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT(700), range);
+                    }
+                }
+            }
+        }
         if t.spacing_em != 0.0 {
             let px = t.spacing_em * t.size;
             let l1: IDWriteTextLayout1 = l.cast()?;
@@ -835,6 +900,21 @@ mod tests {
         }
         let refs: Vec<&std::path::Path> = files.iter().map(|p| p.as_path()).collect();
         Some(TextEngine::new_weights(&refs, "MiSans").unwrap())
+    }
+
+    /// 小粗体标题只换拉丁字母区间：中文、空格、数字、标点都留给雅黑。
+    #[test]
+    fn 拉丁区间按_utf16_切分且不动中文数字() {
+        assert_eq!(
+            latin_word_ranges("新邮件来自 Xiaomi Corporation"),
+            vec![(6, 6), (13, 11)]
+        );
+        // 非 BMP 字符占 2 个 UTF-16 单元，后续拉丁起点要跟着走。
+        assert_eq!(latin_word_ranges("😀Ab 中文"), vec![(2, 2)]);
+        assert_eq!(latin_word_ranges("123 % 中文"), Vec::<(u32, u32)>::new());
+        assert_eq!(latin_word_ranges(""), Vec::<(u32, u32)>::new());
+        // 带重音的拉丁扩展也归入同一条。
+        assert_eq!(latin_word_ranges("café"), vec![(0, 4)]);
     }
 
     /// CSS 字重必须落到浏览器会用的那一面：400 → Regular(330)、500 → Medium(380)、

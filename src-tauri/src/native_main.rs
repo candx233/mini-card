@@ -36,7 +36,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmGetOpenStatus};
+use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmGetOpenStatus, ImmReleaseContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
     VK_RETURN,
@@ -330,6 +330,34 @@ struct EditCtx {
     target: u32,
 }
 
+/// 编辑框浮窗的客户区物理像素矩形 `(x, y, w, h)`。
+///
+/// `rect` 来自布局/命中表，单位是 DIP。`ClientToScreen` 只搬原点、不改尺寸，
+/// 所以必须在进 Win32 之前先乘 `dpi / 96`；否则 125%/150% 下浮窗会偏左上、变小。
+fn edit_rect_px(rect: D2D_RECT_F, dpi: f32) -> (i32, i32, i32, i32) {
+    let s = dpi.max(96.0) / 96.0;
+    (
+        (rect.left * s).round() as i32,
+        (rect.top * s).round() as i32,
+        (((rect.right - rect.left) * s).round() as i32 - 2).max(1),
+        (((rect.bottom - rect.top) * s).round() as i32 - 2).max(1),
+    )
+}
+
+/// 主窗收到 `WM_ACTIVATE(WA_INACTIVE)` 时，是否该提交并关掉编辑框。
+///
+/// 打开浮窗会先把主窗降为 inactive，`lp` 是新的激活窗；它就是自己的
+/// popup / edit（或 popup 的子窗）时必须留着 —— 否则输入框「点开即关」。
+fn should_close_edit_on_deactivate(next: HWND, popup: HWND, edit: HWND) -> bool {
+    if next.0.is_null() {
+        return true;
+    }
+    if next == popup || next == edit {
+        return false;
+    }
+    unsafe { !IsChild(popup, next).as_bool() }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragKind {
     DeskX,
@@ -448,12 +476,26 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     let cfg = Config::load();
     let b = cfg.main_window;
     let dpi = GetDpiForSystem().max(96) as f32;
-    let (x, y, lw, lh) = (
+    let (mut x, mut y, lw, lh) = (
         (b[0] * dpi / 96.0).round() as i32,
         (b[1] * dpi / 96.0).round() as i32,
         (b[2].max(992.0) * dpi / 96.0).round() as i32,
         (b[3].max(670.0) * dpi / 96.0).round() as i32,
     );
+    // 显示器还在 → 保留负坐标（左侧副屏）；拔了/关了 → 夹回最近的工作区，
+    // 别把窗建到屏外再也找不回来（P1-5，和卡片窗同一套 visible_enough 口径）。
+    {
+        let rect = (x, y, x + lw, y + lh);
+        let mons: Vec<crate::display::R4> =
+            crate::display::monitors().iter().map(|(m, _)| *m).collect();
+        if !mons.is_empty() && !crate::display::visible_enough(rect, &mons, 32) {
+            if let Some(work) = crate::display::nearest_work(rect) {
+                let (nx, ny) = crate::display::clamp_into(rect, work, 8);
+                x = nx;
+                y = ny;
+            }
+        }
+    }
     let hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW,
         main_class,
@@ -1129,15 +1171,25 @@ impl NativeMain {
         }
         combo.push(key);
         let combo = combo.join("+");
-        self.state.hotkey = true;
-        self.state.hotkey_recording = false;
-        if let Some(app) = APP.get() {
-            match crate::hotkey_set(app.clone(), combo.clone()) {
-                Ok(()) => log(&format!("hotkey: {combo}")),
-                Err(e) => log(&format!("hotkey ERR {e}")),
-            }
+        // 注册成功才算数：失败时保持录制前状态（旧键仍有效），并留在录制里等换个组合 / ESC。
+        let ok = match APP.get() {
+            Some(app) => match crate::hotkey_set(app.clone(), combo.clone()) {
+                Ok(()) => {
+                    log(&format!("hotkey: {combo}"));
+                    true
+                }
+                Err(e) => {
+                    log(&format!("hotkey ERR {e}（保持录制，ESC 取消）"));
+                    false
+                }
+            },
+            None => false,
+        };
+        if ok {
+            self.state.hotkey = true;
+            self.state.hotkey_recording = false;
+            self.baseline.hotkey = true;
         }
-        self.baseline.hotkey = true;
         let _ = self.paint();
     }
 
@@ -1222,16 +1274,10 @@ impl NativeMain {
                 Ok(h) => h.into(),
                 Err(_) => return,
             };
-            let mut tl = POINT {
-                x: rect.left.round() as i32,
-                y: rect.top.round() as i32,
-            };
+            let (cx, cy, w, h) = edit_rect_px(rect, self.dpi);
+            let mut tl = POINT { x: cx, y: cy };
             let _ = ClientToScreen(hwnd, &mut tl);
             let (x, y) = (tl.x + 1, tl.y + 1);
-            let (w, h) = (
-                (rect.right - rect.left).round() as i32 - 2,
-                (rect.bottom - rect.top).round() as i32 - 2,
-            );
             let popup = match CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 w!("MiniCardNativeMainEdit"),
@@ -1333,9 +1379,10 @@ impl NativeMain {
             let _ = SetForegroundWindow(popup);
             let _ = SetFocus(Some(edit));
             let ime = ImmGetContext(edit);
+            let ime_open = ImmGetOpenStatus(ime).as_bool();
+            let _ = ImmReleaseContext(edit, ime);
             log(&format!(
-                "EDIT open target={target} popup={popup:?} edit={edit:?} rect=({x},{y},{w},{h}) ime_open={}",
-                ImmGetOpenStatus(ime).as_bool()
+                "EDIT open target={target} popup={popup:?} edit={edit:?} rect=({x},{y},{w},{h}) ime_open={ime_open}"
             ));
         }
         let _ = self.paint();
@@ -1343,7 +1390,8 @@ impl NativeMain {
 
     fn close_edit(&mut self, commit: bool) {
         let Some(e) = self.edit.take() else { return };
-        if commit {
+        let edit_alive = unsafe { IsWindow(Some(e.edit)).as_bool() };
+        if commit && edit_alive {
             let n = unsafe { GetWindowTextLengthW(e.edit) };
             let mut buf = vec![0u16; n as usize + 1];
             unsafe {
@@ -1388,7 +1436,9 @@ impl NativeMain {
             }
         }
         unsafe {
-            let _ = DestroyWindow(e.popup);
+            if IsWindow(Some(e.popup)).as_bool() {
+                let _ = DestroyWindow(e.popup);
+            }
             let _ = DeleteObject(e.font.into());
             let _ = DeleteObject(e.brush.into());
         }
@@ -1402,15 +1452,9 @@ impl NativeMain {
             if IsIconic(hwnd).as_bool() {
                 return;
             }
-            let mut tl = POINT {
-                x: self.edit_rect.left.round() as i32,
-                y: self.edit_rect.top.round() as i32,
-            };
+            let (cx, cy, w, h) = edit_rect_px(self.edit_rect, self.dpi);
+            let mut tl = POINT { x: cx, y: cy };
             let _ = ClientToScreen(hwnd, &mut tl);
-            let (w, h) = (
-                (self.edit_rect.right - self.edit_rect.left).round() as i32 - 2,
-                (self.edit_rect.bottom - self.edit_rect.top).round() as i32 - 2,
-            );
             let _ = SetWindowPos(
                 e.popup,
                 None,
@@ -1632,8 +1676,8 @@ impl NativeMain {
                 self.open_edit(desk::ID_GAP, &initial, rect);
                 return;
             }
-            x if (desk::ID_RATE0..=desk::ID_RATE0 + 2).contains(&x) => {
-                self.state.rate_secs = (x - desk::ID_RATE0 + 1) as u32;
+            x if (desk::ID_RATE0..desk::ID_RATE0 + desk::RATE_SECS.len() as u32).contains(&x) => {
+                self.state.rate_secs = desk::RATE_SECS[(x - desk::ID_RATE0) as usize];
             }
             desk::ID_ADD => self.go_page(Page::Lib),
             library::ID_SEARCH => {
@@ -1668,7 +1712,7 @@ impl NativeMain {
                 self.open_edit(dock::ID_DOCK_ADD, "", rect);
                 return;
             }
-            x if (dock::ID_ICON0..dock::ID_ICON0 + 12).contains(&x) => {
+            x if (dock::ID_ICON0..dock::ID_ICON0 + dock::MAX_ICONS).contains(&x) => {
                 self.launch_dock((x - dock::ID_ICON0) as usize);
                 return;
             }
@@ -1719,11 +1763,14 @@ impl NativeMain {
                 self.state.notify_per_app = x - settings::ID_PERAPP1 + 1;
             }
             settings::ID_HOTKEY => {
-                self.state.hotkey = !self.state.hotkey;
-                if let Some(app) = APP.get() {
-                    if let Err(e) = crate::hotkey_enable(app.clone(), self.state.hotkey) {
-                        log(&format!("hotkey switch ERR {e}"));
-                    }
+                let want = !self.state.hotkey;
+                match APP.get() {
+                    // 注册/注销失败（占用等）就回弹：状态不改，config 也没落盘。
+                    Some(app) => match crate::hotkey_enable(app.clone(), want) {
+                        Ok(()) => self.state.hotkey = want,
+                        Err(e) => log(&format!("hotkey switch ERR {e}")),
+                    },
+                    None => self.state.hotkey = want,
                 }
             }
             settings::ID_CITY_INPUT => {
@@ -1748,7 +1795,7 @@ impl NativeMain {
                 return;
             }
             settings::ID_HOTKEY_RESET => {
-                self.state.hotkey = true;
+                // 不预置开关位置：录制成功才置开，失败/ESC 保持原状态。
                 self.state.hotkey_recording = true;
                 unsafe {
                     let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
@@ -1931,6 +1978,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     dpi,
                 );
                 nm.dpi = dpi;
+                nm.reposition_edit();
                 let _ = nm.paint();
             }
             LRESULT(0)
@@ -1938,8 +1986,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ACTIVATE => {
             if !p.is_null() && (wp.0 & 0xffff) == WA_INACTIVE as usize {
                 let nm = &mut *p;
-                if nm.edit.is_some() {
-                    nm.close_edit(true);
+                let own = nm.edit.as_ref().map(|e| (e.popup, e.edit));
+                if let Some((popup, edit)) = own {
+                    let next = HWND(lp.0 as *mut core::ffi::c_void);
+                    if should_close_edit_on_deactivate(next, popup, edit) {
+                        nm.close_edit(true);
+                    }
                 }
             }
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -2097,7 +2149,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !p.is_null() {
                 let nm = &mut *p;
                 if nm.state.hotkey_recording {
-                    nm.record_hotkey(wp.0 as u32);
+                    if wp.0 as u32 == VK_ESCAPE.0 as u32 {
+                        // ESC 取消录制：状态不变（旧键仍有效），别再吞后续按键。
+                        nm.state.hotkey_recording = false;
+                        let _ = nm.paint();
+                    } else {
+                        nm.record_hotkey(wp.0 as u32);
+                    }
                     return LRESULT(0);
                 }
             }
@@ -2119,6 +2177,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_APP_HIDE => {
+            if !p.is_null() {
+                (*p).close_edit(true);
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }
@@ -2195,6 +2256,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CLOSE => {
             if !p.is_null() {
+                (*p).close_edit(true);
                 (*p).save_bounds();
             }
             if Config::load().settings.close_to_tray {
@@ -2214,6 +2276,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hwnd(v: isize) -> HWND {
+        HWND(v as *mut core::ffi::c_void)
+    }
+
+    #[test]
+    fn edit_survives_activation_of_its_own_popup_or_child() {
+        let popup = hwnd(1);
+        let edit = hwnd(2);
+        assert!(!should_close_edit_on_deactivate(popup, popup, edit));
+        assert!(!should_close_edit_on_deactivate(edit, popup, edit));
+    }
+
+    #[test]
+    fn edit_closes_when_another_window_activates() {
+        let popup = hwnd(1);
+        let edit = hwnd(2);
+        assert!(should_close_edit_on_deactivate(hwnd(3), popup, edit));
+        assert!(should_close_edit_on_deactivate(HWND::default(), popup, edit));
+    }
+
+    #[test]
+    fn edit_rect_scales_dip_to_physical_pixels() {
+        let r = D2D_RECT_F {
+            left: 100.0,
+            top: 50.0,
+            right: 260.0,
+            bottom: 80.0,
+        };
+        // 96dpi：DIP == 物理像素，只减 2px 内缩。
+        assert_eq!(edit_rect_px(r, 96.0), (100, 50, 158, 28));
+        // 150%：左上和宽高一起乘 1.5。
+        assert_eq!(edit_rect_px(r, 144.0), (150, 75, 238, 43));
     }
 }
 

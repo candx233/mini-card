@@ -2032,6 +2032,10 @@ pub fn run(
                         click(&mut wins, &mut cfg, &te, &pal, HWND(hwnd as *mut _), x, y);
                     }
                     UiEvent::Wheel { hwnd, delta } => {
+                        // 通知总开关关闭：滚轮不能把 NotifyService 再拉起来（隐私承诺：关掉立即停读）。
+                        if !notify_enabled() {
+                            continue;
+                        }
                         let Some(win) = wins.iter_mut().find(|w| w.hwnd.0 as isize == hwnd) else {
                             continue;
                         };

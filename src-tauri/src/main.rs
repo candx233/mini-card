@@ -222,6 +222,15 @@ fn flush_pos_now() {
     flush_pos(batch);
 }
 
+/// 自然退出（窗口表空了）要不要拦：原生主窗还开着、或用户选了「关闭到托盘」时拦。
+///
+/// 原生主窗是自建 Win32 窗，不进 Tauri 的窗口表；只剩它时销毁托盘菜单窗也会让
+/// 框架送出 `ExitRequested { code: None }`，误杀整个应用。显式退出走 `app.exit(0)`
+/// （`code = Some`），不受影响。
+fn should_prevent_natural_exit(code_is_none: bool, close_to_tray: bool, native_open: bool) -> bool {
+    code_is_none && (close_to_tray || native_open)
+}
+
 /// 最近一次采样到的磁盘数 + 是否还没有数据（采样未到 / 真的 0 块盘）。
 /// 快照线程每秒更新；建窗 / 参数面板 / 自动高度三处都读它算磁盘卡的实际窗口高。
 static DISK_N: AtomicUsize = AtomicUsize::new(0);
@@ -1108,48 +1117,75 @@ fn toggle_cards(app: &AppHandle) {
     vis.0.store(!visible, Ordering::SeqCst);
 }
 
-/// 注册热键（空串 = 注销）。解析/占用失败把原因回给界面。
-fn apply_hotkey(app: &AppHandle, combo: &str) -> Result<(), String> {
+/// 注册热键：先注册 `new`，成功后才注销 `old`（`new` 为空 = 只注销旧键）。
+///
+/// 以前是先 `unregister_all` 再注册：新组合被别的程序占用时，旧键也没了，
+/// 界面却仍显示「开」。现在注册失败直接返回，旧键原样保留。
+fn apply_hotkey(app: &AppHandle, old: &str, new: &str) -> Result<(), String> {
     let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-    let c = combo.trim();
-    if c.is_empty() {
+    let old = old.trim();
+    let new = new.trim();
+    if new.is_empty() {
+        if !old.is_empty() {
+            if let Ok(sc) = Shortcut::from_str(old) {
+                let _ = gs.unregister(sc);
+            }
+        }
         return Ok(());
     }
-    let sc = Shortcut::from_str(c).map_err(|e| format!("无法识别「{c}」：{e}"))?;
-    gs.register(sc)
-        .map_err(|e| format!("注册失败（可能已被其它程序占用）：{e}"))
+    let sc = Shortcut::from_str(new).map_err(|e| format!("无法识别「{new}」：{e}"))?;
+    if !gs.is_registered(sc) {
+        gs.register(sc)
+            .map_err(|e| format!("注册失败（可能已被其它程序占用）：{e}"))?;
+    }
+    // 新键就位后才摘旧键；解析后是同一个键就不摘（重录同组合 / 大小写差异）。
+    if !old.is_empty() {
+        if let Ok(old_sc) = Shortcut::from_str(old) {
+            if old_sc != sc {
+                let _ = gs.unregister(old_sc);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 按 config 里的开关状态同步注册结果：关掉时不注册（键位保留在 config 里）。
-/// 启动、录制成功、点开关都走这一个入口，避免三处各写一遍。
+/// 启动、点开关都走这一个入口，避免各写一遍。
 fn sync_hotkey(app: &AppHandle) -> Result<(), String> {
     let s = Config::load().settings;
     if s.hotkey_on {
-        apply_hotkey(app, &s.hotkey)
+        // 同步路径还没有任何已注册的键，旧键传空。
+        apply_hotkey(app, "", &s.hotkey)
     } else {
-        apply_hotkey(app, "")
+        apply_hotkey(app, &s.hotkey, "")
     }
 }
 
 /// 界面「重新录制」按下组合键后调这里
 #[tauri::command]
 fn hotkey_set(app: AppHandle, combo: String) -> Result<(), String> {
-    // 录制成功即视为启用（用户按下组合键就是想让它生效）
+    // 先注册成功才落盘（录制成功即视为启用）：占用/非法时 config 与旧键都不动。
     let mut cfg = Config::load();
-    cfg.settings.hotkey = combo.clone();
+    let old = cfg.settings.hotkey.clone();
+    apply_hotkey(&app, &old, &combo)?;
+    cfg.settings.hotkey = combo;
     cfg.settings.hotkey_on = true;
     cfg.save()?;
-    apply_hotkey(&app, &combo)
+    Ok(())
 }
 
-/// 设置页「全局热键」那个开关
+/// 设置页「全局热键」那个开关：注册/注销成功才落盘，失败时 config 保持原样。
 #[tauri::command]
 fn hotkey_enable(app: AppHandle, on: bool) -> Result<(), String> {
     let mut cfg = Config::load();
+    if on {
+        apply_hotkey(&app, "", &cfg.settings.hotkey)?;
+    } else {
+        apply_hotkey(&app, &cfg.settings.hotkey, "")?;
+    }
     cfg.settings.hotkey_on = on;
     cfg.save()?;
-    sync_hotkey(&app)
+    Ok(())
 }
 
 /// 主窗是否最大化。前端标题栏的 ◻ 图标靠它同步 —— 能改这个状态的路不止按钮：
@@ -4122,7 +4158,9 @@ fn main() {
             //（关到托盘 + 一张卡都未开 = 销毁主窗即最后一个窗口）：
             // 框架会把 code=None 的自然退出请求送到这里 —— 按「关闭到托盘」语义拒绝。
             // 托盘点「退出」走 app.exit(0)，带 code=Some，不受影响。
-            if code.is_none() && Config::load().settings.close_to_tray {
+            // 原生主窗不进 Tauri 窗口表：`close_to_tray=false` 时托盘菜单 30s 回收
+            // 销毁最后一个 WebView 窗也会送出 code=None（P1-4），一并拦下。
+            if should_prevent_natural_exit(code.is_none(), Config::load().settings.close_to_tray, native_main::is_open()) {
                 api.prevent_exit();
             }
         }
@@ -4132,6 +4170,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::is_shell_class_name;
+    use super::should_prevent_natural_exit;
+
+    /// 自然退出只在「原生主窗还开着」或「关闭到托盘」时拦；显式退出（code=Some）永不拦。
+    #[test]
+    fn prevent_natural_exit_only_for_code_none_with_main_window_alive() {
+        // 托盘菜单回收：close_to_tray=false、原生主窗还开着 → 拦（P1-4）。
+        assert!(should_prevent_natural_exit(true, false, true));
+        // 关闭到托盘 + WebView 主窗休眠 → 拦（回归原行为）。
+        assert!(should_prevent_natural_exit(true, true, false));
+        assert!(should_prevent_natural_exit(true, true, true));
+        // 什么都没有了 → 放行（真该退的时候不留幽灵进程）。
+        assert!(!should_prevent_natural_exit(true, false, false));
+        // 显式退出（托盘「退出」/ 更新重启走 app.exit(0)）→ 永不拦。
+        assert!(!should_prevent_natural_exit(false, false, true));
+        assert!(!should_prevent_natural_exit(false, true, true));
+    }
 
     /// 桌面锚点的窗口类判据：只有 Progman / WorkerW 算桌面壳。
     /// 资源管理器的 CabinetWClass 窗口子窗里也有 SHELLDLL_DefView（文件视图），
