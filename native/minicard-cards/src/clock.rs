@@ -61,8 +61,8 @@ impl Tokens {
             date_mt: 0.1875 * r,
             time_fs: 4.5 * r,
             time_lh: 4.5 * r, // line-height: 1
-            date_fs: 1.125 * r,
-            date_lh: 1.125 * r * 1.55,
+            date_fs: 1.25 * r,
+            date_lh: 1.25 * r * 1.55,
             lunar_fs: 1.0 * r,
             lunar_lh: 1.5 * r,
             spacing_em: -0.02,

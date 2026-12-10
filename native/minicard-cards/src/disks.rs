@@ -75,9 +75,9 @@ impl Tokens {
         let tier = Tier::for_count(n);
         let (rows_gap, rows_pb, row_gap, row_pt, badge_mt, dbody_gap, fs, lh) = match tier {
             // base：.disk-rows gap .5 / pb .3125；.disk-row gap .6875 / +row padding-top .4375
-            Tier::Base => (0.5, 0.3125, 0.6875, 0.4375, 0.39, 0.375, 0.9375, 1.55),
+            Tier::Base => (0.5, 0.3125, 0.6875, 0.4375, 0.39, 0.375, 1.0, 1.55),
             // d3/d5：gap .1875 / pb .2；row gap .625 / pt .1875；dbody gap .125；字号 1.3
-            Tier::D3 | Tier::D5 => (0.1875, 0.2, 0.625, 0.1875, 0.263, 0.125, 0.9375, 1.3),
+            Tier::D3 | Tier::D5 => (0.1875, 0.2, 0.625, 0.1875, 0.263, 0.125, 1.0, 1.3),
             // mid：gap .25 / pb .225；row gap .6875 / pt .1875；dbody gap .25；字号 .875, lh 1.5
             Tier::Mid => (0.25, 0.225, 0.6875, 0.1875, 0.305, 0.25, 0.875, 1.5),
         };
@@ -265,7 +265,7 @@ fn tree(t: &Tokens, disks: &[Disk], warn90: bool, dim: bool) -> Node {
             s: format!("{}%", pct),
             size: t.pct_fs,
             line_h: t.line_h,
-            weight: if warn { 600 } else { 400 },
+            weight: if warn { 400 } else { 400 },
             wrap: false,
             align: 1,
             tabular: true,

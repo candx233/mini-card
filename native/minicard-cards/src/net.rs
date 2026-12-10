@@ -60,16 +60,16 @@ impl Tokens {
             pad_lr: 0.5 * r,
             row_gap: 0.0625 * r,
             arrow_w: 0.75 * r,
-            arrow_fs: 1.375 * r,
-            arrow_lh: 1.375 * r * 1.3,
+            arrow_fs: 1.25 * r,
+            arrow_lh: 1.25 * r * 1.3,
             // 2026-11-19 换系统字体（Segoe UI/YaHei）：字形左侧留白 ~1.5px，无需 MiSans 时代的 -7px 左移。
             // 归零后墨迹右缘≈17、与数值间隙≈4.75px，与换字体前设计一致（见文件头注释）。
             arrow_shift: 0.0,
-            val_fs: 2.375 * r,
-            val_lh: 2.375 * r,
-            unit_fs: 0.6875 * r,
+            val_fs: 2.625 * r,
+            val_lh: 2.625 * r,
+            unit_fs: 0.75 * r,
             // 单位是行内 `<i>`，盒高取字面框（不是行高）—— CSS 的 inline box 就是字体框
-            unit_lh: 0.6875 * r * (asc + desc),
+            unit_lh: 0.75 * r * (asc + desc),
             unit_gap: 0.0625 * r,
         }
     }
@@ -289,7 +289,7 @@ fn tree(t: &Tokens, up_n: &str, up_u: &str, dn_n: &str, dn_u: &str, pal: &Palett
             s: num.to_string(),
             size: t.val_fs,
             line_h: t.val_lh,
-            weight: 600,
+            weight: 400,
             wrap: false,
             align: 0,
             tabular: true,

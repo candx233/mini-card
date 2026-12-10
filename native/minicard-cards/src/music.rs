@@ -708,7 +708,7 @@ fn tree(t: &Tokens, m: &Music) -> Node {
                 if m.title.is_empty() { "—" } else { &m.title },
                 t.title_fs,
                 t.title_lh,
-                600,
+                400,
             )
             .id(9101)
             .style(|s| s.size(Dim::Pct(1.0), Dim::Px(t.title_lh))),

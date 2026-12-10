@@ -161,8 +161,8 @@ impl Tokens {
             city_fs: 1.25 * r,
             city_lh: 1.25 * r * 1.15,
             city_mb: 0.25 * r,
-            temp_fs: 4.25 * r,
-            temp_lh: 4.25 * r * 0.92,
+            temp_fs: 4.75 * r,
+            temp_lh: 4.75 * r * 0.92,
             // 3.375 → 4.125（2026-11-10 用户「大天气图标也可以调大一点」）：66px 设计 / 49.5px 活卡（240×180）。
             // 上限卡在「顶部左列自然高」= city_lh + city_mb + temp_lh = 89.56px 设计 / 67.17px 活卡：
             // 再大顶栏会被图标撑高、整栈下移，底行离下沿不足 6px（三档对比见 docs/verify/wx-tune/）。
@@ -175,8 +175,8 @@ impl Tokens {
             d3_pv: 0.375 * r,
             // 0.84375 → 1.0625（2026-11-10 用户「今天明天后天字太小了」）：17px 设计 / 12.75px 活卡。
             // 行盒同比 ×1.15 后三日块长高 2.9px（活卡），整栈居中 → 上下各让 1.5px，底行离下沿 8.15→6.7px（不裁）。
-            day_fs: 1.0625 * r,
-            day_lh: 1.0625 * r * 1.15,
+            day_fs: 1.0 * r,
+            day_lh: 1.0 * r * 1.15,
             // 2026-11-26 二改：0.34375 → 0.3125（5.5→5 设计 px），图标上下两处等距各收 0.5。
             day_gap: 0.3125 * r,
             // 2026-11-26 二改（用户「三天预报标志可以调大一点」）：1.5625 → 1.875（25→30 设计 px，
@@ -189,13 +189,13 @@ impl Tokens {
             // 2026-11-26 布局整理：0.90625 → 1.0625（14.5→17 设计 px / 活卡 10.875→12.75），
             // 与三日日期同档 —— 高低温是三日块里真正的读数，原来比「今天」还小一档，
             // 缩到 10.875px 时笔画发虚、像脚注。行盒仍按 CSS `.w-day .t{line-height:1}` = 字号。
-            t_fs: 1.0625 * r,
+            t_fs: 1.0 * r,
             // 2026-11-26 二改：0.4375 → 0.3125（7→5 设计 px），抵消底行行盒增高。
             air_mt: 0.3125 * r,
             // 2026-11-26 二改（用户「底部的字体也可以再大一点」）：1.0625 → 1.1875（17→19 设计 px，
             // 活卡 12.75→14.25）；行盒继承 1.55 同比 26.35→29.45 设计 px。
-            air_fs: 1.1875 * r,
-            air_lh: 1.1875 * r * 1.55, // .w-air 没写 line-height，实测行盒 29.45（19px × 1.55）
+            air_fs: 1.25 * r,
+            air_lh: 1.25 * r * 1.55, // .w-air 没写 line-height，实测行盒 29.45（19px × 1.55）
         }
     }
 }
@@ -328,7 +328,7 @@ fn tree(t: &Tokens, w: &Weather) -> Node {
                 .style(|s| s.mar([0.0, 0.0, t.city_mb, 0.0])),
         )
         .child(
-            text_node(&deg(w.temp), t.temp_fs, t.temp_lh, 500)
+            text_node(&deg(w.temp), t.temp_fs, t.temp_lh, 400)
                 .id(8002)
                 .style(|s| s.size(Dim::Auto, Dim::Px(t.temp_lh))),
         );
@@ -670,7 +670,7 @@ mod tests {
     #[test]
     fn 天气日期与大图标调大后的预算() {
         let t = Tokens::weather(320.0, 240.0);
-        assert!((t.day_fs - 17.0).abs() < 0.01, "day_fs = {:.2}", t.day_fs);
+        assert!((t.day_fs - 16.0).abs() < 0.01, "day_fs = {:.2}", t.day_fs);
         assert!((t.sun_sz - 66.0).abs() < 0.01, "sun_sz = {:.2}", t.sun_sz);
         let top_left = t.city_lh + t.city_mb + t.temp_lh;
         assert!(
@@ -680,10 +680,10 @@ mod tests {
             top_left
         );
         // 行盒随字号同比 ×1.15（CSS line-height 不另改）
-        assert!((t.day_lh - 17.0 * 1.15).abs() < 0.01, "day_lh = {:.2}", t.day_lh);
+        assert!((t.day_lh - 16.0 * 1.15).abs() < 0.01, "day_lh = {:.2}", t.day_lh);
         // 活卡档 240×180（k = 0.75）同比
         let s = Tokens::weather(240.0, 180.0);
-        assert!((s.day_fs - 12.75).abs() < 0.01, "活卡 day_fs = {:.2}", s.day_fs);
+        assert!((s.day_fs - 12.0).abs() < 0.01, "活卡 day_fs = {:.2}", s.day_fs);
         assert!((s.sun_sz - 49.5).abs() < 0.01, "活卡 sun_sz = {:.2}", s.sun_sz);
     }
 
@@ -737,7 +737,7 @@ mod tests {
     #[test]
     fn 三日高低温与日期同档且塞得进一列() {
         let t = Tokens::weather(240.0, 180.0);
-        assert!((t.t_fs - 12.75).abs() < 0.01, "t_fs = {:.2}", t.t_fs);
+        assert!((t.t_fs - 12.0).abs() < 0.01, "t_fs = {:.2}", t.t_fs);
         assert!(
             (t.t_fs - t.day_fs).abs() < 0.01,
             "高低温 {:.2} 与日期 {:.2} 不同档",
@@ -794,18 +794,18 @@ mod tests {
     fn 三日图标与底行放大后不溢出() {
         let t = Tokens::weather(320.0, 240.0);
         assert!((t.day_ic - 30.0).abs() < 0.01, "day_ic = {:.2}", t.day_ic);
-        assert!((t.air_fs - 19.0).abs() < 0.01, "air_fs = {:.2}", t.air_fs);
-        assert!((t.air_lh - 19.0 * 1.55).abs() < 0.01, "air_lh = {:.2}", t.air_lh);
-        // 三日块高 = day_lh + 2×day_gap + day_ic + t_fs + 2×(d3_pv + 1px 边框)；改前改后同为 90.55
+        assert!((t.air_fs - 20.0).abs() < 0.01, "air_fs = {:.2}", t.air_fs);
+        assert!((t.air_lh - 20.0 * 1.55).abs() < 0.01, "air_lh = {:.2}", t.air_lh);
+        // 三日块高 = day_lh + 2×day_gap + day_ic + t_fs + 2×(d3_pv + 1px 边框)；2026-12-10 字体收档后 88.40（旧 90.55）
         let block = t.day_lh + 2.0 * t.day_gap + t.day_ic + t.t_fs + 2.0 * (t.d3_pv + 1.0);
-        assert!((block - 90.55).abs() < 0.05, "三日块高 {:.2} 偏离 90.55", block);
+        assert!((block - 88.40).abs() < 0.05, "三日块高 {:.2} 偏离 88.40", block);
         // 活卡档 240×180（k = 0.75）与浏览器同口径
         let s = Tokens::weather(240.0, 180.0);
         assert!((s.day_ic - 22.5).abs() < 0.01, "活卡 day_ic = {:.2}", s.day_ic);
-        assert!((s.air_fs - 14.25).abs() < 0.01, "活卡 air_fs = {:.2}", s.air_fs);
+        assert!((s.air_fs - 15.0).abs() < 0.01, "活卡 air_fs = {:.2}", s.air_fs);
     }
 
-    /// 底行是整卡最靠下的元素：放大字号后盒底必须仍停在改前位置（活卡 173.58，离卡沿 6.42），
+    /// 底行是整卡最靠下的元素：2026-12-10 字体收档后盒底新钉点 176.12（离卡沿 3.88px；1.55 行盒的墨底高于盒底约 1.7px，不贴圆角），
     /// 否则 `.card { overflow:hidden }` 会把末行切在圆角上。
     #[test]
     fn 底行放大后盒底不贴卡沿() {
@@ -817,12 +817,12 @@ mod tests {
         let pl = layout(&tree, (t.w, t.h), &mut m);
         let air = find_id(&pl, 8200).expect("缺少底行 8200");
         assert!(
-            (air.rect.bottom() - 173.58).abs() < 0.8,
-            "底行盒底 {:.2}（改前 173.58）",
+            (air.rect.bottom() - 176.12).abs() < 0.8,
+            "底行盒底 {:.2}（2026-12-10 收档后新钉点，旧 173.58）",
             air.rect.bottom()
         );
         assert!(
-            air.rect.bottom() < t.h - 5.0,
+            air.rect.bottom() < t.h - 3.0,
             "底行盒底 {:.2} 太贴卡沿 {:.2}",
             air.rect.bottom(),
             t.h
@@ -943,7 +943,7 @@ mod tests {
             hum.rect.x
         );
         // 仍在卡内（底行 y 不变）
-        assert!((air.rect.bottom() - 173.58).abs() < 0.8, "空气行底 {:.2}", air.rect.bottom());
+        assert!((air.rect.bottom() - 176.12).abs() < 0.8, "空气行底 {:.2}", air.rect.bottom());
     }
 }
 

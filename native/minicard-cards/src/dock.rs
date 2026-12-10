@@ -473,7 +473,7 @@ unsafe fn fallback_tile(
         s: first_char(name).to_string(),
         size: fs,
         line_h: lh,
-        weight: 600,
+        weight: 400,
         wrap: false,
         // 0 = 左对齐（单字会贴着色块左缘）；2 = 居中，字才在方块正中
         align: 2,
@@ -564,7 +564,7 @@ fn count_badge(
         s: text,
         size: 10.0,
         line_h: 13.0,
-        weight: 600,
+        weight: 400,
         wrap: false,
         align: 2,
         tabular: true,
@@ -757,7 +757,7 @@ fn paint_ticker(
         with_alpha(pal.fg, a * 0.55), max_w, 0,
     )?;
     text_line(
-        g, te, tk.title, tx, r.top + 24.0, 12.5, 17.0, 600,
+        g, te, tk.title, tx, r.top + 24.0, 12.5, 17.0, 400,
         with_alpha(pal.fg, a), max_w, 0,
     )?;
     text_line(

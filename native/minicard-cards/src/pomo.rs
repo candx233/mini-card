@@ -108,8 +108,8 @@ impl Tokens {
             flank_fs: 1.0 * r,
             flank_pad_b: 0.15 * r,
             flank_lh: 1.0 * r,
-            num_fs: 2.125 * r,
-            num_lh: 2.125 * r,
+            num_fs: 2.375 * r,
+            num_lh: 2.375 * r,
             num_min_w: 2.5 * r,
             spacing_em: -0.02,
             bar_h: 0.4375 * r,
@@ -452,7 +452,7 @@ fn tree(t: &Tokens, p: &Pomo, mode: PomoMode, _now: Instant) -> Node {
         })
         .child(flank("−", 6100))
         .child(
-            text_node(&p.dur.to_string(), t.num_fs, t.num_lh, 600, t.spacing_em)
+            text_node(&p.dur.to_string(), t.num_fs, t.num_lh, 400, t.spacing_em)
                 .id(6003)
                 .style(|s| {
                     s.size(Dim::Px(t.num_min_w), Dim::Px(t.num_lh))
@@ -470,13 +470,13 @@ fn tree(t: &Tokens, p: &Pomo, mode: PomoMode, _now: Instant) -> Node {
         for i in 0..4 {
             let id = 4000 + i as u32;
             row = row.child(
-                text_node("0", t.num_fs, t.num_lh, 600, t.spacing_em)
+                text_node("0", t.num_fs, t.num_lh, 400, t.spacing_em)
                     .id(id)
                     .style(|s| s.size(Dim::Px(t.num_fs * 0.62), Dim::Px(t.num_lh))),
             );
             if i == 1 {
                 row = row.child(
-                    text_node(":", t.num_fs, t.num_lh, 600, t.spacing_em)
+                    text_node(":", t.num_fs, t.num_lh, 400, t.spacing_em)
                         .id(6004)
                         .style(|s| s.size(Dim::Px(t.num_fs * 0.42), Dim::Px(t.num_lh))),
                 );
@@ -596,7 +596,7 @@ fn paint_tree(
             s: String::new(),
             size: t.num_fs,
             line_h: t.num_lh,
-            weight: 600,
+            weight: 400,
             wrap: false,
             align: 0,
             tabular: true,

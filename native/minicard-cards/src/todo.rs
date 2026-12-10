@@ -135,10 +135,10 @@ impl Tokens {
             gap_ck_text: 0.5 * r,
             ck_d: 1.125 * r,
             ck_stroke: 2.8 / 24.0 * 0.875 * r,
-            text_fs: 0.9375 * r,
-            text_lh: 0.9375 * r * 1.3,
-            more_fs: 0.8125 * r,
-            more_lh: 0.8125 * r * 1.3,
+            text_fs: 1.0 * r,
+            text_lh: 1.0 * r * 1.3,
+            more_fs: 0.75 * r,
+            more_lh: 0.75 * r * 1.3,
             more_pl: 1.625 * r,
         }
     }

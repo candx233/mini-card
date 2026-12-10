@@ -61,8 +61,8 @@ impl Tokens {
             pad_tb: 0.4375 * r,
             rows_pb: 0.2 * r,
             gap: 0.25 * r,
-            lab: 1.3125 * r,
-            line_h: 1.3125 * r * 1.15,
+            lab: 1.25 * r,
+            line_h: 1.25 * r * 1.15,
             bar_h: 0.9375 * r,
         }
     }

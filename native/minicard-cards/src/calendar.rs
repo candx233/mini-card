@@ -377,13 +377,13 @@ impl Tokens {
             nav_r: 0.375 * r,
             chev: 0.75 * r,
             page_gap: 0.25 * r,
-            wd_fs: 0.8125 * r,
-            wd_lh: 0.8125 * r * 1.4,
+            wd_fs: 0.75 * r,
+            wd_lh: 0.75 * r * 1.4,
             // 日号 14 → 13：今日块收回正方形（宽 21 → 19）后，两位数的 ink 要留出
             // 左右各 ~2px。13px 下最宽（30）ink ≈ 15.2，19 的正方形里左右各 1.9；
             // 14px 时 ink 16.3，只剩 1.3 —— 就是用户 2026-11-10 说的「右边快贴上了」。
-            day_fs: 0.8125 * r,
-            day_lh: 0.8125 * r * 1.25,
+            day_fs: 0.75 * r,
+            day_lh: 0.75 * r * 1.25,
             // 两位数之间略收一档（-0.03em ≈ -0.39px）：等宽数字的 advance 是满的，
             // 「11 / 17」这类两根竖笔的串看着比「10 / 30」松；收一点两档观感才一致，
             // 同时给正方形里的最宽两位数（30）再多让出半像素呼吸。
@@ -559,7 +559,7 @@ fn draw_header_text(
     }
     // 旧字先画：它正在往上/往下滚出
     if rolling && !c.roll_prev_title.is_empty() {
-        let spec = text_spec(&c.roll_prev_title, t.title_fs, t.title_lh, 600, 0);
+        let spec = text_spec(&c.roll_prev_title, t.title_fs, t.title_lh, 400, 0);
         draw_card_text(
             g,
             te,
@@ -572,7 +572,7 @@ fn draw_header_text(
     }
     if rolling && !c.roll_prev_holiday.is_empty() {
         if let Some(h) = holiday {
-            let spec = text_spec(&c.roll_prev_holiday, t.holiday_fs, t.holiday_lh, 500, 0);
+            let spec = text_spec(&c.roll_prev_holiday, t.holiday_fs, t.holiday_lh, 400, 0);
             draw_card_text(
                 g,
                 te,
@@ -708,11 +708,11 @@ fn tree(t: &Tokens, c: &Calendar) -> Node {
                 .gap(t.lead_gap)
                 .size(Dim::Auto, Dim::Px(t.title_lh))
         })
-        .child(text_node(&c.title(), t.title_fs, t.title_lh, 600).id(9501));
+        .child(text_node(&c.title(), t.title_fs, t.title_lh, 400).id(9501));
     let lead = if c.holiday.is_empty() {
         lead
     } else {
-        lead.child(text_node(&c.holiday, t.holiday_fs, t.holiday_lh, 500).id(9502))
+        lead.child(text_node(&c.holiday, t.holiday_fs, t.holiday_lh, 400).id(9502))
     };
 
     // 右：‹ ›（两个 20×20 按钮）
@@ -779,7 +779,7 @@ fn tree(t: &Tokens, c: &Calendar) -> Node {
                     &txt,
                     t.day_fs,
                     t.day_lh,
-                    if is_today { 600 } else { 400 },
+                    if is_today { 400 } else { 400 },
                     2,
                     t.day_track,
                 )
@@ -1039,8 +1039,8 @@ mod tests {
         assert_eq!(t.chip_h, 19.0, "边长 19（1.1875r）：6 行月份行高 18.8，再高就贴上下两行");
         assert_eq!(t.chip_w, t.chip_h, "宽=高，正方形（用户 2026-11-11）");
         assert_eq!(t.chip_r, 6.0, "圆角 0.375r，约为块高 31%（对齐手机参考稿）");
-        assert_eq!(t.day_fs, 13.0, "日号 13（0.8125r）：14px 两位数 ink 16.3，19 的正方形塞不下");
-        assert_eq!(t.day_lh, 16.25, "行盒 1.25 倍字号，6 行月份不挤");
+        assert_eq!(t.day_fs, 12.0, "日号 12（0.75r，2026-12-10 收偶数档）：正方形留白更宽");
+        assert_eq!(t.day_lh, 15.0, "行盒 1.25 倍字号，6 行月份不挤");
         assert!((t.day_track + 0.03).abs() < 1e-6, "两位数字距 -0.03em");
     }
 

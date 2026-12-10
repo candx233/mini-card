@@ -155,8 +155,8 @@ impl Tokens {
             pad_l: 0.625 * r,
             pad_b: 0.6875 * r,
             pad_r: 0.625 * r,
-            header_fs: 0.90625 * r,
-            header_lh: 1.0625 * r,
+            header_fs: 0.875 * r,
+            header_lh: 1.0 * r,
             count_fs: 0.75 * r,
             count_lh: 0.875 * r,
             rule_h: 1.0,
@@ -168,10 +168,10 @@ impl Tokens {
             group_gh: 1.5 * r,
             group_gap: 0.4375 * r,
             app_gap: 0.375 * r,
-            app_fs: 0.8125 * r,
+            app_fs: 0.75 * r,
             app_lh: 1.0 * r,
-            badge_fs: 0.59375 * r,
-            badge_lh: 0.75 * r,
+            badge_fs: 0.75 * r,
+            badge_lh: 0.875 * r,
             badge_h: 0.8125 * r,
             badge_pad: 0.3125 * r,
             // 组头右侧「N 分钟前」：2026-11-15 用户两轮反馈后定为 12/15（0.75r / 0.9375r），
@@ -181,30 +181,30 @@ impl Tokens {
             // 54px 时应用名仍余 106px）。
             time_fs: 0.75 * r,
             time_lh: 0.9375 * r,
-            title_fs: 0.84375 * r,
-            title_lh: 1.03125 * r,
+            title_fs: 0.875 * r,
+            title_lh: 1.0625 * r,
             item_h: 2.375 * r,
             item_gap: 0.1875 * r,
             // A（条目左缩进）1.5r→1.125r（24→18px @240），和 C（卡片左右 padding）各压缩一点，
             // 把省下的横向空间给正文；与右侧 close_gap_r 合计后正文净增约 8px。
             item_indent: 1.125 * r,
             dot: 0.28125 * r,
-            close_fs: 0.8125 * r,
+            close_fs: 0.75 * r,
             close_w: 1.125 * r,
             close_gap_r: 0.25 * r,
             body_fs: 0.75 * r,
             body_lh: 0.9375 * r,
             tile: 1.25 * r,
             tile_radius: 0.375 * r,
-            tile_fs: 0.5625 * r,
-            state_fs: 0.8125 * r,
+            tile_fs: 0.75 * r,
+            state_fs: 0.75 * r,
             state_lh: 1.125 * r,
-            hint_fs: 0.6875 * r,
+            hint_fs: 0.75 * r,
             hint_lh: 0.9375 * r,
             state_gap: 0.3125 * r,
             // 「展开全部 N 条 / 收起」：字号同 hint，行高 19px（@r=16）—— 比文字本身高 4px，
             // 点起来舒服，也不把行间距撑开
-            toggle_fs: 0.6875 * r,
+            toggle_fs: 0.75 * r,
             toggle_h: 1.1875 * r,
             // 条目正文列 = 条目左缩进 + 未读点 + 行内 gap(0.25r)
             toggle_indent: 1.125 * r + 0.28125 * r + 0.25 * r,
@@ -1832,7 +1832,7 @@ fn tree(
                 .gap(0.25 * t.r)
         })
         .child(
-            text_node("通知", t.header_fs, t.header_lh, 600, ID_HEADER)
+            text_node("通知", t.header_fs, t.header_lh, 400, ID_HEADER)
                 .style(|s| s.grow(1.0).basis(0.0)),
         );
 
@@ -1928,7 +1928,7 @@ fn tree(
                     }),
             )
             .child(
-                text_node(&vg.app, t.app_fs, t.app_lh, 500, gid + 2)
+                text_node(&vg.app, t.app_fs, t.app_lh, 400, gid + 2)
                     .style(move |s| {
                         s.grow(1.0)
                             .basis(0.0)
@@ -2036,7 +2036,7 @@ fn tree(
                             .pad([0.0, 0.0, 0.0, ti])
                     })
                     .child(
-                        text_node(&label, tf, th, 500, tid + 1)
+                        text_node(&label, tf, th, 400, tid + 1)
                             .style(move |s| s.size(Dim::Pct(1.0), Dim::Px(th))),
                     ),
             );
@@ -2704,7 +2704,7 @@ fn paint_app_tile(
         s: letter,
         size: t.tile_fs,
         line_h: t.tile,
-        weight: 600,
+        weight: 400,
         wrap: false,
         align: 2,
         tabular: false,
@@ -2802,7 +2802,7 @@ fn paint_item_content(
         s: title,
         size: t.title_fs,
         line_h: t.title_lh,
-        weight: 600,
+        weight: 400,
         wrap: false,
         align: 0,
         tabular: false,
@@ -3221,8 +3221,8 @@ mod tests {
             t.count_lh
         );
         // 「通知」标题字号、抬头行高不变（分割线靠它们定位）
-        assert!((t.header_fs - 14.5).abs() < 0.01);
-        assert!((t.header_lh - 17.0).abs() < 0.01);
+        assert!((t.header_fs - 14.0).abs() < 0.01);
+        assert!((t.header_lh - 16.0).abs() < 0.01);
 
         let snap = snap_of(sample());
         let motion = Motion::new();
@@ -3246,7 +3246,7 @@ mod tests {
         );
         assert!(
             (title.h - t.header_lh).abs() < 0.01,
-            "「通知」标题行高应仍为 header_lh=17，实际 {}",
+            "「通知」标题行高应仍为 header_lh=16，实际 {}",
             title.h
         );
         assert!(clear.x >= count.x + count.w, "未读与清除不能重叠");
@@ -3701,7 +3701,7 @@ mod tests {
         assert!((vp.w - (t.w - t.pad_l - t.pad_r)).abs() < 0.01);
         assert!(
             (vp.y - (t.pad_t + t.header_lh + 2.0 * t.head_gap + t.rule_h)).abs() < 0.01,
-            "视口 y 应为 37，实际 {}",
+            "视口 y 应为 36，实际 {}",
             vp.y
         );
         assert!(
@@ -3738,13 +3738,13 @@ mod tests {
         // 组头测高 = 子节点 intrinsic 20，而不是排列用的 24，所以下一组会比标称早 4px）：
         // 组0 头 37 / 行 64、105；组1 头 146 / 行 173；组2 头 214 / 行 241，末行底 279。
         let cases: &[(u32, f32)] = &[
-            (id_group(0), 37.0),
-            (id_item(0, 0), 64.0),
-            (id_item(0, 1), 105.0),
-            (id_group(1), 146.0),
-            (id_item(1, 0), 173.0),
-            (id_group(2), 214.0),
-            (id_item(2, 0), 241.0),
+            (id_group(0), 36.0),
+            (id_item(0, 0), 63.0),
+            (id_item(0, 1), 104.0),
+            (id_group(1), 145.0),
+            (id_item(1, 0), 172.0),
+            (id_group(2), 213.0),
+            (id_item(2, 0), 240.0),
         ];
         for &(id, y) in cases {
             let r = find_rect(&pl, id).unwrap_or_else(|| panic!("缺节点 {id}"));
@@ -4185,7 +4185,7 @@ mod tests {
             find_rect(&pl, id_group(1)).expect("第二组头").y
         };
         let y0 = group_y(&motion, 0);
-        assert!((y0 - 146.0).abs() < 0.01, "静止时第二组 y=146，实际 {y0}");
+        assert!((y0 - 145.0).abs() < 0.01, "静止时第二组 y=145，实际 {y0}");
 
         motion.mark_removed(6, t0);
         // 纯右滑：整段（<180ms）退出行满高占位，下方组保持不动。
