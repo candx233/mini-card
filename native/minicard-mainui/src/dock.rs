@@ -59,7 +59,9 @@ fn app_icon(
             return Ok(());
         }
     }
-    // 没有图标：首字母占位（不冒充品牌图标）
+    // 没有图标：首字母占位（不冒充品牌图标）。
+    // 字重跟主窗统一 400：这是「图标里的一个字」，不是文字层级；白字压深底，
+    // 400 在 20px 仍然清楚，不再为它保留粗体渲染路径。
     let initial = entry
         .and_then(|e| e.name.chars().next())
         .map(|c| c.to_uppercase().to_string())
@@ -72,7 +74,7 @@ fn app_icon(
         &initial,
         size * 0.42,
         size * 0.56,
-        600,
+        400,
         x + size * 0.28,
         y + size * 0.20,
         size * 0.5,
@@ -102,18 +104,18 @@ fn row(
     sep_y: Option<f32>,
     hits: &mut HitTable,
 ) -> Result<()> {
-    text(g, te, title, 14.5, 21.0, 500, x, y, 340.0, 21.0, FG)?;
+    text(g, te, title, theme::FS_LABEL, theme::LH_LABEL, 400, x, y, 340.0, theme::LH_LABEL, FG)?;
     text(
         g,
         te,
         hint,
-        13.5,
-        20.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         x,
         y + 21.0,
         360.0,
-        18.0,
+        theme::LH_HINT,
         MUTED2,
     )?;
     switch(g, st, id, switch_x, y + 9.0, on, accent)?;
@@ -152,14 +154,26 @@ pub fn paint_content(
     let px = l.panel_x();
     let dw = l.panel_w();
 
-    text(g, te, "Dock", 18.0, 27.0, 600, l.x, 30.0, 300.0, 27.0, FG)?;
+    text(
+        g,
+        te,
+        "Dock",
+        theme::FS_PAGE_TITLE,
+        theme::LH_PAGE_TITLE,
+        400,
+        l.x,
+        30.0,
+        300.0,
+        theme::LH_PAGE_TITLE,
+        FG,
+    )?;
     text(
         g,
         te,
         "桌面底部的一条玻璃启动栏",
-        13.5,
-        20.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         l.x,
         60.0,
         360.0,
@@ -184,13 +198,13 @@ pub fn paint_content(
         g,
         te,
         "添加应用",
-        13.5,
-        20.0,
-        500,
+        theme::FS_BUTTON,
+        theme::LH_BUTTON,
+        400,
         add_x + 32.0,
         46.0,
         72.0,
-        20.0,
+        theme::LH_BUTTON,
         (255, 255, 255),
     )?;
     hits.push(Hit {
@@ -296,13 +310,13 @@ pub fn paint_content(
         g,
         te,
         "预览",
-        15.0,
-        22.0,
-        600,
+        theme::FS_SECTION,
+        theme::LH_SECTION,
+        400,
         px + 16.0,
         255.5,
         80.0,
-        22.0,
+        theme::LH_SECTION,
         FG,
     )?;
     text(
@@ -312,13 +326,13 @@ pub fn paint_content(
             "玻璃条 64 + 放大余量 28 · {} 个应用",
             data.dock.len()
         ),
-        13.5,
-        20.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         px + dw - 288.0,
         255.5,
         280.0,
-        20.0,
+        theme::LH_HINT,
         MUTED2,
     )?;
 
@@ -361,9 +375,9 @@ pub fn paint_content(
         g,
         te,
         "层级",
-        13.5,
-        20.0,
-        500,
+        theme::FS_LABEL,
+        theme::LH_LABEL,
+        400,
         left_x + 16.0,
         418.0,
         200.0,
@@ -374,13 +388,13 @@ pub fn paint_content(
         g,
         te,
         "桌面层只在看桌面时出现",
-        13.5,
-        20.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         left_x + 16.0,
         440.0,
         260.0,
-        18.0,
+        theme::LH_HINT,
         MUTED2,
     )?;
     // 层级：与设置页同一套分段控件（选中块会滑动）
@@ -455,9 +469,9 @@ pub fn paint_content(
         g,
         te,
         "图标大小",
-        13.5,
-        20.0,
-        500,
+        theme::FS_LABEL,
+        theme::LH_LABEL,
+        400,
         track_x,
         315.0,
         200.0,
@@ -468,13 +482,13 @@ pub fn paint_content(
         g,
         te,
         &st.dock_size.to_string(),
-        12.5,
-        19.0,
-        500,
+        theme::FS_META,
+        theme::LH_META,
+        400,
         rx2 + rw2 - 30.0,
         315.3,
         30.0,
-        19.0,
+        theme::LH_META,
         FG,
     )?;
     fill(g, track_x, 345.8, track_w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
@@ -526,9 +540,9 @@ pub fn paint_content(
         g,
         te,
         "放大强度",
-        13.5,
-        20.0,
-        500,
+        theme::FS_LABEL,
+        theme::LH_LABEL,
+        400,
         track_x,
         375.0,
         200.0,
@@ -539,13 +553,13 @@ pub fn paint_content(
         g,
         te,
         &st.dock_mag.to_string(),
-        12.5,
-        19.0,
-        500,
+        theme::FS_META,
+        theme::LH_META,
+        400,
         rx2 + rw2 - 30.0,
         375.5,
         30.0,
-        19.0,
+        theme::LH_META,
         FG,
     )?;
     fill(g, track_x, 408.0, track_w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
@@ -582,13 +596,13 @@ pub fn paint_content(
         g,
         te,
         "0 = 关闭放大；50 时中心图标约 1.5 倍",
-        13.5,
-        20.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         track_x,
         425.0,
         track_w,
-        18.0,
+        theme::LH_HINT,
         MUTED2,
     )?;
     fill(g, rx2 + 16.0, 460.0, rw2 - 32.0, 1.0, 0.0, LINE_SOFT)?;
@@ -596,13 +610,13 @@ pub fn paint_content(
         g,
         te,
         "尺寸预览",
-        13.5,
-        20.0,
-        500,
+        theme::FS_LABEL,
+        theme::LH_LABEL,
+        400,
         track_x,
         474.0,
         200.0,
-        20.0,
+        theme::LH_LABEL,
         FG,
     )?;
     let sz = (st.dock_size as f32).clamp(32.0, 56.0);
@@ -621,13 +635,13 @@ pub fn paint_content(
             g,
             te,
             "还没有 Dock 应用",
-            13.5,
-        20.0,
-        500,
+            theme::FS_HINT,
+        theme::LH_HINT,
+        400,
             track_x,
             520.0,
             track_w,
-            18.0,
+            theme::LH_HINT,
             MUTED2,
         )?;
     }
@@ -639,13 +653,13 @@ pub fn paint_content(
         g,
         te,
         "Dock 上的应用",
-        15.0,
-        22.0,
-        600,
+        theme::FS_SECTION,
+        theme::LH_SECTION,
+        400,
         px + 16.0,
         602.0,
         260.0,
-        22.0,
+        theme::LH_SECTION,
         FG,
     )?;
     let count_line = if l.h < 740.0 {
@@ -657,13 +671,13 @@ pub fn paint_content(
         g,
         te,
         &count_line,
-        13.5,
-        20.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         px + dw - 263.0,
         606.0,
         260.0,
-        18.0,
+        theme::LH_HINT,
         MUTED2,
     )?;
     if let Some(first) = data.dock.first() {
@@ -672,26 +686,26 @@ pub fn paint_content(
             g,
             te,
             &first.name,
-            14.0,
-            20.0,
-            500,
+            theme::FS_LABEL,
+            theme::LH_LABEL,
+            400,
             px + 60.0,
             644.0,
             200.0,
-            20.0,
+            theme::LH_LABEL,
             FG,
         )?;
         text(
             g,
             te,
             &first.path,
-            11.0,
-            16.0,
+            theme::FS_TINY,
+            theme::LH_TINY,
             400,
             px + 60.0,
             664.0,
             380.0,
-            16.0,
+            theme::LH_TINY,
             MUTED2,
         )?;
         for (i, icon) in [Icon::ArrowUp, Icon::ArrowDown, Icon::More, Icon::Trash]
@@ -726,13 +740,13 @@ pub fn paint_content(
             g,
             te,
             "Dock 还是空的",
-            14.0,
-            20.0,
-            500,
+            theme::FS_LABEL,
+            theme::LH_LABEL,
+            400,
             px + 16.0,
             640.0,
             300.0,
-            20.0,
+            theme::LH_LABEL,
             MUTED,
         )?;
         text(

@@ -31,26 +31,46 @@ pub const DANGER: Rgb = (192, 57, 47);
 pub const DARK_BG: Rgb = (30, 37, 47);
 pub const DARK_LINE: Rgb = (82, 96, 112);
 
-// ── 字号 / 行高（S2 统一档）──────────────────────────────────────────────────
-pub const FS_PAGE_TITLE: f32 = 18.0;
-pub const LH_PAGE_TITLE: f32 = 27.0;
-pub const FS_SECTION: f32 = 14.5;
-pub const LH_SECTION: f32 = 21.0;
-pub const FS_LABEL: f32 = 13.5;
+// ── 字号 / 行高（主窗 4 档，canonical：docs/typography-system.md）──────────────
+//
+// **主窗只有一个字重：400**（canonical v3，2026-12-09）。强调只走两个轴：
+// 字号（12 / 14 / 16 / 24）和明度（FG / MUTED / MUTED2）。不要再传 500/600/700。
+//
+// 为什么砍掉字重：雅黑只有 Regular(400) / Bold(700) 两面，写 500/600 会塌回 400/700；
+// 而 400→700 是每字墨量 +80% 的硬跳变，1× 栅格下要靠 hinting 档、覆盖率 LUT、
+// DWrite gain、拉丁换族四套补丁去救，近两周的文字问题几乎都出在这里。
+//
+//   PageTitle    24 / 32 / 400  FG      页面标题
+//   SectionTitle 16 / 24 / 400  FG      面板 / 分组标题
+//   RowLabel     14 / 20 / 400  FG      行标签
+//   Body         14 / 20 / 400  FG      正文、按钮、chip
+//   Hint         14 / 20 / 400  MUTED2  行说明
+//   Meta         12 / 18 / 400  MUTED   次要信息
+//   Caption      12 / 18 / 400  MUTED2  密集小字
+//   TileTitle    14 / 20 / 400  FG      卡片库 tile 标题
+//
+// 例外只有跨模块的：卡片规则见 docs/typography-system.md §6（时钟 72/600 为唯一字重例外）；Dock 图标字号不在本规则内。
+pub const FS_PAGE_TITLE: f32 = 24.0;
+pub const LH_PAGE_TITLE: f32 = 32.0;
+pub const FS_SECTION: f32 = 16.0;
+pub const LH_SECTION: f32 = 24.0;
+pub const FS_LABEL: f32 = 14.0;
 pub const LH_LABEL: f32 = 20.0;
-pub const FS_BODY: f32 = 14.5;
-pub const LH_BODY: f32 = 21.0;
-pub const FS_HINT: f32 = 13.5;
+pub const FS_BODY: f32 = 14.0;
+pub const LH_BODY: f32 = 20.0;
+pub const FS_HINT: f32 = 14.0;
 pub const LH_HINT: f32 = 20.0;
-pub const FS_META: f32 = 13.5;
-pub const LH_META: f32 = 20.0;
-pub const FS_TINY: f32 = 12.5;
+pub const FS_META: f32 = 12.0;
+pub const LH_META: f32 = 18.0;
+pub const FS_TINY: f32 = 12.0;
 pub const LH_TINY: f32 = 18.0;
-pub const FS_TILE_TITLE: f32 = 13.5;
+pub const FS_TILE_TITLE: f32 = 14.0;
 pub const LH_TILE_TITLE: f32 = 20.0;
-pub const FS_BUTTON: f32 = 14.5;
+pub const FS_BUTTON: f32 = 14.0;
 pub const LH_BUTTON: f32 = 20.0;
-pub const FS_VERSION: f32 = 12.5;
+pub const FS_VERSION: f32 = 12.0;
+/// 版本号行高（Meta 档）。
+pub const LH_VERSION: f32 = 18.0;
 
 // ── 圆角 / 间距 ──────────────────────────────────────────────────────────────
 pub const R_CARD: f32 = 14.0;

@@ -1,6 +1,9 @@
 //! FreeType 字形栅格化（Phase 1）：DWrite 继续排版，只把 `DrawGlyphRun` 里的字形
 //! 换成 FreeType 的位图。
 //!
+//! 2026-12-09 起产品默认是 `dw.rs`（DWrite 自己的 A8 覆盖率 + 分档 LUT）；本模块
+//! 保留为 `MC_TEXT_RASTER=ft` 的整条回退/对照路径。两者共用 DWrite 排版与行盒。
+//!
 //! 为什么这样做：DWrite 的 layout/shaping/fallback 已经是对的，重写排版风险很高；
 //! FreeType 只负责 `glyph_id → alpha bitmap`，位置/advance 仍用 DWrite 给的。
 //!
@@ -135,15 +138,27 @@ impl FtCache {
     }
 }
 
+/// 文字栅格后端。
+///
+/// - `D2D`：Direct2D 直接画（DWrite 自带 gamma），探针默认、故障兜底；
+/// - `Ft`：现役 DWrite 排版 + FreeType 栅格 + 覆盖率 LUT；
+/// - `Dw`：B 探针——DWrite 排版 + `IDWriteGlyphRunAnalysis` 出 A8 + 同一个 LUT。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raster {
+    D2D,
+    Ft,
+    Dw,
+}
+
 thread_local! {
     static FT_CACHE: RefCell<Option<FtCache>> = const { RefCell::new(None) };
     /// 临时覆盖：卡片预览等需要保持 DWrite 的路径用 `dwrite_scope()`。
-    static ENABLE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static ENABLE_OVERRIDE: std::cell::Cell<Option<Raster>> = const { std::cell::Cell::new(None) };
 }
 
-/// 在当前作用域内强制走 DWrite（卡片预览与桌面真卡保持一致）。
+/// 在当前作用域内强制走 Direct2D（卡片预览与桌面真卡保持一致）。
 pub struct DwriteScope {
-    prev: Option<bool>,
+    prev: Option<Raster>,
 }
 
 impl Drop for DwriteScope {
@@ -155,7 +170,7 @@ impl Drop for DwriteScope {
 pub fn dwrite_scope() -> DwriteScope {
     ENABLE_OVERRIDE.with(|c| {
         let prev = c.get();
-        c.set(Some(false));
+        c.set(Some(Raster::D2D));
         DwriteScope { prev }
     })
 }
@@ -175,6 +190,21 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
+}
+
+/// 字形缓存用的 face 身份：字体文件 reference key + TTC face index。
+///
+/// **必须带 index**：`msyh.ttc` 里同时有「雅黑」和「雅黑 UI」，只 hash 文件 key
+/// 会让两个 face 共用同一份字形缓存。FT 路径的历史 key 只有文件 key（暂不动，
+/// 避免改变现役基线）；Dw 探针从第一天就按正确口径来。
+pub(crate) unsafe fn face_identity(font_face: &IDWriteFontFace) -> Option<u64> {
+    let (key, index) = font_face_key(font_face)?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    index.hash(&mut h);
+    // 合成粗体/斜体是同一个 face 的不同栅格结果，必须进 key。
+    font_face.GetSimulations().0.hash(&mut h);
+    Some(h.finish())
 }
 
 /// 只取 DWrite 字体文件的 reference key + face index（不读字体字节）。
@@ -243,14 +273,19 @@ unsafe fn font_face_bytes(font_face: &IDWriteFontFace) -> Option<(Vec<u8>, u32, 
 }
 
 pub fn enabled() -> bool {
+    raster() == Raster::Ft
+}
+
+/// 当前文字栅格后端（进程启动时定一次；`dwrite_scope()` 可临时覆盖）。
+pub fn raster() -> Raster {
     if let Some(v) = ENABLE_OVERRIDE.with(|c| c.get()) {
         return v;
     }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("MC_TEXT_RASTER")
-            .map(|v| v.eq_ignore_ascii_case("ft"))
-            .unwrap_or(false)
+    static MODE: std::sync::OnceLock<Raster> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("MC_TEXT_RASTER") {
+        Ok(v) if v.eq_ignore_ascii_case("ft") => Raster::Ft,
+        Ok(v) if v.eq_ignore_ascii_case("dw") => Raster::Dw,
+        _ => Raster::D2D,
     })
 }
 
@@ -364,7 +399,7 @@ fn build_lut(light_text: bool, trim: f32) -> [u8; 256] {
     t
 }
 
-fn ink_lut(light_text: bool, bold: bool) -> &'static [u8; 256] {
+pub(crate) fn ink_lut(light_text: bool, bold: bool) -> &'static [u8; 256] {
     static LIGHT: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
     static DARK: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
     static IDENTITY: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();

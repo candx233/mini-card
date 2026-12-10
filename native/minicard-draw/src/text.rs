@@ -1161,7 +1161,9 @@ mod tests {
     }
 }
 
-/// 画一段文字：布局 → 上色 → 一次 `DrawTextLayout`。
+/// 画一段文字：布局 → 上色 → 按 `MC_TEXT_RASTER` 走 Dw / FT / D2D。
+///
+/// 默认 `dw`（DWrite A8 + 分档 LUT）；`ft` 回退 FreeType，`dwrite` 回退 D2D 直画。
 ///
 /// 2026-11-13 用户「全部都不要阴影，也不要叠模糊副本」：卡片文字不再画
 /// `text-shadow`（那套「偏移 0.833px + 3×3 高斯核 9 遍低透明度副本」已整体删除）。
@@ -1181,12 +1183,21 @@ pub fn draw_text(
     use windows_numerics::Vector2;
     let lay = te.layout_spec(spec, w, h, mode)?;
     crate::paint::set_color(g, color)?;
-    if crate::ft::enabled() {
-        // DWrite 只负责排版；如果 FT 里任何一步失败，draw_layout 会把该 run 回退
-        // DWrite（见 ft::Renderer），这里再兜一层布局级失败。
-        if crate::ft::draw_layout(g, &lay, x, y, spec.weight).is_ok() {
-            return Ok(());
+    match crate::ft::raster() {
+        crate::ft::Raster::Ft => {
+            // DWrite 只负责排版；如果 FT 里任何一步失败，draw_layout 会把该 run 回退
+            // DWrite（见 ft::Renderer），这里再兜一层布局级失败。
+            if crate::ft::draw_layout(g, &lay, x, y, spec.weight).is_ok() {
+                return Ok(());
+            }
         }
+        crate::ft::Raster::Dw => {
+            // B 探针：DWrite 自己的 A8 覆盖率 + 同一个 LUT；单 run 失败回退 D2D。
+            if crate::dw::draw_layout(g, &lay, x, y, spec.weight, &te.factory).is_ok() {
+                return Ok(());
+            }
+        }
+        crate::ft::Raster::D2D => {}
     }
     unsafe {
         g.d2d.DrawTextLayout(

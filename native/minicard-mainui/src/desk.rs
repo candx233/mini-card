@@ -87,6 +87,9 @@ const FG: Rgb = (28, 32, 39);
 const MUTED: Rgb = theme::MUTED;
 const MUTED2: Rgb = theme::MUTED2;
 
+// 排版：角色常量统一在 `theme::FS_* / LH_*`（见 docs/typography-system.md）。
+// 本文件不再写死字号；换档只改 theme.rs 一处。
+
 /// 一帧里的过渡状态（S3 起步）：`page` 0→1 是新页淡入 + 6px 上移，`nav` 是侧栏选中块的浮点位置。
 #[derive(Clone, Copy, Debug)]
 pub struct Anim {
@@ -341,7 +344,7 @@ pub(crate) struct SegItem<'a> {
 /// 分段控件格子的文字盒：宽度 = 整格、水平居中，垂直仍按 21px 行盒在 `h` 内居中
 /// （与改动前的 y 不变）。旧实现是 `cx + 9 / it.w - 14` 的左对齐，短标签会偏左 3–6px。
 pub(crate) fn seg_label_rect(cell_x: f32, cell_w: f32, y: f32, h: f32) -> (f32, f32, f32, f32) {
-    (cell_x, y + (h - 21.0) * 0.5 + 0.5, cell_w, 21.0)
+    (cell_x, y + (h - theme::LH_LABEL) * 0.5, cell_w, theme::LH_LABEL)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -436,9 +439,9 @@ pub(crate) fn segmented(
             g,
             te,
             it.label,
-            13.0,
-            20.0,
-            500,
+            theme::FS_LABEL,
+            theme::LH_LABEL,
+            400,
             2,
             lx,
             ly,
@@ -495,13 +498,13 @@ fn chip(
         g,
         te,
         label,
-        13.0,
-        18.0,
-        500,
-        x + 20.0,
-        y + 6.0,
-        w - 28.0,
-        18.0,
+        theme::FS_BODY,
+        theme::LH_BODY,
+        400,
+        x + 18.0,
+        y + 5.0,
+        w - 20.0,
+        theme::LH_BODY,
         if on { theme::accent_ink(accent) } else { MUTED },
     )?;
     Ok(())
@@ -579,13 +582,13 @@ pub fn paint_body(
         g,
         te,
         &data.version,
-        12.0,
-        17.0,
+        theme::FS_META,
+        theme::LH_META,
         400,
         16.0,
         h - 24.0,
         40.0,
-        17.0,
+        theme::LH_META,
         MUTED2,
     )?;
 
@@ -742,22 +745,22 @@ pub fn paint_body(
             g,
             te,
             "此页 P1 施工中",
-            18.0,
-            27.0,
-            600,
+            theme::FS_PAGE_TITLE,
+            theme::LH_PAGE_TITLE,
+            400,
             l.x,
             120.0,
             400.0,
-            27.0,
+            theme::LH_PAGE_TITLE,
             FG,
         )?;
         text(
             g,
             te,
             "Dock / 外观 / 设置 页还没装；先看桌面卡片与卡片库。",
-            13.5,
-            20.0,
-            500,
+            theme::FS_HINT,
+            theme::LH_HINT,
+            400,
             l.x,
             156.0,
             600.0,
@@ -775,7 +778,7 @@ pub fn paint_body(
         "桌面卡片",
         theme::FS_PAGE_TITLE,
         theme::LH_PAGE_TITLE,
-        600,
+        400,
         l.x,
         30.0,
         300.0,
@@ -790,13 +793,13 @@ pub fn paint_body(
         g,
         te,
         &format!("{} 张在桌面 · 当前编辑：{}", st.cards_on_desk, current),
-        theme::FS_SECTION,
-        theme::LH_SECTION,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         l.x,
-        60.0,
+        64.0,
         520.0,
-        theme::LH_SECTION,
+        theme::LH_HINT,
         theme::MUTED,
     )?;
 
@@ -825,7 +828,7 @@ pub fn paint_body(
         "添加卡片",
         theme::FS_BUTTON,
         theme::LH_BUTTON,
-        500,
+        400,
         add_x + 32.0,
         46.0,
         72.0,
@@ -922,7 +925,7 @@ pub fn paint_body(
             "桌面上还没有卡片",
             theme::FS_SECTION,
             theme::LH_SECTION,
-            500,
+            400,
             deck.0 + 40.0,
             deck.1 + 230.0,
             deck.2 - 80.0,
@@ -1065,7 +1068,7 @@ pub fn paint_body(
             ),
             theme::FS_HINT,
             theme::LH_HINT,
-            500,
+            400,
             l.x + 56.0,
             633.8,
             340.0,
@@ -1085,13 +1088,13 @@ pub fn paint_body(
         g,
         te,
         "桌面上的卡片  点一张，或在左边直接上下滚",
-        13.5,
-        20.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         rx,
         96.0,
         rw,
-        20.0,
+        24.0,
         MUTED2,
     )?;
 
@@ -1172,32 +1175,32 @@ pub fn paint_body(
         g,
         te,
         "显示在桌面",
-        13.5,
-        20.0,
-        500,
+        theme::FS_LABEL,
+        theme::LH_LABEL,
+        400,
         inner_x,
-        215.0,
+        211.0,
         300.0,
-        21.0,
+        24.0,
         FG,
     )?;
     text(
         g,
         te,
         "关掉后卡片从桌面消失，尺寸与位置保留",
-        13.5,
-        20.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         inner_x,
         237.0,
         360.0,
-        18.0,
+        24.0,
         MUTED2,
     )?;
-    switch(g, st, ID_SHOW, switch_x, 224.3, st.show_on_desk, accent)?;
+    switch(g, st, ID_SHOW, switch_x, 220.3, st.show_on_desk, accent)?;
     hits.push(Hit {
         id: ID_SHOW,
-        rect: r(switch_x, 224.3, 38.0, 23.0),
+        rect: r(switch_x, 220.3, 38.0, 23.0),
         clip: None,
         z: 91,
     });
@@ -1205,32 +1208,32 @@ pub fn paint_body(
         g,
         te,
         "固定位置",
-        13.5,
-        20.0,
-        500,
+        theme::FS_LABEL,
+        theme::LH_LABEL,
+        400,
         inner_x,
-        270.0,
+        266.0,
         300.0,
-        21.0,
+        24.0,
         FG,
     )?;
     text(
         g,
         te,
         "固定后拖动不会移动它",
-        13.5,
-        20.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         inner_x,
         292.0,
         300.0,
-        18.0,
+        24.0,
         MUTED2,
     )?;
-    switch(g, st, ID_PIN, switch_x, 279.0, st.pin, accent)?;
+    switch(g, st, ID_PIN, switch_x, 275.0, st.pin, accent)?;
     hits.push(Hit {
         id: ID_PIN,
-        rect: r(switch_x, 279.0, 38.0, 23.0),
+        rect: r(switch_x, 275.0, 38.0, 23.0),
         clip: None,
         z: 91,
     });
@@ -1241,26 +1244,26 @@ pub fn paint_body(
         g,
         te,
         "刷新间隔",
-        13.5,
-        20.0,
-        500,
+        theme::FS_LABEL,
+        theme::LH_LABEL,
+        400,
         inner_x,
-        324.0,
+        320.0,
         260.0,
-        21.0,
+        24.0,
         FG,
     )?;
     text(
         g,
         te,
         "每秒读一次本机传感器",
-        13.5,
-        19.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         inner_x,
         347.0,
         260.0,
-        19.0,
+        24.0,
         MUTED2,
     )?;
     let rates = ["1 秒", "2 秒", "5 秒"];
@@ -1276,13 +1279,13 @@ pub fn paint_body(
             g,
             te,
             s,
-            13.5,
-        20.0,
-        500,
+            theme::FS_BODY,
+            theme::LH_BODY,
+            400,
             x + 10.0,
-            334.5,
+            335.0,
             30.0,
-            21.0,
+            theme::LH_BODY,
             if on { ink } else { MUTED },
         )?;
         hits.push(Hit {
@@ -1294,19 +1297,19 @@ pub fn paint_body(
     }
     // 尺寸
     text(
-        g, te, "尺寸", 14.5, 21.0, 500, inner_x, 379.0, 200.0, 21.0, FG,
+        g, te, "尺寸", theme::FS_LABEL, theme::LH_LABEL, 400, inner_x, 375.0, 200.0, theme::LH_LABEL, FG,
     )?;
     text(
         g,
         te,
         "按卡片类型定死，不单独调",
-        13.5,
-        19.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         inner_x,
         401.0,
         300.0,
-        19.0,
+        24.0,
         MUTED2,
     )?;
     text(
@@ -1318,9 +1321,9 @@ pub fn paint_body(
             .unwrap_or_else(|| "—".into()),
         theme::FS_LABEL,
         theme::LH_LABEL,
-        500,
+        400,
         rx + rw - 77.0,
-        389.6,
+        385.6,
         60.0,
         theme::LH_LABEL,
         theme::MUTED,
@@ -1331,19 +1334,19 @@ pub fn paint_body(
     stroke(g, rx, 440.0, rw, 209.5, 14.0, LINE, 1.0)?;
     fill(g, rx + 1.0, 486.5, rw - 2.0, 1.0, 0.0, LINE_SOFT)?;
     text(
-        g, te, "位置", 18.0, 27.0, 600, inner_x, 454.0, 200.0, 27.0, FG,
+        g, te, "位置", theme::FS_SECTION, theme::LH_SECTION, 400, inner_x, 454.0, 200.0, theme::LH_SECTION, FG,
     )?;
     text(
         g,
         te,
         "自由摆放",
-        13.5,
-        20.0,
-        500,
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
         rx + rw - 79.0,
         454.3,
         70.0,
-        20.0,
+        24.0,
         MUTED2,
     )?;
     let slider_x = rx + 155.0;
@@ -1358,13 +1361,13 @@ pub fn paint_body(
             g,
             te,
             lab,
-            13.5,
-            20.0,
-            500,
+            theme::FS_LABEL,
+            theme::LH_LABEL,
+            400,
             inner_x,
             *y + 5.0,
             40.0,
-            20.0,
+            24.0,
             MUTED,
         )?;
         fill(g, rx + 62.0, *y, 82.0, 30.0, 7.0, (246, 247, 249))?;
@@ -1373,13 +1376,13 @@ pub fn paint_body(
             g,
             te,
             val,
-            13.5,
-            20.0,
+            theme::FS_BODY,
+            theme::LH_BODY,
             400,
             rx + 72.0,
             *y + 5.0,
             62.0,
-            20.0,
+            24.0,
             FG,
         )?;
         // 滑轨 + 白 thumb（S0 仍沿用 0.1.5 的视觉比例；拖动逻辑在 S1 接）
@@ -1431,7 +1434,7 @@ pub fn paint_body(
         "在桌面上高亮",
         theme::FS_HINT,
         theme::LH_HINT,
-        500,
+        400,
         rx + rw - 94.0,
         614.3,
         90.0,

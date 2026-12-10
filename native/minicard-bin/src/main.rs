@@ -349,7 +349,7 @@ impl App {
                     }
                 }
             }
-            if name == "shapes" || name == "shapes2" || name == "text" || name == "text-specimen" || name == "image"
+            if name == "shapes" || name == "shapes2" || name == "text" || name == "text-specimen" || name == "text-ui" || name == "image"
                 || name == "motion" || name == "disks" || name == "clock"
                 || name == "clock-roll" || name == "net" || name == "pomo" || name == "todo" || name == "weather" || name == "music" || name == "music-flip" || name == "calendar" || name == "dock" || name == "dock-motion" || name == "cal-flip" || name == "menu" || name == "menu-hover" || name == "notify" || name == "notify-live" || name == "notify-motion" || name == "notify-pop"
             {
@@ -358,6 +358,9 @@ impl App {
                     "shapes2" => probe::shapes2(&self.gfx, &self.te, self.tokens.w, self.tokens.h),
                     "text-specimen" => {
                         probe::text_specimen(&self.gfx, &self.te, self.tokens.w, self.tokens.h)
+                    }
+                    "text-ui" => {
+                        probe::text_ui(&self.gfx, &self.te, self.tokens.w, self.tokens.h)
                     }
                     "image" => match &self.cover {
                         Some(p) => probe::image_sheet(&self.gfx, p),
@@ -590,10 +593,10 @@ fn main() -> Result<()> {
         return liquid_demo::run();
     }
     let mut args = Args::parse();
-    // 文字栅格：2026-12-06 起卡片/Dock/通知默认走 FreeType 1× + 覆盖率 LUT，和主窗同一套。
-    // `MC_TEXT_RASTER=dwrite` 保留一整条回退路径（A/B 与故障兜底）；探针不受影响。
+    // 文字栅格：2026-12-09 起卡片/Dock/通知默认走 DWrite A8 + B 曲线（和主窗同一套）。
+    // `MC_TEXT_RASTER=ft` 保留 FreeType 回退；`dwrite` 是 D2D 直画兜底；探针不受影响。
     if args.probe.is_none() && std::env::var_os("MC_TEXT_RASTER").is_none() {
-        std::env::set_var("MC_TEXT_RASTER", "ft");
+        std::env::set_var("MC_TEXT_RASTER", "dw");
     }
     // 日历探针没显式给尺寸时按卡片固定尺寸 240×180 建窗（Args 的全局默认 240×120 是给
     // 性能卡的）。`--probe calendar --ss 3` 这类不带 --w/--h 的复验命令要靠它才画得全；
@@ -713,7 +716,11 @@ fn main() -> Result<()> {
             return Err(windows::core::Error::from_thread());
         }
 
-        let dpi_hint = GetDpiForSystem();
+        let dpi_force = std::env::var("MC_FORCE_DPI")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|d| *d >= 72);
+        let dpi_hint = dpi_force.unwrap_or_else(|| GetDpiForSystem());
         let w_px = (args.w * dpi_hint as f32 / 96.0).round() as i32;
         let h_px = (args.h * dpi_hint as f32 / 96.0).round() as i32;
         let ex_style =
@@ -741,6 +748,8 @@ fn main() -> Result<()> {
                 d
             }
         } as f32;
+        // 仅探针：模拟 125%/150% 缩放，不改变系统 DPI。
+        let dpi = dpi_force.map(|d| d as f32).unwrap_or(dpi);
         let w_px = (args.w * dpi / 96.0).round() as u32;
         let h_px = (args.h * dpi / 96.0).round() as u32;
         // 超采样：Gfx 内部按 ss× 建 swapchain + ss 倍基础变换，合成器 Fill 拉伸回窗口尺寸；

@@ -443,11 +443,10 @@ struct NativeMain {
 }
 
 unsafe fn create_window() -> windows::core::Result<HWND> {
-    // 主界面默认：FreeType 1×、native hinting。native 在 14.5px 的「加」等窄口字上
-    // 能保住口字框；nohint 会把口填成一条竖线。卡片进程 inherit 到该环境变量，会在
-    // 自己 main 里强制回 DWrite。
+    // 主界面默认：DWrite A8 + B 曲线（2026-12-09）。B 在 15px/700 的「强/调」上
+    // 保住横画，且比 FT native 少一点字腔挤压；`MC_TEXT_RASTER=ft` 回退 FreeType。
     if std::env::var_os("MC_TEXT_RASTER").is_none() {
-        std::env::set_var("MC_TEXT_RASTER", "ft");
+        std::env::set_var("MC_TEXT_RASTER", "dw");
     }
     // A/B 用 MC_FT_HINT_AB=none；主路径强制 native，避免外部/上次试验残留的
     // MC_FT_HINT=none 污染默认值。
@@ -681,10 +680,10 @@ impl NativeMain {
                 "paint #{} {:.2} ms（{}{}）",
                 self.frame_count,
                 paint_t0.elapsed().as_secs_f64() * 1000.0,
-                if std::env::var("MC_TEXT_RASTER").map(|v| v == "ft").unwrap_or(false) {
-                    "FT"
-                } else {
-                    "DWrite"
+                match std::env::var("MC_TEXT_RASTER").as_deref() {
+                    Ok("ft") => "FT",
+                    Ok("dw") => "DW",
+                    _ => "DWrite",
                 },
                 if self.gfx.scale > 1.5 { " 2×" } else { " 1×" }
             ));

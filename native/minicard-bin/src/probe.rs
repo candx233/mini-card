@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::core::Result;
 
 use minicard_draw::paint::{
-    fill_round, pop_clip, push_clip, set_color, stroke_path,
+    fill_rect, fill_round, pop_clip, push_clip, set_color, stroke_path,
 };
 use minicard_draw::path::Path;
 use minicard_draw::text::TextEngine;
@@ -435,7 +435,53 @@ pub fn text_specimen(g: &Gfx, te: &TextEngine, _w: f32, _h: f32) -> Result<()> {
     Ok(())
 }
 
-/// 第四张测试图：图片解码 + 圆角裁剪。
+/// 主界面同款「浅底深字」文字探针（360×220）：把卡片库/设置页最常见的
+/// 字号、字重、颜色放在白底上，专门看深字 LUT 分支有没有吃掉细笔画。
+///
+/// 和 `text-specimen` 的区别：后者是白字透明底（轻字压深底，LUT 的 `c=0` 分支）；
+/// 主界面浅色页是深字压浅底（`c=1` 分支），两者在小字上的观感并不等价。
+pub fn text_ui(g: &Gfx, te: &TextEngine, _w: f32, _h: f32) -> Result<()> {
+    use minicard_draw::color::srgb8;
+    use minicard_draw::layout::TextSpec;
+    use minicard_draw::text::{draw_text, Mode};
+
+    // (文字, 字号, 行高, 字重, y, 颜色)
+    const ROWS: &[(&str, f32, f32, u16, f32, (u8, u8, u8))] = &[
+        ("磁盘容量", 13.5, 20.0, 600, 16.0, (31, 35, 41)),
+        ("各盘已用一目了然", 12.0, 16.0, 400, 40.0, (90, 97, 107)),
+        ("卡片库", 18.0, 24.0, 600, 66.0, (31, 35, 41)),
+        ("九种桌面卡片 · 已添加 8 张", 14.5, 18.0, 400, 94.0, (90, 97, 107)),
+        ("开机自动启动 桌面卡片层级", 13.0, 17.0, 400, 120.0, (57, 65, 77)),
+        ("翻片加龘 迷你卡片", 17.0, 21.0, 400, 144.0, (31, 35, 41)),
+        ("磁盘容量 磁盘容量 加 盘", 13.5, 20.0, 600, 172.0, (31, 35, 41)),
+        ("玻璃 / 卡片明暗 / 强调色", 15.0, 20.0, 700, 196.0, (31, 35, 41)),
+        ("固定后拖动不会移动它", 13.5, 20.0, 500, 220.0, (79, 88, 101)),
+        ("固定后拖动不会移动 Dock", 13.5, 20.0, 500, 244.0, (79, 88, 101)),
+        ("固定后拖动不会移动它", 14.0, 20.0, 500, 268.0, (79, 88, 101)),
+        ("固定后拖动不会移动它", 15.0, 20.0, 500, 292.0, (79, 88, 101)),
+        ("位置", 18.0, 26.0, 700, 316.0, (28, 32, 39)),
+        ("位置", 20.0, 28.0, 700, 344.0, (28, 32, 39)),
+        ("位置", 22.0, 30.0, 700, 372.0, (28, 32, 39)),
+    ];
+
+    g.begin()?;
+    g.push_clip()?;
+    set_color(g, srgb8(247, 248, 250))?;
+    fill_rect(
+        g,
+        D2D_RECT_F { left: 0.0, top: 0.0, right: 360.0, bottom: 420.0 },
+    )?;
+    for (s, size, line, weight, y, (r, gg, b)) in ROWS {
+        let mut spec = TextSpec::new(*s, *size, *line);
+        spec.weight = *weight;
+        draw_text(g, &spec, 20.0, *y, 320.0, *line, Mode::Clip, srgb8(*r, *gg, *b), te)?;
+    }
+    g.pop_clip();
+    g.end()?;
+    Ok(())
+}
+
+
 ///
 /// 版面（240×240）：把 `--cover` 给的图按 `object-fit:cover` 铺到 (20,20)-(220,220)、圆角 40。
 /// 测试图是 64×64 的四象限（红/绿/蓝/黄），所以取样点能同时验「解码对不对」与「圆角真裁了」。
