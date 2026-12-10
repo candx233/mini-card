@@ -217,10 +217,10 @@ pub fn paint_body(
 }
 
 /// id 约定：1000+i = 第 i 块的进度条；2000+i = 第 i 块的徽标。
-fn tree(t: &Tokens, disks: &[Disk], warn90: bool, dim: bool) -> Node {
+fn tree(t: &Tokens, disks: &[Disk], _warn90: bool, dim: bool) -> Node {
     let rows = disks.iter().enumerate().map(|(i, d)| {
         let pct = pct_of(d);
-        let warn = warn90 && pct > 90.0;
+        // warn 只影响绘制期着色（paint_tree 按 id 段重算），树阶段不参与排版
         let letter = d.name.chars().next().unwrap_or('?').to_string();
 
         let badge = Node::text(TextSpec {
@@ -265,7 +265,7 @@ fn tree(t: &Tokens, disks: &[Disk], warn90: bool, dim: bool) -> Node {
             s: format!("{}%", pct),
             size: t.pct_fs,
             line_h: t.line_h,
-            weight: if warn { 400 } else { 400 },
+            weight: 400, // 警告态只换色（warn 色在下方条/字色处理），§6 磁盘全 400
             wrap: false,
             align: 1,
             tabular: true,

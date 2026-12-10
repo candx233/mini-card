@@ -10,6 +10,10 @@
      天然覆盖 GB2312 外汉字（不再有内嵌子集缺字/豆腐块）。
      原 MiSans 内嵌 woff2 保留在 web/fonts/ 仅供历史稿，不再 @font-face 引用。
      字重：雅黑无 500/600 真面，CSS 声明保留，浏览器自动选面（500→Regular、600→Bold）。 ─── */
+  /* ─── 字号同步（2026-12-10，按 docs/typography-system.md §6）：
+     卡面字号收敛到偶数档 12/14/16/20（大数字各卡定档：时钟 72、天气 76、网络 42、番茄 38），
+     字重全 400，唯一例外时钟大数字 600；lh/fs 比值不变。与原生侧
+     `native/minicard-cards` 各卡 Tokens::*_fs 一一对应（rem 值互为镜像），改一处必须同步另一处。─── */
   /* ─── tokens（brand-spec.md 同源，与主界面/设计稿一致） ─── */
   :root {
     --surface: oklch(0.966 0.005 258.3 / 0.08);
@@ -99,9 +103,9 @@
     border-radius: 999px; background: var(--warn);
     box-shadow: 0 0 0 0.1875rem color-mix(in oklch, var(--warn) 26%, transparent);
   }
-  .err-note { font-family: var(--font-mono); font-size: 0.65625rem; color: var(--muted); margin-bottom: 0.25rem; }
+  .err-note { font-family: var(--font-mono); font-size: 0.75rem; color: var(--muted); margin-bottom: 0.25rem; }   /* 0.65625(10.5px)→0.75rem(12) 收偶数档（§6，2026-12-10） */
   .dim { opacity: 0.4; }
-  .empty { flex: 1; display: grid; place-items: center; color: var(--muted); font-size: 0.78125rem; }
+  .empty { flex: 1; display: grid; place-items: center; color: var(--muted); font-size: 0.75rem; }   /* 0.78125(12.5px)→0.75rem(12) 收偶数档（§6，2026-12-10） */
 
   /* ─── 性能卡 ─── */
   /* 三行等分铺满（2026-09-30 用户「性能卡上下留空太大」）：
@@ -135,8 +139,8 @@
      腾出的高度被行盒居中自动分走（.perf-row 是 flex:1 + 居中 → 三者联动：行内距↓ = 行间距↑ + 留白↑），
      同时 .card-perf 上下内边距 10→7px 把留白拉回原值。活卡实测（alpha>30）：
      字→自己的条 7.4→5.0/5.2、上条→字 7.75→11.0、上下留白 11.5/11.5（不变）。 */
-  .perf-rows .lab { font-size: 1.3125rem; line-height: 1.15; }
-  .perf-rows .pct { font-size: 1.3125rem; line-height: 1.15; }
+  .perf-rows .lab { font-size: 1.25rem; line-height: 1.15; }   /* 1.3125(21px)→1.25rem(20) §6 收档，2026-12-10；lh 比 1.15 不变 */
+  .perf-rows .pct { font-size: 1.25rem; line-height: 1.15; }
   .perf-rows .bar { height: 0.9375rem; }
 
   /* ─── 磁盘卡 ─── */
@@ -169,7 +173,7 @@
   .disk-rows.d3 .disk-row + .disk-row, .disk-rows.d5 .disk-row + .disk-row { padding-top: 0.1875rem; }
   /* 徽标统一由基类撑右列 + 1rem 字号（三档一致），d3/d5 不再单独压字号 */
   .disk-rows.d3 .dbody, .disk-rows.d5 .dbody { gap: 0.125rem; }
-  .disk-rows.d3 .used, .disk-rows.d3 .pct, .disk-rows.d5 .used, .disk-rows.d5 .pct { font-size: 0.9375rem; line-height: 1.3; }
+  .disk-rows.d3 .used, .disk-rows.d3 .pct, .disk-rows.d5 .used, .disk-rows.d5 .pct { font-size: 1rem; line-height: 1.3; }   /* 0.9375(15px)→1rem(16) §6 设计档，2026-12-10；行盒比 1.3 不变 */
   .disk-rows.d3 .bar, .disk-rows.d5 .bar { height: 0.5rem; margin-top: 0; }
   /* 4 盘：比正常紧一档、比紧凑松一档（180 高里 4 行套紧凑会空 30px、套正常会溢出） */
   .disk-rows.mid { gap: 0.25rem; }
@@ -207,12 +211,12 @@
   .disk-rows.d3 .dbadge, .disk-rows.d5 .dbadge { margin-top: 0.263rem; }
   .dbody { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.375rem; }
   /* 窄卡兜底：宽度由进度条吸收，文字放不下时截断而不是折行（折行会把整行顶高） */
-  .used { font-size: 0.9375rem; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-  .disk-rows .pct { font-size: 0.9375rem; }   /* 基础档百分比与 .used 同号（d3/mid/d5 各有覆盖） */
+  .used { font-size: 1rem; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }   /* 0.9375(15px)→1rem(16) §6，2026-12-10 */
+  .disk-rows .pct { font-size: 1rem; }   /* 基础档百分比与 .used 同号（d3/mid/d5 各有覆盖） */
   .disk-rows .bar { height: 0.5rem; background: color-mix(in oklch, var(--fg) 12%, transparent); }
   .disk-rows .bar > i { background: color-mix(in oklch, var(--fg) 90%, transparent); }   /* 正常态白色：不吃主界面强调色 */
   .disk-row.warn .bar > i { background: var(--warn); }
-  .disk-row.warn .pct { color: var(--warn); font-weight: 600; }
+  .disk-row.warn .pct { color: var(--warn); font-weight: 400; }   /* §6：磁盘全 400（含警告态，只换色），2026-12-10 */
 
   /* ─── 时钟卡 ─── */
   .clock-body { align-items: center; justify-content: center; gap: 0.125rem; }   /* 第四轮收拢 6→4（2026-10-10 用户「几个元素都往中间凑一点」）→ 第五轮 4→2（2026-10-10 用户「下面两行贴紧一点」：下对墨迹隙 11→9 设计 px；上对隙靠 .clock-date margin-top 1→3 补回，设计值不变） */
@@ -230,7 +234,7 @@
   .roll .strip { display: block; will-change: transform; }
   .roll .strip i { display: block; height: 1em; line-height: 1; font-style: normal; text-align: center; }
   .roll .lit { display: inline-block; }
-  .clock-date { font-size: 1.125rem; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 0.1875rem; }
+  .clock-date { font-size: 1.25rem; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 0.1875rem; }   /* 1.125(18px)→1.25rem(20) §6 收偶数档，2026-12-10 */
     /* 13→16 设计 px（2026-10-01 用户「下面两行小字改大一点」）→ 16→18（2026-10-10 用户「下面两行字稍微调大一点」）；
        tnum @2026-10-10 MiSans（日期数字等宽，跨天宽度不跳）。
        margin-top @2026-10-10 十一改：MiSans 数字墨迹比 Consolas 高 3.5px（44.5→48 @72px，台架 DSF=2 实测），
@@ -269,7 +273,7 @@
      （实测 50.8 vs 51.0），同时图标不再参与撑高顶栏。 */
   .w-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 0.75rem; }
   .w-city { font-size: 1.25rem; line-height: 1.15; letter-spacing: 0.02em; color: var(--muted); margin-bottom: 0.25rem; }
-  .w-temp { font-size: 4.25rem; font-weight: 500; line-height: 0.92; color: var(--fg); }
+  .w-temp { font-size: 4.75rem; font-weight: 400; line-height: 0.92; color: var(--fg); }   /* 68/500→76/400 §6 补档找平，2026-12-10；lh 比 0.92 不变 */
   .w-sun { width: 4.125rem; height: 4.125rem; flex: 0 0 4.125rem; stroke: var(--fg); stroke-width: 1.5; fill: none; opacity: 0.9; }
     /* 2026-11-10 用户「大天气图标也可以调大一点」：3.375 → 4.125rem（54→66 设计 px）。
        上限是顶部左列自然高（城市 1.25rem×1.15 + 下边距 0.25rem + 大温度 4.25rem×0.92
@@ -279,7 +283,7 @@
      上边距 10→7（留白总量没变的前提下把空间让给字号）。 */
   .w-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.5rem; margin-top: 0.375rem; padding: 0.375rem 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
     /* 2026-11-26 二改：padding 8→6 + 上边距 7→6，给放大后的三日图标让高度（见天气卡总注）。 */
-  .w-day { display: flex; flex-direction: column; align-items: center; gap: 0.3125rem; font-size: 1.0625rem; line-height: 1.15; color: var(--muted); }
+  .w-day { display: flex; flex-direction: column; align-items: center; gap: 0.3125rem; font-size: 1rem; line-height: 1.15; color: var(--muted); }   /* 1.0625(17px)→1rem(16) §6，2026-12-10 */
     /* 2026-11-10 用户「今天明天后天字太小了」：0.84375 → 1.0625rem（13.5→17 设计 px，活卡 240×180 = 12.75px）。
        行盒同比放大（line-height 1.15 不动）让三日块长高 3.9 设计 px，整栈居中后上下各让 1.5 活卡 px；
        底行「空气质量 / 湿度」离下沿 8.15→6.7px，没有裁切、也不压圆角。 */
@@ -295,13 +299,13 @@
        1.5625 → 1.875rem（25→30 设计 px，活卡 18.75→22.5，+20%）。图标盒已不参与撑高——
        列高由「日期行 + 图标 + 高低温行」决定，放大的 5 设计 px 从 `.w-3` padding（8→6）与
        三日列 gap（5.5→5）里让出；墨迹中心仍落在两行文字正中（对称 margin 不动）。 */
-  .w-day .t { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 1.0625rem; line-height: 1; }
+  .w-day .t { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 1rem; line-height: 1; }   /* 1.0625(17px)→1rem(16) §6，2026-12-10 */
     /* 2026-11-26 布局整理：0.90625 → 1.0625rem（14.5→17 设计 px，活卡 10.875→12.75），与「今天/明天/后天」
        同档 —— 高低温是三日块里真正的读数，原来比日期还小一档，10.875px 时笔画发虚、像脚注。
        行盒仍按 line-height:1 = 字号；三日块上下留白从 0.5625rem 收到 0.5rem 抵消行盒增高。 */
   .w-day .t .hi { color: var(--fg); }
   .w-day .t .sep, .w-day .t .lo { color: var(--muted); }
-  .w-air { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; margin-top: 0.3125rem; font-size: 1.1875rem; color: var(--muted); }
+  .w-air { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; margin-top: 0.3125rem; font-size: 1.25rem; color: var(--muted); }   /* 1.1875(19px)→1.25rem(20) §6，2026-12-10 */
     /* 2026-11-26 二改：17→19 设计 px（活卡 12.75→14.25）；行盒按继承的 1.55 走 26.35→29.45 设计 px，
        上边距 7→5 抵消行盒增高，底行墨迹离卡下沿保持 10px（见天气卡总注）。 */
 
@@ -349,7 +353,7 @@
      2026-10-13 十二改（用户「网络card吧数字和箭头之间的空隙调大一点」）：左移 0.3125→0.4375rem（再 2px），
      箭头墨迹 1x [6, 17] / 4x [6.75, 19.0]，箭头→数字墨迹隙 1x 净 2→4px、4x 2.5→4.5px；
      数字左缘 21.75 / 右沿 105 / 单位 x 全不变（只动箭头列，数值列换宽度不参与）。 */
-  .net-lab { flex: 0 0 auto; width: 0.75rem; white-space: nowrap; font-size: 1.375rem; line-height: 1.3; color: var(--fg);
+  .net-lab { flex: 0 0 auto; width: 0.75rem; white-space: nowrap; font-size: 1.25rem; line-height: 1.3; color: var(--fg);   /* 1.375(22px)→1.25rem(20) §6 箭头档，2026-12-10 */
     /* 2026-11-19 换系统字体：新「↑」左侧留白仅 ~1.5px，归零（原 MiSans 需 -7px 左移）。
        墨迹落 x≈[9.5,17.25]、右缘 17、与数值间隙 ~4.75px；与 native arrow_shift=0 同步。 */
     position: relative; left: 0; }
@@ -361,12 +365,12 @@
     flex: 0 0 auto; white-space: nowrap; text-align: left;
     display: block;
     font-family: var(--font-mono); font-variant-numeric: tabular-nums;
-    font-size: 2.375rem; font-weight: 600; line-height: 1; letter-spacing: -0.02em;
+    font-size: 2.625rem; font-weight: 400; line-height: 1; letter-spacing: -0.02em;   /* 38/600→42/400 §6 补档找平，2026-12-10 */
     color: var(--fg);
   }
   .net-val i {
     font-style: normal; font-family: var(--font-body); font-weight: 400;
-    font-size: 0.6875rem; letter-spacing: 0.02em; color: var(--muted); margin-left: 0.0625rem;
+    font-size: 0.75rem; letter-spacing: 0.02em; color: var(--muted); margin-left: 0.0625rem;   /* 0.6875(11px)→0.75rem(12) §6 单位档，2026-12-10 */
   }
   /* 十改（2026-10-10 全界面字体换 MiSans）：mono 栈不再是全角字格——MiSans「.」38px 下字宽 9.27px、
      墨迹 3.95px（信隙各 2.66px），0→. / .→2 侧距实测 2.0 / 3.0px（2x 截图 bbox 口径；旧 hack 同口径
@@ -403,12 +407,12 @@
   .pm-flank:active { color: color-mix(in oklch, var(--fg) 80%, transparent); }
   .pm-num {
     font-family: var(--font-mono); font-variant-numeric: tabular-nums;
-    font-size: 2.125rem; font-weight: 600; line-height: 1; letter-spacing: -0.02em;
+    font-size: 2.375rem; font-weight: 400; line-height: 1; letter-spacing: -0.02em;   /* 34/600→38/400 §6 补档找平，2026-12-10 */
     color: var(--fg); text-align: center; min-width: 2.5rem;
   }
   .pm-time {
     font-family: var(--font-mono); font-variant-numeric: tabular-nums;
-    font-size: 2.125rem; font-weight: 600; line-height: 1; letter-spacing: -0.02em;
+    font-size: 2.375rem; font-weight: 400; line-height: 1; letter-spacing: -0.02em;   /* 34/600→38/400 §6，2026-12-10 */
     color: var(--fg); text-align: center;
   }
   .pmc-acts { display: flex; gap: 0.375rem; width: 100%; }
@@ -488,7 +492,7 @@
   .mc-meta { display: flex; flex-direction: column; gap: 0.3125rem; min-width: 0; margin-bottom: 0.59375rem; }
     /* 2026-10-09 用户「歌手的显示位置要在上下两个元素的居中」：上距 2→5、下距 8→7（含半行距后上下墨迹间距≈等距）
        2026-11-29 去时间：0.4375 → 0.59375rem（7→9.5px），与 .mc-prog 的 10.5px 一起补掉 10px 行盒 */
-  .mc-title { font-size: 1rem; font-weight: 600; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mc-title { font-size: 1rem; font-weight: 400; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* 600→400 §6 全 400，2026-12-10 */
   .mc-artist { font-size: 0.875rem; line-height: 1.25; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     /* 2026-11-26 用户「歌手两个字可以稍微大一点，笔画不是很清晰」：0.8125 → 0.875rem（13→14 活卡 px）。
        行盒同比 16.25→17.5；歌名块 41.25→42.5，右列三块 96.25→97.5 < 100，仍居中不溢出。 */
@@ -534,14 +538,14 @@
   .cal-lead.roll-up > .cal-lead-old { animation: calRollOutUp var(--dur-normal) var(--ease-out) both; }
   .cal-lead.roll-down > .cal-lead-line { animation: calRollInDown var(--dur-normal) var(--ease-out) both; }
   .cal-lead.roll-down > .cal-lead-old { animation: calRollOutDown var(--dur-normal) var(--ease-out) both; }
-  .cal-title { font-size: 1rem; font-weight: 600; letter-spacing: 0.01em; line-height: 1.3; white-space: nowrap; }
+  .cal-title { font-size: 1rem; font-weight: 400; letter-spacing: 0.01em; line-height: 1.3; white-space: nowrap; }   /* 600→400 §6，2026-12-10 */
   .cal-holiday {
     min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     /* 2026-11-26 用户「节日显示放在跟年月日同一行 字体也一样大小」：
        0.8125 → 1rem、行盒与标题同档（1.3 = 20.8px），节日不再是标题旁的小注脚。
        同字号后「节」与「月」的墨迹下探一致（Chromium actualBoundingBoxDescent 同为 2），
        2026-11-23 给 13px 补的那 0.5px 下移随之撤掉，底边仍共线。 */
-    font-size: 1rem; font-weight: 500; line-height: 1.3;
+    font-size: 1rem; font-weight: 400; line-height: 1.3;   /* 500→400 §6，2026-12-10 */
     /* 和 --fg 混一档：深色主题偏亮、浅色主题偏暗，两边都够读（纯 accent 在浅底上会糊） */
     color: color-mix(in oklch, var(--accent) 66%, var(--fg));
   }
@@ -562,13 +566,13 @@
     100% { transform: scale(1); }
   }
   .cal-navbtn svg { width: 0.75rem; height: 0.75rem; }
-  .cal-wd { display: grid; grid-template-columns: repeat(7, 1fr); font-size: 0.8125rem; line-height: 1.4; color: var(--muted); text-align: center; }   /* 2026-10-11 用户「一二三四五六日字体改大一点」：0.6875(11px)→0.8125(13px)。仍低于日号 14px 保层级；台架 4/5/6 行月份不裁切 */
+  .cal-wd { display: grid; grid-template-columns: repeat(7, 1fr); font-size: 0.75rem; line-height: 1.4; color: var(--muted); text-align: center; }   /* 0.8125(13px)→0.75rem(12) §6，2026-12-10 */   /* 2026-10-11 用户「一二三四五六日字体改大一点」：0.6875(11px)→0.8125(13px)。仍低于日号 14px 保层级；台架 4/5/6 行月份不裁切 */
   .cal-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(7, 1fr); grid-auto-rows: 1fr; align-items: center; }
   .cal-d {
     display: grid; place-items: center;
     font-family: var(--font-mono); font-variant-numeric: tabular-nums;
     /* 2026-10-10 用户「日的数字太小」：11.25 → 14px；line-height 1.25 收行盒（6 行月份不挤） */
-    font-size: 0.875rem; line-height: 1.25; color: var(--fg);
+    font-size: 0.75rem; line-height: 1.25; color: var(--fg);   /* 日号 0.875(14px)→0.75rem(12) §6，2026-12-10 */
   }
   .cal-d.other { opacity: 0.32; }
   .cal-d i { font-style: normal; width: 1.375rem; height: 1.375rem; border-radius: 0.4375rem; display: grid; place-items: center; }
@@ -581,7 +585,7 @@
   /* 层序：z-index:-1 让块落在 .cal-body（自身 z-index:2 → 独立层叠上下文）的内容之下、
      卡片白纱之上 —— 块要「垫在数字下面」而不是盖住数字。 */
   .cal-chip-svg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; z-index: -1; pointer-events: none; }
-  .cal-d.today i { color: var(--on-accent); font-weight: 600; }   /* 背景交给 .cal-chip-svg（2026-10-10 用户「还是用之前的颜色」：原强调色） */
+  .cal-d.today i { color: var(--on-accent); font-weight: 400; }   /* 600→400 §6 日历全 400，2026-12-10 */   /* 背景交给 .cal-chip-svg（2026-10-10 用户「还是用之前的颜色」：原强调色） */
   .card-cal button { pointer-events: auto; cursor: pointer; }
 
   /* ─── 待办卡（OD 卡片稿 卡 9：240×120 · 勾选在卡内 / 编辑在参数面板） ───
@@ -609,9 +613,9 @@
   .td-row.done .td-ck svg path { stroke-dashoffset: 0; }
   /* 只有「勾上」弹一下：取消勾选是撤回动作，弹一下像奖励 */
   @keyframes ckPop { 0% { transform: scale(.9); } 55% { transform: scale(1.04); } 100% { transform: scale(1); } }
-  .td-t { flex: 1; min-width: 0; font-size: 0.9375rem; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: color var(--dur-normal) var(--ease-snap); }
+  .td-t { flex: 1; min-width: 0; font-size: 1rem; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: color var(--dur-normal) var(--ease-snap); }   /* 15px→1rem(16) §6 正文档，2026-12-10 */
   .td-row.done .td-t { color: var(--muted); text-decoration: line-through; }
-  .td-more { height: 1.3125rem; display: flex; align-items: center; padding-left: 1.625rem;   /* = 圆 18 + gap 8，与上行文字左缘对齐 */ font-size: 0.8125rem; color: var(--muted); }
+  .td-more { height: 1.3125rem; display: flex; align-items: center; padding-left: 1.625rem;   /* = 圆 18 + gap 8，与上行文字左缘对齐 */ font-size: 0.75rem; color: var(--muted); }   /* 余项 0.8125(13px)→0.75rem(12) §6，2026-12-10 */
   .td-empty-l { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.125rem; }
   .td-empty-l span { font-size: 0.6875rem; opacity: 0.85; }
   .card-todo .td-row { pointer-events: auto; cursor: pointer; }

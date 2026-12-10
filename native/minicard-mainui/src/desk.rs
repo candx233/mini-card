@@ -1,7 +1,7 @@
 //! 桌面卡片页（P1 第一屏）。
 //!
 //! 几何取自 `docs/verify/mainui/rects-0.1.5.json`（992×670 客户区）：
-//! rail 64、左栏 x=84 / 右栏 x=504、deck 400×526、标题 18/600、副标题 14.5/500。
+//! rail 64、左栏 x=84 / 右栏 x=504、deck 400×526、页标题 24/32/400、副标题 14/20/400（Hint 档，docs/typography-system.md）。
 //! 真实卡片预览复用 `minicard_cards::perf::paint_body`（P0 已验证），1.4×。
 //!
 //! 这个模块只画一帧，不 `g.begin()/end()`；命中表由 `HitTable` 带出。

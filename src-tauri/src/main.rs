@@ -16,8 +16,9 @@ pub use minicard_core::{config, data};
 /// `%APPDATA%\mini-card\native\<版本>\`。这样 0.1.1 的旧更新器只换主 exe 也不会
 /// 出现「没有绘制进程、九张卡全没」；debug 构建拿到空常量，走开发态路径。
 ///
-/// 2026-12-05：设置页只用雅黑真实存在的 400/700 两档，不再请求 500/600，
+/// 2026-12-10：主窗只用 400（docs/typography-system.md v3），不请求 500/600/700，
 /// 也不内嵌 MiSans；同一角色（正文/说明）始终是同一个字面，层级靠字号和颜色。
+/// 卡片侧同口径 §6，唯一字重例外是时钟大数字 72/600。
 mod native_embed {
     include!(concat!(env!("OUT_DIR"), "/native/assets.rs"));
 

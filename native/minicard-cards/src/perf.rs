@@ -5,7 +5,7 @@
 //!   .perf-rows { flex:1; justify-content:center } → rows_top / rows_h（等分 3 行，行内居中）
 //!   .perf-rows:not(.dim){ padding-bottom:.2rem } → rows_pb（光学补偿，旧值一律重标）
 //!   .perf-row { gap:.25rem; justify-content:center } → gap
-//!   .perf-rows .lab/.pct { font-size:1.3125rem; line-height:1.15 }
+//!   .perf-rows .lab/.pct { font-size:1.25rem; line-height:1.15 }（§6 收档 21→20，2026-12-10 与 web 同步）
 //!   .perf-rows .bar { height:.9375rem; border-radius:999px }
 //!   .bar 底 = fg 25% / 填充 = fg 90%（SVG 药丸，亚像素连续）
 //!   .card { border-radius:1rem }（文字无阴影 —— 2026-11-13 起全部去掉）
