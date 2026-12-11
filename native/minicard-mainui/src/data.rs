@@ -389,6 +389,14 @@ impl PreviewData {
         self.all_cards.iter().find(|c| c.enabled && &c.kind == kind)
     }
 
+    /// 任意状态（含仅存在于 config、当前没显示在桌面）的第一张同类型卡。
+    ///
+    /// 卡片库预览要用它：一张卡被「移除」（enabled=false）后仍然保留 config 里的
+    /// 位置/待办等内容，预览应继续用真实数据，而不是退回 `synthetic()` 的假数据。
+    pub fn first_of_kind(&self, kind: &CardKind) -> Option<&CardView> {
+        self.all_cards.iter().find(|c| &c.kind == kind)
+    }
+
     /// 仅用于 ui-spike / 视觉回归：九种卡 + 一组可信的示例快照。
     /// 正式主界面永远走 `build()` 的真实数据，不读这个。
     pub fn demo() -> Self {

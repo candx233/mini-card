@@ -1013,34 +1013,52 @@ impl NativeMain {
         }
     }
 
+    /// 卡片库的「添加 / 移除」：**只切是否显示在桌面，不删 config 记录**。
+    ///
+    /// 2026-12-10 用户反馈：关掉的卡（enabled=false）在卡片库里仍显示「移除」，
+    /// 而且点「添加」也不该把同一张卡再塞一份。现在语义与桌面卡片页的
+    /// 「显示在桌面」开关一致；位置、尺寸、待办内容都保留，重新添加即原样回来。
     fn toggle_kind(&mut self, kind: &CardKind) {
         let mut cfg = Config::load();
-        let had = cfg.cards.iter().any(|c| &c.kind == kind);
-        if had {
-            cfg.cards.retain(|c| &c.kind != kind);
-        } else {
-            let n = cfg.cards.len() as f32;
-            let slug = format!("{kind:?}").to_lowercase();
-            let id = format!(
-                "{slug}-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            );
-            let c = CardInstance {
-                id,
-                kind: kind.clone(),
-                enabled: true,
-                size: kind.default_size(),
-                pos: [80.0 + n * 26.0, 80.0 + n * 26.0],
-                refresh_ms: default_refresh(kind),
-                pinned: false,
-                show_gpu: true,
-                warn90: true,
-                todo: Vec::new(),
-            };
-            cfg.cards.push(c);
+        // 先找已启用的同类型卡（移除它）；否则找任意一条（重新启用）；都没有才新建。
+        let existing = cfg
+            .cards
+            .iter()
+            .position(|c| &c.kind == kind && c.enabled)
+            .or_else(|| cfg.cards.iter().position(|c| &c.kind == kind));
+        match existing {
+            Some(i) => {
+                cfg.cards[i].enabled = !cfg.cards[i].enabled;
+                log(&format!(
+                    "card {:?} enabled={} (card library)",
+                    kind, cfg.cards[i].enabled
+                ));
+            }
+            None => {
+                let n = cfg.cards.len() as f32;
+                let slug = format!("{kind:?}").to_lowercase();
+                let id = format!(
+                    "{slug}-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                );
+                let c = CardInstance {
+                    id,
+                    kind: kind.clone(),
+                    enabled: true,
+                    size: kind.default_size(),
+                    pos: [80.0 + n * 26.0, 80.0 + n * 26.0],
+                    refresh_ms: default_refresh(kind),
+                    pinned: false,
+                    show_gpu: true,
+                    warn90: true,
+                    todo: Vec::new(),
+                };
+                cfg.cards.push(c);
+                log(&format!("card {:?} added (card library)", kind));
+            }
         }
         match cfg.save() {
             Ok(()) => {

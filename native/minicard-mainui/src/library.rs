@@ -150,7 +150,7 @@ pub fn paint_content(
     text(
         g,
         te,
-        &format!("九种桌面卡片 · 已添加 {enabled_count} 张"),
+        &format!("九种桌面卡片 · {enabled_count} 张在桌面"),
         theme::FS_HINT,
         theme::LH_HINT,
         400,
@@ -240,7 +240,7 @@ pub fn paint_content(
             break;
         }
         let y = ROWS[row];
-        let exists = data.all_cards.iter().any(|c| &c.kind == kind);
+        let exists = data.any_enabled(kind);
         let tile_id = ID_TILE0 + kind_index(kind) as u32;
         let hovered = st.hover == Some(tile_id);
         let tile_pressed = st.pressed == Some(tile_id);
@@ -300,7 +300,7 @@ pub fn paint_content(
         }
 
         let meta = data
-            .first_enabled(kind)
+            .first_of_kind(kind)
             .cloned()
             .unwrap_or_else(|| synthetic(kind));
         let (cx, cy, cw, ch, scale) = preview::fit(&meta, x, y, tw, PREV_H, 1.0);
@@ -361,7 +361,9 @@ pub fn paint_content(
             MUTED,
         )?;
 
-        // 已添加/添加：同一命中，外壳按当前状态切换
+        // 已添加/添加：同一命中，外壳按当前状态切换。
+        // 「移除」= 这张卡现在显示在桌面上（config 里 enabled=true）；只是 config 里有
+        // 一条 enabled=false 的记录不算 —— 用户 2026-12-10 反馈：关掉的卡还显示「移除」。
         let bx = x + tw - 60.0;
         let by = y + 129.2;
         let btn_id = ID_REMOVE0 + kind_index(kind) as u32;

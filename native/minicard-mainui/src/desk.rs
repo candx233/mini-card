@@ -461,6 +461,22 @@ pub(crate) fn segmented(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 胶囊 chip 的统一宽度与行内步长。
+///
+/// 2026-12-10 用户反馈「有些胶囊太长了」：第二行 4 颗原来按 118.75 的步长横向拉宽到
+/// 111.8（仿 WebView 的 flex-grow），比第一行 88 宽一截。现在两行统一 88×30、步长 95，
+/// 文字按「圆点 + 字」整组在胶囊里居中（见 [`chip`]）。
+const CHIP_W: f32 = 88.0;
+const CHIP_STEP: f32 = 95.0;
+
+/// 「圆点 + 标签」整组在胶囊里的起始 x：组宽已知时整组居中，但左右至少留 10px。
+///
+/// 2 字标签（音乐/天气/日历/待办）组宽约 40，会落在 x+24；4 字标签（性能监控…）
+/// 组宽约 68，正好 x+10。两种都视觉居中（2026-12-10 用户：胶囊里的字没居中）。
+fn chip_group_x(x: f32, w: f32, group: f32) -> f32 {
+    (x + (w - group) * 0.5).max(x + 10.0)
+}
+
 fn chip(
     g: &Gfx,
     te: &TextEngine,
@@ -492,8 +508,17 @@ fn chip(
         },
         1.0,
     )?;
-    // 0.1.5 的 chip 左侧有一个小圆点（强调色）
-    fill(g, x + 10.0, y + h * 0.5 - 3.0, 6.0, 6.0, 3.0, accent)?;
+    // 0.1.5 的 chip 左侧有一个小圆点（强调色）。文字不再固定从 x+18 左对齐：
+    // 「音乐」这类 2 字标签会右边空一大截（用户 2026-12-10：字没有居中）。
+    // 圆点和文字作为一个整体在胶囊里水平居中。
+    let mut spec = TextSpec::new(label, theme::FS_BODY, theme::LH_BODY);
+    spec.weight = 400;
+    let (tw, _) = te.measure(&spec, w - 20.0);
+    let dot = 6.0;
+    let gap = 6.0;
+    let group = dot + gap + tw;
+    let sx = chip_group_x(x, w, group);
+    fill(g, sx, y + h * 0.5 - dot * 0.5, dot, dot, dot * 0.5, accent)?;
     text(
         g,
         te,
@@ -501,9 +526,9 @@ fn chip(
         theme::FS_BODY,
         theme::LH_BODY,
         400,
-        x + 18.0,
-        y + 5.0,
-        w - 20.0,
+        sx + dot + gap,
+        y + (h - theme::LH_BODY) * 0.5,
+        tw + 1.0,
         theme::LH_BODY,
         if on { theme::accent_ink(accent) } else { MUTED },
     )?;
@@ -1099,10 +1124,11 @@ pub fn paint_body(
     )?;
 
     // 右侧：chips（两行，按真实启用卡；超过 9 张只显示前 9）
+    // 两行都用同一个 88 宽、95 步长（见 CHIP_W / CHIP_STEP）；第二行不再拉宽。
     let chips: Vec<&crate::data::CardView> = data.cards.iter().take(9).collect();
     let first_n = chips.len().min(5);
     for i in 0..first_n {
-        let x = chip_start + i as f32 * 95.0;
+        let x = chip_start + i as f32 * CHIP_STEP;
         let c = chips[i];
         chip(
             g,
@@ -1111,7 +1137,7 @@ pub fn paint_body(
             ID_CHIP0 + i as u32,
             x,
             130.0,
-            88.0,
+            CHIP_W,
             30.0,
             &c.title,
             i == data.selected,
@@ -1119,14 +1145,14 @@ pub fn paint_body(
         )?;
         hits.push(Hit {
             id: ID_CHIP0 + i as u32,
-            rect: r(x, 130.0, 88.0, 30.0),
+            rect: r(x, 130.0, CHIP_W, 30.0),
             clip: None,
             z: 20 + i as u32,
         });
     }
     for i in first_n..chips.len() {
         let j = i - first_n;
-        let x = chip_start + j as f32 * 118.75;
+        let x = chip_start + j as f32 * CHIP_STEP;
         let c = chips[i];
         chip(
             g,
@@ -1135,7 +1161,7 @@ pub fn paint_body(
             ID_CHIP0 + i as u32,
             x,
             166.0,
-            111.8,
+            CHIP_W,
             30.0,
             &c.title,
             i == data.selected,
@@ -1143,7 +1169,7 @@ pub fn paint_body(
         )?;
         hits.push(Hit {
             id: ID_CHIP0 + i as u32,
-            rect: r(x, 166.0, 111.8, 30.0),
+            rect: r(x, 166.0, CHIP_W, 30.0),
             clip: None,
             z: 30 + j as u32,
         });
@@ -1535,5 +1561,22 @@ mod tests {
                 "格中心没有对齐：x={x} w={w}"
             );
         }
+    }
+
+    /// 胶囊里的「圆点 + 字」整组居中：左留白 == 右留白（2/3/4 字标签都成立）。
+    #[test]
+    fn chip_group_is_centered_in_pill() {
+        let x = 506.0;
+        let w = CHIP_W;
+        for group in [40.0, 54.0, 68.0] {
+            let sx = chip_group_x(x, w, group);
+            let left = sx - x;
+            let right = x + w - (sx + group);
+            assert!((left - right).abs() < 1e-5, "group={group} left={left} right={right}");
+        }
+        // 组太宽时至少留 10px，不贴左缘。
+        assert!((chip_group_x(x, w, 80.0) - (x + 10.0)).abs() < 1e-6);
+        // 两行同一宽度、同一步长，第二行不再被拉宽。
+        assert!(CHIP_W < CHIP_STEP);
     }
 }
