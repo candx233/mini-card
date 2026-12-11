@@ -9,12 +9,10 @@ use std::time::Instant;
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE;
-use windows_numerics::Vector2;
 
 use minicard_draw::layout::TextSpec;
-use minicard_draw::paint::{push_clip, set_color};
-use minicard_draw::text::{Mode, TextEngine};
+use minicard_draw::paint::push_clip;
+use minicard_draw::text::{draw_text, Mode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
 /// 滚动时长（与 CSS 的 `--dur-roll` 一致）
@@ -118,17 +116,9 @@ pub fn draw_digit(
         let ch = cell_char(c);
         let mut s = spec.clone();
         s.s = ch.to_string();
-        let lay = te.layout_spec(&s, w.max(1.0), cell_h + 8.0, Mode::Clip)?;
         let yy = y + (c as f32 - idx) * cell_h;
-        set_color(g, color)?;
-        unsafe {
-            g.d2d.DrawTextLayout(
-                Vector2 { X: x, Y: yy },
-                &lay,
-                &g.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-        }
+        // 统一文字入口：v4 五段式栅格（布局宽高与旧 DrawTextLayout 逐项一致，几何不动）
+        draw_text(g, &s, x, yy, w.max(1.0), cell_h + 8.0, Mode::Clip, color, te)?;
     }
     minicard_draw::paint::pop_clip(g);
     Ok(())

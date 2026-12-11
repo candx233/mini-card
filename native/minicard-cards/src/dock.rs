@@ -15,7 +15,7 @@ use minicard_draw::color::{oklch, Palette};
 use minicard_draw::layout::{Rect, TextSpec};
 use minicard_draw::paint::{fill_path, fill_round, set_color, stroke_path, stroke_round};
 use minicard_draw::path::Path;
-use minicard_draw::text::{Mode, TextEngine};
+use minicard_draw::text::{draw_text, Mode, TextEngine};
 use minicard_shell::gfx::Gfx;
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
@@ -438,7 +438,7 @@ fn first_char(name: &str) -> char {
 /// 尺寸/位置/圆角都由调用方按「真图标那一格」算好传进来，所以视觉效果与真图标完全重合。
 ///
 /// # Safety
-/// 只能在 `paint` 的 `unsafe` 块里调用（内部直接用 `g.d2d`）。
+/// 只能在 `paint` 的 `unsafe` 块里调用（历史原因：绘制入口都从那里进）。
 #[allow(clippy::too_many_arguments)]
 unsafe fn fallback_tile(
     g: &Gfx,
@@ -480,20 +480,19 @@ unsafe fn fallback_tile(
         tabular: false,
         spacing_em: 0.0,
     };
-    // 布局盒宽 = 方块边长：居中后单字正好落在方块中轴；高 = 一行行高，按中心对齐
-    let lay = te.layout_spec(&spec, s, lh, Mode::Clip)?;
-    // 色块是中深饱和色（oklch L ≤ 0.62），压白字在两套主题下都够对比
-    set_color(g, oklch(0.985, 0.0, 0.0, 0.95))?;
-    g.d2d.DrawTextLayout(
-        windows_numerics::Vector2 {
-            X: r.x,
-            Y: cy - lh / 2.0,
-        },
-        &lay,
-        &g.brush,
-        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-    );
-    Ok(())
+    // 布局盒宽 = 方块边长：居中后单字正好落在方块中轴；高 = 一行行高，按中心对齐。
+    // 统一文字入口 = v4 五段式栅格。色块是中深饱和色（oklch L ≤ 0.62），压白字两套主题都够对比
+    draw_text(
+        g,
+        &spec,
+        r.x,
+        cy - lh / 2.0,
+        s,
+        lh,
+        Mode::Clip,
+        oklch(0.985, 0.0, 0.0, 0.95),
+        te,
+    )
 }
 
 fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
@@ -528,17 +527,8 @@ fn text_line(
         tabular: false,
         spacing_em: 0.0,
     };
-    let lay = te.layout_spec(&spec, max_w, line_h, Mode::Clip)?;
-    set_color(g, color)?;
-    unsafe {
-        g.d2d.DrawTextLayout(
-            windows_numerics::Vector2 { X: x, Y: y },
-            &lay,
-            &g.brush,
-            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-        );
-    }
-    Ok(())
+    // 统一文字入口 = v4 五段式栅格（宽高与旧 DrawTextLayout 逐项一致）
+    draw_text(g, &spec, x, y, max_w, line_h, Mode::Clip, color, te)
 }
 
 /// 未读角标：强调色药丸 + 反色数字（>9 显示 9+）。`(cx, cy)` = 药丸中心。
@@ -590,19 +580,20 @@ fn count_badge(
     }
     set_color(g, pal.accent)?;
     fill_round(g, r, h / 2.0)?;
-    // 数字居中：按最终药丸宽再排一次（左右各留 2px 防贴边）
+    // 数字居中：按最终药丸宽再排一次（左右各留 2px 防贴边）；统一文字入口 = v4 五段式栅格
     let mut centered = spec.clone();
     centered.align = 2;
-    let lay = te.layout_spec(&centered, w - 4.0, 13.0, Mode::Clip)?;
-    set_color(g, pal.on_accent)?;
-    unsafe {
-        g.d2d.DrawTextLayout(
-            windows_numerics::Vector2 { X: r.left + 2.0, Y: cy - 6.5 },
-            &lay,
-            &g.brush,
-            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-        );
-    }
+    draw_text(
+        g,
+        &centered,
+        r.left + 2.0,
+        cy - 6.5,
+        w - 4.0,
+        13.0,
+        Mode::Clip,
+        pal.on_accent,
+        te,
+    )?;
     if pop {
         g.reset_transform();
     }
@@ -822,19 +813,19 @@ pub fn paint(
                 spacing_em: 0.0,
             };
             let inner = (bar.right - bar.left - 24.0).max(20.0);
-            let lay = te.layout_spec(&spec, inner, 20.0, Mode::Clip)?;
-            // 提示字比正文淡：`fg 55%`，压在玻璃上不抢眼
-            set_color(g, D2D1_COLOR_F { a: 0.55, ..pal.fg })?;
-            g.d2d.DrawTextLayout(
-                windows_numerics::Vector2 {
-                    X: bar.left + 12.0,
-                    // 条高 = size + 16，文案按 20 行高在条内垂直居中
-                    Y: bar.top + (t.bar_h - 20.0) / 2.0,
-                },
-                &lay,
-                &g.brush,
-                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
+            // 提示字比正文淡：`fg 55%`，压在玻璃上不抢眼；统一文字入口 = v4 五段式栅格
+            draw_text(
+                g,
+                &spec,
+                bar.left + 12.0,
+                // 条高 = size + 16，文案按 20 行高在条内垂直居中
+                bar.top + (t.bar_h - 20.0) / 2.0,
+                inner,
+                20.0,
+                Mode::Clip,
+                D2D1_COLOR_F { a: 0.55, ..pal.fg },
+                te,
+            )?;
         }
 
         // 图标（含首字母兜底）
@@ -1051,23 +1042,22 @@ pub fn paint(
                     },
                 )?;
                 stroke_round(g, r, 8.0, 1.0)?;
-                set_color(
+                // 文本在气泡内居中（左右各 9 = padding 8 + 描边 1）
+                // 布局盒仍是 20 高（先量宽再贴左内边距画）；统一文字入口 = v4 五段式栅格
+                draw_text(
                     g,
+                    &spec,
+                    r.left + 9.0,
+                    r.top + (24.0 - 18.0) / 2.0,
+                    max_w,
+                    20.0,
+                    Mode::Clip,
                     windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
                         a: b.alpha,
                         ..pal.bubble_fg
                     },
+                    te,
                 )?;
-                // 文本在气泡内居中（左右各 9 = padding 8 + 描边 1）
-                g.d2d.DrawTextLayout(
-                    windows_numerics::Vector2 {
-                        X: r.left + 9.0,
-                        Y: r.top + (24.0 - 18.0) / 2.0,
-                    },
-                    &lay,
-                    &g.brush,
-                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
             }
         }
 

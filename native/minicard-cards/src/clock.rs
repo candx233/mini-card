@@ -12,15 +12,12 @@ use std::time::Instant;
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
-};
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
 
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, TextSpec};
 use minicard_draw::paint::{fill_round, set_color, stroke_round};
-use minicard_draw::text::{Mode, TextEngine};
+use minicard_draw::text::{draw_text, Mode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
 use crate::roll::{cell, draw_digit, Roll};
@@ -356,19 +353,18 @@ fn paint_tree(
     } else if let Some(spec) = p.text() {
         // 冒号属于 .clock-time（--fg），不是日期/农历的 --muted
         let color = if p.id == 3900 { pal.fg } else { pal.muted };
-        let lay = te.layout_spec(spec, p.rect.w, spec.line_h + 8.0, Mode::Clip)?;
-        set_color(g, color)?;
-        unsafe {
-            g.d2d.DrawTextLayout(
-                Vector2 {
-                    X: p.rect.x,
-                    Y: p.rect.y,
-                },
-                &lay,
-                &g.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-        }
+        // 统一文字入口：v4 五段式栅格（布局宽高与旧 DrawTextLayout 逐项一致，几何不动）
+        draw_text(
+            g,
+            spec,
+            p.rect.x,
+            p.rect.y,
+            p.rect.w,
+            spec.line_h + 8.0,
+            Mode::Clip,
+            color,
+            te,
+        )?;
     }
     for c in &p.children {
         paint_tree(g, te, pal, t, clock, c, now)?;

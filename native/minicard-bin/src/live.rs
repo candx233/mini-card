@@ -14,11 +14,8 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
-};
+use windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows_numerics::Vector2;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::Graphics::Gdi::HBRUSH;
@@ -33,8 +30,9 @@ use minicard_core::data::{self, SharedSnap};
 use minicard_core::notify::{NotifyService, NotifySnapshot};
 use minicard_core::{media, weather as wx};
 use minicard_draw::color::Palette;
+use minicard_draw::layout::TextSpec;
 use minicard_draw::paint::{fill_round, set_color, stroke_round};
-use minicard_draw::text::TextEngine;
+use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
 use crate::display::{advance_deadline, DisplayTiming};
@@ -812,15 +810,29 @@ fn paint_status(
         let box_w = (w - 2.0 * t.pad_lr).max(0.0);
         let box_h = (h - 2.0 * t.pad_tb).max(0.0);
         let y = t.pad_tb + (box_h - t.line_h).max(0.0) / 2.0;
-        let fmt = te.format_cached(t.fs, t.line_h, 2)?; // 2 = 居中
-        let lay = te.layout_cached(2, &fmt, text, box_w, t.line_h + 8.0, false)?;
-        set_color(g, pal.muted)?;
-        g.d2d.DrawTextLayout(
-            Vector2 { X: t.pad_lr, Y: y },
-            &lay,
-            &g.brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-        );
+        // 统一文字入口 = v4 五段式栅格（空态/异常态也是卡片表面，不能留在旧 D2D 灰阶路径）。
+        // 宽高/对齐沿用旧布局：盒宽 = 卡宽扣左右内边距，高 = 行高 + 8，居中。
+        let spec = TextSpec {
+            s: text.to_string(),
+            size: t.fs,
+            line_h: t.line_h,
+            weight: 400,
+            wrap: false,
+            align: 2,
+            tabular: false,
+            spacing_em: 0.0,
+        };
+        draw_text(
+            g,
+            &spec,
+            t.pad_lr,
+            y,
+            box_w,
+            t.line_h + 8.0,
+            TextMode::Clip,
+            pal.muted,
+            te,
+        )?;
 
         g.pop_clip();
         g.end()?;

@@ -5,16 +5,13 @@
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
-};
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
 
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, TextSpec};
 use minicard_draw::paint::{fill_round, set_color, stroke_path, stroke_round};
 use minicard_draw::path::Path;
-use minicard_draw::text::{Mode as TextMode, TextEngine};
+use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
 #[derive(Clone, Debug)]
@@ -617,6 +614,10 @@ fn draw_header_text(
 
 /// 卡片文字的统一绘制（布局 + 一次正文），`x/y` 是**行盒左上角**。
 /// 返回值之外不改任何状态：调用方负责颜色/透明度层。
+///
+/// 2026-12-11 起走**统一的 v4 文字入口**（`draw_text`），与其余卡/Dock/主界面同一条
+/// 覆盖率/混合/量化管线；原先给 D2D 纯覆盖率补 stem darkening 的两份低透明度偏移副本
+/// （`embolden`）是针对旧栅格的补丁，新管线自己带 Skia gamma 混合，不再需要。
 #[allow(clippy::too_many_arguments)]
 fn draw_card_text(
     g: &Gfx,
@@ -627,38 +628,17 @@ fn draw_card_text(
     w: f32,
     color: D2D1_COLOR_F,
 ) -> Result<()> {
-    let lay = te.layout_spec(spec, w, spec.line_h + 6.0, TextMode::Clip)?;
-    set_color(g, color)?;
-    unsafe {
-        g.d2d.DrawTextLayout(
-            Vector2 {
-                X: x + g.text_dx,
-                Y: y + g.text_dy,
-            },
-            &lay,
-            &g.brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-        );
-        // 笔画加粗实验：Chromium 的 AA 会做 stem darkening（同一覆盖率下更暗），
-        // D2D 是纯覆盖率。用两个亚像素偏移的低透明度副本把边缘补厚。
-        let (off, a) = (g.embolden_off, g.embolden_a);
-        if off > 0.0 && a > 0.0 {
-            for (ox, oy) in [(-off, 0.0), (off, 0.0)] {
-                set_color(g, D2D1_COLOR_F { a, ..color })?;
-                g.d2d.DrawTextLayout(
-                    Vector2 {
-                        X: x + g.text_dx + ox,
-                        Y: y + g.text_dy + oy,
-                    },
-                    &lay,
-                    &g.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
-            }
-            set_color(g, color)?;
-        }
-    }
-    Ok(())
+    draw_text(
+        g,
+        spec,
+        x + g.text_dx,
+        y + g.text_dy,
+        w,
+        spec.line_h + 6.0,
+        TextMode::Clip,
+        color,
+        te,
+    )
 }
 
 fn text_node(s: &str, size: f32, lh: f32, weight: u16) -> Node {

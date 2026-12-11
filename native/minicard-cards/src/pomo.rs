@@ -18,10 +18,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
-};
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
 
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, TextSpec};
@@ -29,7 +26,7 @@ use minicard_draw::paint::{
     fill_path, fill_progress_pill, fill_round, set_color, stroke_path, stroke_round,
 };
 use minicard_draw::path::Path;
-use minicard_draw::text::{Mode as TextMode, TextEngine};
+use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
 use crate::roll::{cell, draw_digit, Roll, ROLL_MS};
@@ -693,7 +690,6 @@ fn paint_tree(
             6002 => pal.muted,
             _ => pal.fg,
         };
-        let lay = te.layout_spec(spec, pl.rect.w, spec.line_h + 8.0, TextMode::Clip)?;
         let id = pl.id;
         // 文字在自己的盒里居中（模拟 text-align:center）
         let tw = te.measure(spec, 0.0).0;
@@ -709,26 +705,23 @@ fn paint_tree(
         } else {
             0.0
         };
-        // 阶段文字 / − +：只画正文（不再叠模糊影子）
-        set_color(
+        // 阶段文字 / − +：只画正文（不再叠模糊影子）；统一文字入口 = v4 五段式栅格
+        let color = if id == 6200 + 1 || id == 6200 + 2 || id == 6200 || id == 6200 + 3 {
+            pal.fg
+        } else {
+            color
+        };
+        draw_text(
             g,
-            if id == 6200 + 1 || id == 6200 + 2 || id == 6200 || id == 6200 + 3 {
-                pal.fg
-            } else {
-                color
-            },
+            spec,
+            pl.rect.x + dx,
+            pl.rect.y + dy,
+            pl.rect.w,
+            spec.line_h + 8.0,
+            TextMode::Clip,
+            color,
+            te,
         )?;
-        unsafe {
-            g.d2d.DrawTextLayout(
-                Vector2 {
-                    X: pl.rect.x + dx,
-                    Y: pl.rect.y + dy,
-                },
-                &lay,
-                &g.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-        }
     }
     for c in &pl.children {
         paint_tree(g, te, pal, t, p, c, mode, now, fill_pct)?;

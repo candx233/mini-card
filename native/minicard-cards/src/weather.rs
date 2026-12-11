@@ -6,16 +6,13 @@
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
-};
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
 
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, TextSpec};
 use minicard_draw::paint::{fill_rect, fill_round, set_color, stroke_path, stroke_round};
 use minicard_draw::path::Path;
-use minicard_draw::text::{Mode as TextMode, TextEngine};
+use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
 /// 文字基线的整像素落位：Chrome 把基线**向下取整**、D2D/DWrite 是四舍五入 —— 基线小数部分
@@ -567,25 +564,24 @@ fn paint_tree(
             8130..=8139 => pal.fg,
             _ => pal.muted,
         };
-        let lay = te.layout_spec(spec, pl.rect.w, spec.line_h + 8.0, TextMode::Clip)?;
         // 基线整像素落位：Chrome 按 floor、D2D 按 round，基线小数 ≥0.5 的行自绘会低 1px。
         // 实测（320×240 参考图逐带最佳位移）：套上校正后三日温度/大温度/图标全部 dy=0
         // （三日温度 20.39 → 4.92），城市那行反而高 1px（16.20 ← 5.72），
         // 三日日期与底行仍是低 1px（DWrite 对 CJK 字形另有 hint 相位，统一公式盖不住）。
         // 净效果 p95 22 → 19 / 平均 4.41 → 3.81，故保留。
         let ty = snap_text_y(te, spec, pl.rect.y);
-        set_color(g, color)?;
-        unsafe {
-            g.d2d.DrawTextLayout(
-                Vector2 {
-                    X: pl.rect.x,
-                    Y: ty,
-                },
-                &lay,
-                &g.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-        }
+        // 统一文字入口：v4 五段式栅格（布局宽高与旧 DrawTextLayout 逐项一致，几何不动）
+        draw_text(
+            g,
+            spec,
+            pl.rect.x,
+            ty,
+            pl.rect.w,
+            spec.line_h + 8.0,
+            TextMode::Clip,
+            color,
+            te,
+        )?;
     }
     for c in &pl.children {
         paint_tree(g, te, pal, t, w, c)?;

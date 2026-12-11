@@ -8,15 +8,12 @@
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
-};
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
 
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, Rect, TextSpec};
 use minicard_draw::paint::{fill_progress_pill, fill_round, set_color, stroke_round};
-use minicard_draw::text::{Mode as TextMode, TextEngine};
+use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
 pub struct Disk {
@@ -375,9 +372,6 @@ fn paint_tree(
         } else {
             (p.rect.x, box_w)
         };
-        // 用 spec 建布局：缓存键含字重（`layout_cached`/`format_cached` 的口径是固定 400，
-        // 而 `.pct` 在告警态是 600 —— 走那条路会把两种字面的布局混用）
-        let lay = te.layout_spec(spec, w, parent.h.max(spec.line_h) + 8.0, TextMode::Clip)?;
         // 所有文字都只画一遍正文：不再有阴影/模糊副本
         let ty = if (2000..2500).contains(&p.id) {
             // 徽标字母是 grid `place-items:center` 居中的（基线相位与普通行盒不同，实测
@@ -395,24 +389,25 @@ fn paint_tree(
         } else {
             false
         };
-        set_color(
+        let color = if is_badge {
+            pal.muted
+        } else if warn {
+            pal.warn
+        } else {
+            pal.fg
+        };
+        // 统一文字入口：v4 五段式栅格（布局宽高与旧 DrawTextLayout 逐项一致，几何不动）
+        draw_text(
             g,
-            if is_badge {
-                pal.muted
-            } else if warn {
-                pal.warn
-            } else {
-                pal.fg
-            },
+            spec,
+            x,
+            ty,
+            w,
+            parent.h.max(spec.line_h) + 8.0,
+            TextMode::Clip,
+            color,
+            te,
         )?;
-        unsafe {
-            g.d2d.DrawTextLayout(
-                Vector2 { X: x, Y: ty },
-                &lay,
-                &g.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-        }
     } else if (1000..2000).contains(&p.id) {
         let i = (p.id - 1000) as usize;
         let d = match disks.get(i) {

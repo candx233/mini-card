@@ -13,10 +13,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
-};
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
 
 use minicard_draw::color::Palette;
 use minicard_draw::gradient;
@@ -25,7 +22,7 @@ use minicard_draw::paint::{
     fill_progress_pill, fill_round, pop_clip, push_clip, set_color, stroke_path, stroke_round,
 };
 use minicard_draw::path::Path;
-use minicard_draw::text::{Mode as TextMode, TextEngine};
+use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
 #[derive(Clone, Debug)]
@@ -934,13 +931,6 @@ fn paint_tree(
                 let now = Instant::now();
                 let off = marquee_for(slot, &spec.s, now).offset(dist, now);
                 MQ_ACTIVE.with(|c| c.set(true));
-                // 布局按自然宽建，否则裁剪模式下会被 Ellipsis 截成「…」
-                let lay = te.layout_spec(
-                    spec,
-                    natural.ceil() + 2.0,
-                    spec.line_h + 6.0,
-                    TextMode::Clip,
-                )?;
                 // 纵向裁剪盒 = 元素盒（CSS `overflow:hidden`），横向随位移露字
                 push_clip(
                     g,
@@ -951,18 +941,18 @@ fn paint_tree(
                         bottom: pl.rect.y + spec.line_h,
                     },
                 );
-                set_color(g, color)?;
-                unsafe {
-                    g.d2d.DrawTextLayout(
-                        Vector2 {
-                            X: pl.rect.x - off,
-                            Y: pl.rect.y,
-                        },
-                        &lay,
-                        &g.brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    );
-                }
+                // 布局按自然宽建（否则会被 Ellipsis 截成「…」）；统一文字入口 = v4 五段式栅格
+                draw_text(
+                    g,
+                    spec,
+                    pl.rect.x - off,
+                    pl.rect.y,
+                    natural.ceil() + 2.0,
+                    spec.line_h + 6.0,
+                    TextMode::Clip,
+                    color,
+                    te,
+                )?;
                 pop_clip(g);
                 marquee_drawn = true;
             }
@@ -973,19 +963,18 @@ fn paint_tree(
             } else {
                 TextMode::Clip
             };
-            let lay = te.layout_spec(spec, pl.rect.w, spec.line_h + 6.0, mode)?;
-            set_color(g, color)?;
-            unsafe {
-                g.d2d.DrawTextLayout(
-                    Vector2 {
-                        X: pl.rect.x,
-                        Y: pl.rect.y,
-                    },
-                    &lay,
-                    &g.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
-            }
+            // 统一文字入口：v4 五段式栅格（布局宽高与旧 DrawTextLayout 逐项一致）
+            draw_text(
+                g,
+                spec,
+                pl.rect.x,
+                pl.rect.y,
+                pl.rect.w,
+                spec.line_h + 6.0,
+                mode,
+                color,
+                te,
+            )?;
         }
     }
     for c in &pl.children {

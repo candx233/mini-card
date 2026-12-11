@@ -15,15 +15,12 @@ use std::time::Instant;
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
-};
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
 
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, TextSpec};
 use minicard_draw::paint::{fill_rect, fill_round, set_color, stroke_round};
-use minicard_draw::text::TextEngine;
+use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
 /// 补间时长（与 card.html 的 `netTick` 一致）
@@ -341,14 +338,6 @@ fn tree(t: &Tokens, up_n: &str, up_u: &str, dn_n: &str, dn_u: &str, pal: &Palett
 
 fn paint_tree(g: &Gfx, te: &TextEngine, pal: &Palette, t: &Tokens, p: &Placed) -> Result<()> {
     if let Some(spec) = p.text() {
-        let fmt = te.format_spec(spec, minicard_draw::text::Mode::Clip)?;
-        let _ = fmt;
-        let lay = te.layout_spec(
-            spec,
-            p.rect.w,
-            spec.line_h + 8.0,
-            minicard_draw::text::Mode::Clip,
-        )?;
         // 箭头：CSS 的相对定位只挪墨迹、不占布局 → 这里画的时候左移
         let dx = if (5000..5100).contains(&p.id) {
             -t.arrow_shift
@@ -356,19 +345,18 @@ fn paint_tree(g: &Gfx, te: &TextEngine, pal: &Palette, t: &Tokens, p: &Placed) -
             0.0
         };
         let muted = (5000..5100).contains(&p.id) == false && spec.size == t.unit_fs;
-        // 箭头/数值/单位都只画一遍正文（无阴影）
-        set_color(g, if muted { pal.muted } else { pal.fg })?;
-        unsafe {
-            g.d2d.DrawTextLayout(
-                Vector2 {
-                    X: p.rect.x + dx,
-                    Y: p.rect.y,
-                },
-                &lay,
-                &g.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-        }
+        // 箭头/数值/单位都只画一遍正文（无阴影）；统一文字入口 = v4 五段式栅格
+        draw_text(
+            g,
+            spec,
+            p.rect.x + dx,
+            p.rect.y,
+            p.rect.w,
+            spec.line_h + 8.0,
+            TextMode::Clip,
+            if muted { pal.muted } else { pal.fg },
+            te,
+        )?;
     }
     for c in &p.children {
         paint_tree(g, te, pal, t, c)?;

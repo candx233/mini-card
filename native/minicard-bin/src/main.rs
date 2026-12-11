@@ -96,8 +96,6 @@ struct Args {
     theme_light: bool,
     live: bool,
     live_topmost: bool,
-    emb_off: f32,
-    emb_a: f32,
     text_dx: f32,
     text_dy: f32,
 }
@@ -145,8 +143,6 @@ impl Args {
             theme_light: false,
             live: false,
             live_topmost: false,
-            emb_off: 0.0,
-            emb_a: 0.0,
             text_dx: 0.0,
             text_dy: 0.0,
             // (duplicate gamma/contrast removed)
@@ -213,8 +209,14 @@ impl Args {
                 "--live-topmost" => a.live_topmost = true,
                 "--rmode" => a.rmode = next(&mut i).parse().unwrap_or(0),
                 "--theme-light" => a.theme_light = true,
-                "--embolden-off" => a.emb_off = next(&mut i).parse().unwrap_or(0.0),
-                "--embolden-a" => a.emb_a = next(&mut i).parse().unwrap_or(0.0),
+                "--embolden-off" => {
+                    // 2026-12-11 卡片文字统一走 v4 管线后，笔画加粗实验（D2D 纯覆盖率补偿）
+                    // 已删除；参数保留为**静默忽略**，避免旧脚本报「未知参数」。
+                    let _ = next(&mut i);
+                }
+                "--embolden-a" => {
+                    let _ = next(&mut i);
+                }
                 "--text-dx" => a.text_dx = next(&mut i).parse().unwrap_or(0.0),
                 "--text-dy" => a.text_dy = next(&mut i).parse().unwrap_or(0.0),
                 "--viewer" => {
@@ -778,8 +780,6 @@ fn main() -> Result<()> {
             );
         }
         gfx.dump = args.dump.clone();
-        gfx.embolden_off = args.emb_off;
-        gfx.embolden_a = args.emb_a;
         gfx.text_dx = args.text_dx;
         gfx.text_dy = args.text_dy;
         if let Some(d) = &args.dump_seq {

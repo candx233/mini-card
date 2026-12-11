@@ -13,12 +13,11 @@
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows_numerics::Vector2;
 
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Dim, Dir, Justify, Node, Placed, Rect, TextSpec};
 use minicard_draw::paint::{fill_progress_pill, fill_round, set_color, stroke_round};
-use minicard_draw::text::TextEngine;
+use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
 pub struct Row {
@@ -240,25 +239,19 @@ fn paint_tree(
         if snap_text {
             y = y.round();
         }
-        let fmt = te.format_cached(spec.size, spec.line_h, spec.align)?;
-        let lay = te.layout_cached(
-            spec.align,
-            &fmt,
-            &spec.s,
+        // 文字只画一遍正文（无阴影）；统一文字入口：v4 五段式栅格。
+        // 宽高沿用旧布局（盒宽 = 父盒右缘 − 左缘，高 = 行高 + 8），几何不动。
+        draw_text(
+            g,
+            spec,
+            p.rect.x,
+            y,
             box_w,
             spec.line_h + 8.0,
-            spec.tabular,
+            TextMode::Clip,
+            pal.fg,
+            te,
         )?;
-        // 文字只画一遍正文（无阴影）
-        set_color(g, pal.fg)?;
-        unsafe {
-            g.d2d.DrawTextLayout(
-                Vector2 { X: p.rect.x, Y: y },
-                &lay,
-                &g.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-        }
     } else if p.id >= 1000 {
         let i = (p.id - 1000) as usize;
         let pct = rows.get(i).and_then(|row| row.pct).unwrap_or(0.0);
