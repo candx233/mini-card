@@ -57,6 +57,8 @@ thread_local! {
     static BITMAPS: RefCell<HashMap<(usize, GlyphKey, u32), GlyphEntry>> = RefCell::new(HashMap::new());
     /// `hint_tier` 只依赖 (face, ppem)，读 gasp/maxp，算一次。
     static TIERS: RefCell<HashMap<(u64, u32), u8>> = RefCell::new(HashMap::new());
+    /// 只量不画的那一趟（[`ink_center`]）累积的墨迹重心：(覆盖权重, x, y)。
+    static INK_ACC: RefCell<Option<(f64, f32, f32)>> = const { RefCell::new(None) };
 }
 
 /// 用 DWrite 画一次 layout。`x/y` 是 layout 原点（DIP）。
@@ -72,9 +74,36 @@ pub fn draw_layout(
         gfx: g,
         factory: factory.clone(),
         weight,
+        measure: false,
     }
     .into();
     unsafe { layout.Draw(None, &renderer, x, y) }
+}
+
+/// 这段 layout **按 v4 栅格实际落盘**的墨迹重心 `(x, y)`（DIP，相对 layout 原点）。
+///
+/// 与 [`draw_layout`] 走同一条 renderer 通路，只是把「建位图/画」换成「按字形覆盖率算一阶矩」：
+/// 笔位吸附（`snap_origin`）与字形掩码都是真值，所以量出来的就是屏幕上那团墨的重心 ——
+/// `GetOverhangMetrics` 是**未栅格**的外框、而且只给外框不给重心，1× 下差得更多
+/// （2026-12-11 日历今日块「框偏左」就是这半个像素）。
+pub fn ink_center(
+    g: &Gfx,
+    layout: &IDWriteTextLayout,
+    x: f32,
+    y: f32,
+    weight: u16,
+    factory: &IDWriteFactory,
+) -> Option<(f32, f32)> {
+    INK_ACC.with(|c| *c.borrow_mut() = None);
+    let renderer: IDWriteTextRenderer = Renderer {
+        gfx: g,
+        factory: factory.clone(),
+        weight,
+        measure: true,
+    }
+    .into();
+    unsafe { layout.Draw(None, &renderer, x, y).ok()?; }
+    INK_ACC.with(|c| c.borrow().map(|(_, cx, cy)| (cx, cy)))
 }
 
 #[implement(IDWriteTextRenderer)]
@@ -83,6 +112,8 @@ struct Renderer {
     factory: IDWriteFactory,
     /// 本次 draw_text 请求的字重（raster job / 诊断用）
     weight: u16,
+    /// true = 只量不画（[`ink_box`]）：把字形位图边界并进 [`INK_ACC`]，不建位图。
+    measure: bool,
 }
 
 impl Renderer {
@@ -148,6 +179,24 @@ impl IDWriteTextRenderer_Impl for Renderer_Impl {
         _clientdrawingeffect: Ref<windows::core::IUnknown>,
     ) -> Result<()> {
         let g = unsafe { &*self.gfx };
+        if self.measure {
+            unsafe {
+                if let Some((w, cx, cy)) = run_ink_center(g, baselineoriginx, baselineoriginy, glyphrun, self.weight, &self.factory) {
+                    INK_ACC.with(|c| {
+                        let mut slot = c.borrow_mut();
+                        *slot = Some(match *slot {
+                            None => (w, cx, cy),
+                            Some((w0, x0, y0)) => (
+                                w0 + w,
+                                (((x0 as f64) * w0 + (cx as f64) * w) / (w0 + w)) as f32,
+                                (((y0 as f64) * w0 + (cy as f64) * w) / (w0 + w)) as f32,
+                            ),
+                        });
+                    });
+                }
+            }
+            return Ok(());
+        }
         let ok = unsafe {
             draw_run_dw(
                 g,
@@ -231,6 +280,94 @@ fn draw_bmp(
             None,
         );
     }
+}
+
+/// 只量不画：把一个 glyph run 的**墨迹覆盖率质心**（DIP，相对 layout 原点）算出来。
+///
+/// 与 [`draw_run_dw`] 逐行同口径（同 ppem/ppd、同 `snap_origin` 笔位吸附、同掩码缓存键），
+/// 区别只在于不建位图、不上屏。用 alpha 加权的一阶矩而不是外框中心：等宽数字里
+/// 「1」的撇很淡、竖笔很重，外框中心会把整串往撇那边带偏 —— 眼睛看的其实是墨的
+/// 重心（2026-12-11「框偏左」就是这个：外框中心 151.00，墨重心 151.66）。
+unsafe fn run_ink_center(
+    g: &Gfx,
+    baseline_x: f32,
+    baseline_y: f32,
+    glyphrun: *const DWRITE_GLYPH_RUN,
+    weight: u16,
+    factory: &IDWriteFactory,
+) -> Option<(f64, f32, f32)> {
+    let run = &*glyphrun;
+    if run.glyphCount == 0 || run.fontEmSize <= 0.0 || run.isSideways.as_bool() {
+        return None;
+    }
+    let face = (&*run.fontFace).as_ref()?;
+    let face_key = face_identity(face)?;
+    let bitmap_ppd = (g.dpi / 96.0) * g.scale;
+    let ppd = bitmap_ppd * g.text_scale();
+    if !ppd.is_finite() || ppd <= 0.0 {
+        return None;
+    }
+    let ppem = run.fontEmSize * ppd;
+    if run.glyphAdvances.is_null() {
+        return None;
+    }
+    let advances = slice::from_raw_parts(run.glyphAdvances, run.glyphCount as usize);
+    let offsets = if run.glyphOffsets.is_null() {
+        None
+    } else {
+        Some(slice::from_raw_parts(run.glyphOffsets, run.glyphCount as usize))
+    };
+    let f2: IDWriteFactory2 = factory.cast().ok()?;
+    let tier = hint_tier_cached(face, face_key, ppem);
+
+    let (mut wsum, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
+    let mut pen = 0.0f32;
+    for i in 0..run.glyphCount as usize {
+        let gid = *run.glyphIndices.add(i);
+        let off = offsets.map(|o| o[i]).unwrap_or_default();
+        let ox = baseline_x + off.advanceOffset + pen;
+        let oy = baseline_y + off.ascenderOffset;
+        let (ox_px, oy_px) = crate::metrics::snap_origin(ox, oy, ppd);
+        let (ox_px, oy_px) = (ox_px as f32, oy_px as f32);
+        let key = GlyphKey::new(face_key, gid, ppem, ppd, tier, 0);
+        let mask = MASKS.with(|c| c.borrow_mut().get(&key)).or_else(|| {
+            let job = RasterJob {
+                face,
+                factory2: &f2,
+                glyph: gid,
+                ppem,
+                phase_x: 0.0,
+                color_glyph: false,
+                weight,
+            };
+            let m = coverage::raster(face, &f2, &job)?;
+            Some(MASKS.with(|c| c.borrow_mut().insert(key, m)))
+        })?;
+        if mask.is_empty() {
+            pen += advances[i];
+            continue;
+        }
+        for (j, &alpha) in mask.a.iter().enumerate() {
+            if alpha == 0 {
+                continue;
+            }
+            let mx = (j as u32 % mask.w) as f32 + 0.5;
+            let my = (j as u32 / mask.w) as f32 + 0.5;
+            let w = alpha as f64;
+            wsum += w;
+            sx += w * ((ox_px + mask.left as f32 + mx) as f64);
+            sy += w * ((oy_px + mask.top as f32 + my) as f64);
+        }
+        pen += advances[i];
+    }
+    if wsum <= 0.0 {
+        return None;
+    }
+    Some((
+        wsum,
+        (sx / wsum) as f32 / ppd,
+        (sy / wsum) as f32 / ppd,
+    ))
 }
 
 fn color_key(rgba: [u8; 4]) -> u32 {

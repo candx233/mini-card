@@ -822,6 +822,35 @@ fn snap_to_ppd(y: f32, ppd: f32) -> f32 {
     (y * ppd).round() / ppd
 }
 
+/// 今日块的左边界 = 当天数字**真栅格墨迹的重心** x − 半个块宽（量不到时 `None`）。
+///
+/// 为什么不能用列心：`align=2` 居的是 advance 盒，1× 下笔位还被 `snap_origin` 吸到整像素，
+/// 墨迹落在哪里由「盒宽 − advance」的小数和字形左/右侧承决定 —— 2026-12-11 实测
+/// 「11」墨迹外框中心 151.00、墨重心 151.66、列心 150.86：块按列心摆，眼睛看到的就是
+/// 「框偏左」（右边紧）。这里用 `TextEngine::ink_center`（覆盖率一阶矩）取真重心。
+fn chip_left_for_today(
+    g: &Gfx,
+    te: &TextEngine,
+    pl: &Placed,
+    t: &Tokens,
+) -> Option<f32> {
+    let spec = pl.text()?;
+    let dy = (pl.rect.h - spec.line_h) / 2.0;
+    let dx = -te.ink_center_bias(spec, pl.rect.w);
+    let x = pl.rect.x + dx + g.text_dx;
+    let y = snap_text_y(g, pl.rect.y + dy) + g.text_dy;
+    let (cx, _) = te.ink_center(
+        g,
+        spec,
+        x,
+        y,
+        pl.rect.w,
+        spec.line_h + 6.0,
+        TextMode::Clip,
+    )?;
+    Some(cx - t.chip_w / 2.0)
+}
+
 /// 鼠标是否落在某个矩形里（卡片内坐标）
 fn hovering(g: &Gfx, r: &minicard_draw::layout::Rect) -> bool {
     match g.hover {
@@ -894,12 +923,16 @@ fn paint_tree(
         let idx = (pl.id - 9600) as usize;
         if let Some(cell) = c.cells.get(idx) {
             if cell.today && !cell.other {
-                // 块 = chip_w×chip_h，横向居中于列、纵向就是节点盒子（节点高已经设成 chip_h）。
+                // 块 = chip_w×chip_h，纵向就是节点盒子（节点高已经设成 chip_h）。
                 // 块顶吸附到文字栅格：与块内数字同一相位，否则 1× 下数字在某些行被吸低 1px
                 // （见 `snap_text_y`；2026-12-11 用户「小数字没有在框的正中间」）。
+                // 横向**不再按列心摆**，而是让块心咬住当天数字**真栅格的墨迹中心**
+                // （见 `chip_left_for_today`）：1× 笔位吸整后墨迹常偏离列心 0.1~0.5px，
+                // 按列心摆就变成「看着偏左」（2026-12-11 用户第二次反馈）。
                 let r = pl.rect;
-                let left = r.x + (r.w - t.chip_w) / 2.0;
                 let top = snap_text_y(g, r.y);
+                let left = chip_left_for_today(g, te, pl, t)
+                    .unwrap_or_else(|| r.x + (r.w - t.chip_w) / 2.0);
                 set_color(g, pal.accent)?;
                 fill_round(
                     g,

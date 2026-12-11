@@ -619,6 +619,27 @@ impl TextEngine {
         }
     }
 
+    /// 这段文字**按 v4 栅格实际落盘**的墨迹重心 `(x, y)`（DIP，与 `draw_text` 的
+    /// `x/y/w/h/mode` 同口径）。
+    ///
+    /// 与 [`Self::ink_center_bias`] 的分工：那个量的是 `GetOverhangMetrics` 的**未栅格外框**
+    /// 中心（1× 下与真像素差 ±0.5px，只够做粗居中）；这个走真字形覆盖率的一阶矩，
+    /// 量到的就是屏幕上那团墨的重心 —— 要把一个色块**对准墨迹**时用它。
+    /// 彩色字形 / 光栅失败返回 `None`（调用方自行回退）。
+    pub fn ink_center(
+        &self,
+        g: &minicard_shell::gfx::Gfx,
+        t: &crate::layout::TextSpec,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        mode: Mode,
+    ) -> Option<(f32, f32)> {
+        let lay = self.layout_spec(t, w, h, mode).ok()?;
+        crate::dw::ink_center(g, &lay, x, y, t.weight, &self.factory)
+    }
+
     /// **ink 中心相对布局盒中心的 (水平, 垂直) 偏差**（正 = 墨迹偏右/偏下，单位 px）。
     /// 水平口径与 [`Self::ink_center_bias`] 完全一致；垂直同理用 `GetOverhangMetrics`
     /// 的 top/bottom：`ink 中心 = 盒中心 + ((right−left)/2, (bottom−top)/2)`。
