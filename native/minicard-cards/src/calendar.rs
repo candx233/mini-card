@@ -805,6 +805,23 @@ fn tree(t: &Tokens, c: &Calendar) -> Node {
         )
 }
 
+/// 把设计坐标吸附到**文字栅格**（= DWrite 吸基线的那个栅格：`dpi/96` 的设备像素）。
+///
+/// 为什么日号要吸：网格行高 `22.88`（`day_lh`+间隙）不是整数，每行落点差 0.12 的相位；
+/// DWrite 把基线吸到整设备像素，于是同一个「块内居中」在不同行渲染出不同的留白 ——
+/// 2026-12-11 实测（240×180，1×）：第 2/3 行 上 6 / 下 4，第 1/5 行 上 5 / 下 5。
+/// 块顶与数字一起吸到同一栅格后，块高 19、行盒 15、dy 2 都是整数，
+/// 基线恒为 `块顶+14`、墨迹恒占 `块顶+5..块顶+14`，19 高的块里上 5 下 5 恒定。
+fn snap_text_y(g: &Gfx, y: f32) -> f32 {
+    snap_to_ppd(y, g.dpi / 96.0)
+}
+
+/// [`snap_text_y`] 的口径本体（拆出来给单测，不依赖 D3D 设备）。
+fn snap_to_ppd(y: f32, ppd: f32) -> f32 {
+    let ppd = ppd.max(0.01);
+    (y * ppd).round() / ppd
+}
+
 /// 鼠标是否落在某个矩形里（卡片内坐标）
 fn hovering(g: &Gfx, r: &minicard_draw::layout::Rect) -> bool {
     match g.hover {
@@ -877,10 +894,12 @@ fn paint_tree(
         let idx = (pl.id - 9600) as usize;
         if let Some(cell) = c.cells.get(idx) {
             if cell.today && !cell.other {
-                // 块 = chip_w×chip_h，横向居中于列、纵向就是节点盒子（节点高已经设成 chip_h）
+                // 块 = chip_w×chip_h，横向居中于列、纵向就是节点盒子（节点高已经设成 chip_h）。
+                // 块顶吸附到文字栅格：与块内数字同一相位，否则 1× 下数字在某些行被吸低 1px
+                // （见 `snap_text_y`；2026-12-11 用户「小数字没有在框的正中间」）。
                 let r = pl.rect;
                 let left = r.x + (r.w - t.chip_w) / 2.0;
-                let top = r.y;
+                let top = snap_text_y(g, r.y);
                 set_color(g, pal.accent)?;
                 fill_round(
                     g,
@@ -935,12 +954,19 @@ fn paint_tree(
         } else {
             0.0
         };
+        // 纵向：整列日号都吸到文字栅格（同一行 7 格同相位，行与行之间才一致；块顶也用同一函数）。
+        // 今日格的 dy 是「15 行盒在 19 块里居中」的 2px，整数，吸附不会吃掉它。
+        let y = if (9600..9700).contains(&pl.id) {
+            snap_text_y(g, pl.rect.y + dy)
+        } else {
+            pl.rect.y + dy
+        };
         draw_card_text(
             g,
             te,
             spec,
             pl.rect.x + dx,
-            pl.rect.y + dy,
+            y,
             pl.rect.w,
             color,
         )?;
@@ -992,6 +1018,31 @@ mod tests {
         let c = Calendar::build(2026, 8, 6, 31, 1);
         assert_eq!(c.cells.len(), 42, "应 42 格（6 行）");
         assert_eq!(c.title(), "2026年8月");
+    }
+
+    /// 2026-12-11 用户「日历的显示日的小数字没有在框的正中间」：网格行高 22.88 使每行落点
+    /// 差 0.12 相位，1× 基线吸整后，同一「块内居中」在第 2/3 行渲染成上 6 / 下 4。
+    /// 修法 = 块顶与整列日号一起吸到文字栅格（`snap_to_ppd`），块内留白逐行恒定。
+    #[test]
+    fn 日号与今日块吸同一文字栅格() {
+        // 1×（100% DPI）：吸到整像素
+        assert_eq!(snap_to_ppd(80.42, 1.0), 80.0);
+        assert_eq!(snap_to_ppd(57.54, 1.0), 58.0);
+        assert_eq!(snap_to_ppd(103.30, 1.0), 103.0);
+        // 125% DPI：吸到 0.8 设计 px 的设备像素栅格（与 DWrite 的 ppd 同口径）
+        assert_eq!(snap_to_ppd(80.42, 1.25), 80.8);
+        assert_eq!(snap_to_ppd(80.42, 1.25) * 1.25, 101.0);
+        // 块顶吸附后，块高 19 / 行盒 15 / dy 2 全是整数：基线恒为（块顶+14）
+        let t = Tokens::cal(240.0, 180.0);
+        let top = snap_to_ppd(80.42, 1.0);
+        let dy = (t.chip_h - t.day_lh) / 2.0;
+        assert_eq!(dy, 2.0, "15 行盒在 19 块里居中：整数偏移，吸附不会吃掉它");
+        assert_eq!(snap_to_ppd(top + dy, 1.0), top + dy, "吸附后行盒顶 = 块顶+2");
+        // 19 高的块里，9 高的墨迹上下各 5 —— 稳定居中
+        let ink_h = 9.0;
+        let ink_top = top + dy + 3.0; // 行盒内墨迹顶（实测 3.0，1× 栅格化后取整）
+        assert!((ink_top - top - (t.chip_h - ink_h) / 2.0).abs() <= 0.01);
+        assert!((top + t.chip_h - (ink_top + ink_h) - (t.chip_h - ink_h) / 2.0).abs() <= 0.01);
     }
 
     #[test]
