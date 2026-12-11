@@ -153,7 +153,26 @@ cd native\minicard-cards; cargo test
 cd ..\minicard-bin; cargo test
 ```
 
-## 6. 未覆盖 / 遗留（本轮之外）
+## 6. 部署与重启验收（2026-12-11 20:10）
+
+- 重建：
+ative/minicard-bin release（主 exe 由 src-tauri/build.rs 内嵌）→ src-tauri release；
+  停旧 mini-card / minicard-bin 实例后重新拉起。
+- 进程：mini-card.exe pid 31052（20:10:46）+ 卡片进程 pid 24892（20:10:46，
+  `%APPDATA%\mini-card\native\0.1.5\minicard-bin.exe`）。
+- 安装的绘制进程 sha256 == 
+ative/minicard-bin/target/release/minicard-bin.exe
+  （69B19DA0…21CDD），确认跑的就是这次构建。
+- 窗口：枚举 MiniCardNativeLive 共 10 个 —— 8 张卡（NetRate/Pomodoro/Calendar/Music/
+  Performance/Disks/Clock/Weather，全部 visible）+ Dock 1144×236 + 通知面板（默认隐藏）。
+- 日志：%TEMP%\minicard-native.log 无「失败/错误」，启动后继续出「dock 运行点 2/16」
+  「天气已刷新：绍兴市 6.6° 预报 3 天」，说明帧循环稳定。
+- 真机截图：shots/live_after/*.png（卡片 PrintWindow）、
+  shots/live_after_main2/screen_main.png（主窗屏幕抓取：卡堆预览 1.4× 正常，玻璃舞台透出桌面）；
+  重启前对照 shots/live_before/*.png。
+- 主窗日志 minicard-native-main.log：paint #1… 稳定 1.2–3.1 ms，无错误。
+
+## 7. 未覆盖 / 遗留（本轮之外）
 
 1. **Dock 名字气泡（hover）与空条提示**：代码已接 `draw_text`（与已探针覆盖的三处同一个
    入口），但探针没有「真 hover」与「零条目 dock」两种状态，本轮只有代码级保证。
