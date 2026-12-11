@@ -7,7 +7,6 @@ description = "mini-card 自绘绘制层：文本 / 玻璃 / 颜色 / 图元"
 
 [dependencies]
 minicard-shell = { path = "../minicard-shell" }
-freetype-sys = "0.20"
 windows = { version = "0.62.2", default-features = false, features = [
   "Foundation",
   "Win32_Foundation",

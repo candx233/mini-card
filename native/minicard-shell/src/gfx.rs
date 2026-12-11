@@ -107,6 +107,9 @@ pub struct Gfx {
     pub dpi: f32,
     /// 超采样倍率：1 = 正常；2 = swapchain 2× 像素渲染，由 CompositionSurfaceBrush Fill 拉伸回窗口尺寸。
     pub scale: f32,
+    /// 当前绘制内容的动画缩放（`set_anim_transform` 的 `k`），用于按**有效设备像素**
+    /// 栅格文字（卡片预览 0.9/1.4×、通知 pop 等）。`reset_transform` 归 1。
+    text_scale: std::cell::Cell<f32>,
     /// 设了就把每帧的面板缓冲读回来落盘（BGRA 原始像素 + `<path>.txt` 里的 "宽x高"）
     pub dump: Option<std::path::PathBuf>,
     /// 连续帧序列目录 + 剩余帧数（动效取证用）
@@ -270,6 +273,7 @@ impl Gfx {
                 h,
                 dpi,
                 scale: ss as f32,
+                text_scale: std::cell::Cell::new(1.0),
                 dump: None,
                 dump_seq: None,
                 dump_seq_left: std::cell::Cell::new(0),
@@ -372,6 +376,8 @@ impl Gfx {
     }
 
     pub fn begin(&self) -> Result<()> {
+        // 每帧从无动画缩放开始；任何 set_anim_transform 都必须在本帧内配 reset_transform。
+        self.text_scale.set(1.0);
         unsafe {
             self.d2d.BeginDraw();
             self.d2d.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
@@ -391,13 +397,20 @@ impl Gfx {
     /// 坐标系约定与 D2D 一致（行向量）：`p' = p · M`。
     /// 终态 `(1.0, 0.0, (0,0))` 与基础变换逐位等价（由 `anim_matrix` 保证）。
     pub fn set_anim_transform(&self, anchor: (f32, f32), k: f32, deg: f32, d: (f32, f32)) {
+        self.text_scale.set(if k.is_finite() && k > 0.0 { k } else { 1.0 });
         let m = anim_matrix(anchor, k, deg, d, self.scale);
         unsafe { self.d2d.SetTransform(&m) };
+    }
+
+    /// 当前动画缩放（文字按有效设备像素栅格用）。1.0 = 无缩放。
+    pub fn text_scale(&self) -> f32 {
+        self.text_scale.get()
     }
 
     /// 把变换恢复成基础变换（`begin()` 里那一份）。任何「临时变换」画完必须调它，
     /// 否则同一次 paint 里后面画的东西（描边/角标）会跟着歪。
     pub fn reset_transform(&self) {
+        self.text_scale.set(1.0);
         let m = if self.scale != 1.0 {
             Matrix3x2 { M11: self.scale, M22: self.scale, ..Default::default() }
         } else {

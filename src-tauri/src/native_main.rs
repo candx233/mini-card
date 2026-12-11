@@ -443,15 +443,6 @@ struct NativeMain {
 }
 
 unsafe fn create_window() -> windows::core::Result<HWND> {
-    // 主界面默认：DWrite A8 + B 曲线（2026-12-09）。B 在 15px/700 的「强/调」上
-    // 保住横画，且比 FT native 少一点字腔挤压；`MC_TEXT_RASTER=ft` 回退 FreeType。
-    if std::env::var_os("MC_TEXT_RASTER").is_none() {
-        std::env::set_var("MC_TEXT_RASTER", "dw");
-    }
-    // A/B 用 MC_FT_HINT_AB=none；主路径强制 native，避免外部/上次试验残留的
-    // MC_FT_HINT=none 污染默认值。
-    let ft_hint = std::env::var("MC_FT_HINT_AB").unwrap_or_else(|_| "native".to_string());
-    std::env::set_var("MC_FT_HINT", ft_hint);
     let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
     let main_class = w!("MiniCardNativeMain");
     let edit_class = w!("MiniCardNativeMainEdit");
@@ -547,11 +538,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         gfx.dump_seq_left.set(n);
     }
     let te = TextEngine::from_system("Microsoft YaHei")?;
-    log(&format!(
-        "文字栅格：raster={:?} hint={:?}",
-        std::env::var("MC_TEXT_RASTER").ok(),
-        std::env::var("MC_FT_HINT").ok()
-    ));
+    log("文字栅格：DWrite 排版 + CT 3x1→A8 + gasp 分档 + Skia 8 桶 gamma（五段式）");
     let state = MainState::from_config(&cfg);
     let mut state = state;
     // 视觉回归钩子：固定首屏页（`MC_MAINUI_PAGE=appearance|settings|lib|dock|desk`）。
@@ -680,11 +667,7 @@ impl NativeMain {
                 "paint #{} {:.2} ms（{}{}）",
                 self.frame_count,
                 paint_t0.elapsed().as_secs_f64() * 1000.0,
-                match std::env::var("MC_TEXT_RASTER").as_deref() {
-                    Ok("ft") => "FT",
-                    Ok("dw") => "DW",
-                    _ => "DWrite",
-                },
+                "DW",
                 if self.gfx.scale > 1.5 { " 2×" } else { " 1×" }
             ));
         }

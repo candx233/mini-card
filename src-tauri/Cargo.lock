@@ -961,17 +961,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "freetype-sys"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e7edc5b9669349acfda99533e9e0bcf26a51862ab43b08ee7745c55d28eb134"
-dependencies = [
- "cc",
- "libc",
- "pkg-config",
-]
-
-[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2031,7 +2020,6 @@ dependencies = [
 name = "minicard-draw"
 version = "0.1.0"
 dependencies = [
- "freetype-sys",
  "minicard-shell",
  "windows 0.62.2",
  "windows-core 0.62.2",

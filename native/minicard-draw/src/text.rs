@@ -7,7 +7,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{Interface, Result, HSTRING, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::{
@@ -34,79 +33,10 @@ pub enum Mode {
     Ellipsis = 2,
 }
 
-// ─────────────────────── 小字补墨（超采样降采样的墨量补偿） ───────────────────────
-
-/// 2× 超采样 + 盒式降采样会掉墨，且**字号越小掉得越多**（2026-11-14 实测，同一张卡
-/// `--ss=1` 原生 vs `--ss=2` dump 盒式降采样，按文字行带统计墨量）：
-///
-/// | 卡 / 行 | 字高 | 掉墨 |
-/// |---|---|---|
-/// | clock 时间大字 | 49px | −1.4% |
-/// | clock 农历 | 13px | −9.9% |
-/// | todo 正文 | 15–17px | −8.3 ~ −12.3% |
-/// | calendar 星期 / 日号 | 11–12px | −6.5 ~ −10.1% |
-///
-/// 根因：DWrite 在 2× 上就把 gamma 作用到覆盖率上，4 个采样点求均值 ≠ 1× 的 gamma 结果
-/// （凹函数、均值偏低）。补偿路径已经用尽：gamma 钉在 DWrite 上限 2.2（给 2.6/3.0 逐字节
-/// 相同）、`grayscaleEnhancedContrast` 0.5 以上也逐字节相同（实测 gs+1.0/1.5 与 gs+0.5
-/// 同一帧）、`NATURAL_SYMMETRIC_DOWNSAMPLED` 在 2× 与默认逐项相同。
-///
-/// 还能加墨的只有**换真 Medium 面**：实测同串 15px 墨量 400→500 = +10~11%，正好抵消
-/// 小字的掉墨（todo 卡 2×box 463 → 516，已追平 1× 原生的 506）。所以超采样时把
-/// ≤[`SMALL_EMBOLD_MAX_PX`] 的 400 升到 500 面；大字不掉墨，不动。
-///
-/// `MC_SMALL_EMBOLD=0` 可关（A/B 用），`=1` 强制开。
-static SMALL_EMBOLD: AtomicBool = AtomicBool::new(false);
-
-/// 触发小字补墨的字号上限（DIP）：15px 覆盖待办正文（15）、通知正文（12）与抬头（14.5）、
-/// 日历星期/日号（13）、音乐歌手（13）、磁盘标签（11–12）；时钟 72 / 天气 68 这类大字
-/// 掉墨只 −1.4%，不参与。
-pub const SMALL_EMBOLD_MAX_PX: f32 = 15.0;
-
-/// 小粗体标题里拉丁字母优先用的字族。
-///
-/// 雅黑 Bold 的拉丁比它的中文粗体轻、窄一档；混排标题（通知「新邮件来自 Xiaomi
-/// Corporation」）会像换了个字体。这里只覆盖 `weight >= 600 && size <= LATIN_TITLE_MAX_PX`
-/// 的拉丁字母区间，正文、数字 tabular 宽度都不动。
-pub const LATIN_TITLE_FAMILY: &str = "Segoe UI";
-/// 拉丁字族生效的最大字号（DIP），与 [`SMALL_EMBOLD_MAX_PX`] 同口径。
-pub const LATIN_TITLE_MAX_PX: f32 = 15.0;
-
-/// 开关小字补墨（进程级，启动时设一次；`--ss>1` 时开）。
-pub fn set_small_embold(on: bool) {
-    SMALL_EMBOLD.store(on, Ordering::Relaxed);
-}
-
-/// 当前是否需要给 400 的小字换 500 面。
-pub fn small_embold() -> bool {
-    SMALL_EMBOLD.load(Ordering::Relaxed)
-}
-
-/// 400 → 500 的落点：只补 `weight <= 400` 的正文档；标题（500/600）本来就在更重的面上。
-///
-/// 2026-11-19 全栈换雅黑后这条补墨**自然失效**：雅黑无 500 面，`css_weight(500)`
-/// 回到 400（Regular），升 500 等于没升。这是无害降级——雅黑自带 hinting + 笔画更实，
-/// 小字掉墨已被部分抵消；且 500 声明档不会触发 DWrite 合成加粗（500 与 400 同一字面）。
-/// 保留逻辑供 MiSans 历史稿/回退场景（`MC_SMALL_EMBOLD` 语义不变）。
-#[inline]
-fn embold_weight(size: f32, weight: u16) -> u16 {
-    if weight <= 400 && size <= SMALL_EMBOLD_MAX_PX && small_embold() {
-        500
-    } else {
-        weight
-    }
-}
-
 pub struct TextEngine {
     pub factory: IDWriteFactory,
     pub collection: IDWriteFontCollection,
     pub family: HSTRING,
-    /// 小粗体标题里拉丁字母用的字族（系统字集 = Segoe UI；私有字集 = None）。
-    ///
-    /// 雅黑 Bold 的拉丁字形比其中文粗体轻一档，通知标题「新邮件来自 Xiaomi Corporation」
-    /// 这种中英混排会像换了字体。只在 `weight >= 600 && size <= 15` 的小标题上把
-    /// 拉丁区间换到 Segoe UI，避开正文/数字的宽度重标。
-    latin_family: Option<HSTRING>,
     /// 字体度量（单位 = em）
     pub ascent: f32,
     pub descent: f32,
@@ -127,53 +57,10 @@ pub struct TextEngine {
 
 /// 字体内部的 OS/2 字重 → **声明**的 CSS 字重（浏览器 `@font-face` 里写的那一档）。
 ///
-/// MiSans 的三份 TTF 是自定义刻度，不是标准的 400/500/600：
-///
-/// | 文件                  | OS/2 usWeightClass | 浏览器里声明的档 |
-/// |-----------------------|--------------------|------------------|
-/// | `MiSans-Regular.ttf`  | 330                | 400              |
-/// | `MiSans-Medium.ttf`   | 380                | 500              |
-/// | `MiSans-Semibold.ttf` | 520                | 600              |
-///
-/// 浏览器只看 `@font-face` 的声明值来选面，DWrite 只看内部值 —— 之前直接拿内部值套
-/// CSS 算法，`400` 就落到了 Medium（380）。这里把两个口径接上。
+/// 逻辑已迁到 `weight::declared_css_weight`（S4，2026-12-11）；这里保留薄转发，
+/// 让 `collect_faces` 与历史单测不用改。
 fn declared_css_weight(os2: u16) -> u16 {
-    match os2 {
-        // 标准刻度（系统字体、其它字族）：声明值就是内部值，原样返回
-        100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900 => os2,
-        // MiSans 的三个自定义档（340/390/530 这类微调值也落在同一档）
-        301..=359 => 400,
-        360..=469 => 500,
-        470..=579 => 600,
-        // 其余未知刻度：按最近的百位归档，落在 100–900 之间
-        _ => ((os2 as f32 / 100.0).round() as u16 * 100).clamp(100, 900),
-    }
-}
-
-/// 粗体小标题里连续拉丁字母的 UTF-16 区间 `(start, len)`。
-///
-/// 只收拉丁字母（含 Latin-1 Supplement / Extended-A-B），空格、数字、标点与中文都不进来：
-/// 这样 `SetFontFamilyName` 只改字母的字形，不会动数字 tabular 宽度。
-fn latin_word_ranges(s: &str) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    let mut start: Option<u32> = None;
-    let mut pos = 0u32;
-    for ch in s.chars() {
-        let latin = ch.is_ascii_alphabetic()
-            || matches!(ch as u32, 0x00C0..=0x024F | 0x1E00..=0x1EFF);
-        if latin {
-            if start.is_none() {
-                start = Some(pos);
-            }
-        } else if let Some(st) = start.take() {
-            out.push((st, pos - st));
-        }
-        pos += ch.len_utf16() as u32;
-    }
-    if let Some(st) = start {
-        out.push((st, pos - st));
-    }
-    out
+    crate::weight::declared_css_weight(os2)
 }
 
 /// 把 family 里的字面收成 `(声明的 CSS 字重, 内部 OS/2 字重)`，按声明档升序。
@@ -233,7 +120,6 @@ impl TextEngine {
                 factory,
                 collection,
                 family: fam,
-                latin_family: None,
                 faces,
                 typo,
                 fmt_cache: RefCell::new(HashMap::new()),
@@ -277,10 +163,7 @@ impl TextEngine {
             let mut last_err = None;
             for fam in &candidates {
                 match Self::from_collection(factory.clone(), collection.clone(), fam) {
-                    Ok(mut te) => {
-                        te.latin_family = Some(HSTRING::from(LATIN_TITLE_FAMILY));
-                        return Ok(te);
-                    }
+                    Ok(te) => return Ok(te),
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -294,8 +177,7 @@ impl TextEngine {
                             let name = String::from_utf16_lossy(
                                 &buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())],
                             );
-                            if let Ok(mut te) = Self::from_collection(factory, collection, &name) {
-                                te.latin_family = Some(HSTRING::from(LATIN_TITLE_FAMILY));
+                            if let Ok(te) = Self::from_collection(factory, collection, &name) {
                                 return Ok(te);
                             }
                         }
@@ -378,7 +260,6 @@ impl TextEngine {
                 factory,
                 collection,
                 family: fam,
-                latin_family: None,
                 faces,
                 typo,
                 fmt_cache: RefCell::new(HashMap::new()),
@@ -403,43 +284,10 @@ impl TextEngine {
     /// 按 CSS Fonts 4 的口径把「想要的字重」映射到**实际可用的字面**，返回的是
     /// 该字面在 TTF 里的内部 OS/2 值（`CreateTextFormat` 只认这个数）。
     ///
-    /// 关键：CSS 的选面发生在**声明档**上，不是在内部值上。
-    /// MiSans 的三份 TTF 内部是 330 / 380 / 520（见 `declared_css_weight`），但浏览器里
-    /// 它们是 `@font-face` 声明的 400 / 500 / 600。拿内部值直接套 CSS 算法就会错：
-    /// `400` 在内部值里「没有 ≥400 又 ≤500 的档」，于是往下落到 380（Medium）——
-    /// 浏览器明明用的是 Regular（330）。Medium 的 tnum 数字每字宽 604/1000 em、Regular 是
-    /// 594，长串「279 GB / 466 GB」因此宽出 1.4%（浏览器 111.23 / 自绘 112.78），
-    /// 数字越往右错得越多。
-    ///
-    /// 所以这里先按声明档跑 CSS 算法（400→400、500→500、600→600），再翻译回内部值。
+    /// 选面逻辑已迁到 `weight::pick_face`（S4，2026-12-11）：CSS 的选面发生在**声明档**上，
+    /// 不是在内部值上；`weight` 模块负责声明档 → 内部值的翻译。这里只做转发。
     fn css_weight(&self, want: u16) -> u16 {
-        let fs = &self.faces;
-        if fs.is_empty() {
-            return want;
-        }
-        let w = want;
-        // CSS Fonts 4 §5.2 的匹配顺序：
-        //   <400 ：先 ≤w 降序，再 >w 升序
-        //   400–500：先 [w,500] 升序，再 <w 降序，最后 >500 升序
-        //   >500 ：先 ≥w 升序，再 <w 降序
-        let pick = if (400..=500).contains(&w) {
-            fs.iter()
-                .filter(|f| f.0 >= w && f.0 <= 500)
-                .min_by_key(|f| f.0)
-                .or_else(|| fs.iter().filter(|f| f.0 < w).max_by_key(|f| f.0))
-                .or_else(|| fs.iter().filter(|f| f.0 > 500).min_by_key(|f| f.0))
-        } else if w < 400 {
-            fs.iter()
-                .filter(|f| f.0 <= w)
-                .max_by_key(|f| f.0)
-                .or_else(|| fs.iter().filter(|f| f.0 > w).min_by_key(|f| f.0))
-        } else {
-            fs.iter()
-                .filter(|f| f.0 >= w)
-                .min_by_key(|f| f.0)
-                .or_else(|| fs.iter().filter(|f| f.0 < w).max_by_key(|f| f.0))
-        };
-        pick.map(|f| f.1).unwrap_or(w)
+        crate::weight::pick_face(&self.faces, want)
     }
 
     /// 带字重建格式（DWrite 的字重只能在 `CreateTextFormat` 时给，事后改不了）。
@@ -451,19 +299,10 @@ impl TextEngine {
         weight: u16,
     ) -> Result<IDWriteTextFormat> {
         unsafe {
-            // 小字补墨（D4 处置）：只有「升 500 会真的落到更重的面」才升档。
-            // 雅黑无 500 真面（css_weight(500)==css_weight(400)==400），升档是空操作
-            // （真机 A/B：MC_SMALL_EMBOLD=0/1 两档 dump 逐字节相同、墨量差 0），
-            // 故显式跳过；MiSans 私有集（500→380 Medium）照常升，历史稿不受影响。
-            let wanted = embold_weight(size, weight);
-            let effective = if wanted != weight && self.css_weight(wanted) == self.css_weight(weight) {
-                weight // 升档落回同一字面 → 不升
-            } else {
-                wanted
-            };
-            let face_w = self.css_weight(effective);
+            // 只选真字面（S4）：不做小字补墨、不做合成加粗。
+            let face_w = self.css_weight(weight);
             if std::env::var("MC_DBG_WEIGHT").is_ok() {
-                eprintln!("want {} (eff {}) → face {} / 字面 {:?}", weight, effective, face_w, self.faces);
+                eprintln!("want {} → face {} / 字面 {:?}", weight, face_w, self.faces);
             }
             let fmt = self.factory.CreateTextFormat(
                 &self.family,
@@ -474,8 +313,7 @@ impl TextEngine {
                 size,
                 &HSTRING::from("zh-CN"),
             )?;
-            let content = (self.ascent + self.descent) * size;
-            let baseline = (line_box - content) / 2.0 + self.ascent * size;
+            let baseline = crate::metrics::baseline_from_top(line_box, self.ascent, self.descent, size);
             fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_box, baseline)?;
             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -615,24 +453,6 @@ impl TextEngine {
         }
         let fmt = self.format_spec(t, mode)?;
         let l = self.layout_num(&fmt, &t.s, width, height, t.tabular)?;
-        // 小粗体标题的拉丁字母换到 Segoe UI；字重对齐雅黑的实际描边（600/700 都落 Bold）。
-        // 雅黑 Bold 的拉丁比中文轻一档，混排会像换了字体；只覆盖字母区间，数字/中文不动。
-        if t.weight >= 600 && t.size <= LATIN_TITLE_MAX_PX {
-            if let Some(fam) = &self.latin_family {
-                for (start, len) in latin_word_ranges(&t.s) {
-                    let range = DWRITE_TEXT_RANGE {
-                        startPosition: start,
-                        length: len,
-                    };
-                    unsafe {
-                        let _ = l.SetFontFamilyName(fam, range);
-                        // 600 在雅黑上落 Bold(700)；Segoe UI 有真 Semibold(600)，直接用 600 会
-                        // 比中文轻半档。这里跟雅黑的实际描边对齐，统一用 700。
-                        let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT(700), range);
-                    }
-                }
-            }
-        }
         if t.spacing_em != 0.0 {
             let px = t.spacing_em * t.size;
             let l1: IDWriteTextLayout1 = l.cast()?;
@@ -773,9 +593,7 @@ impl TextEngine {
     /// （MiSans 的字面框 1.326em 比行盒高），漏掉这一项会让基线对齐的兄弟节点
     /// 整体下移 6.2px（网络卡单位「MB/s」就是这么偏的）。
     pub fn ascent_of(&self, t: &crate::layout::TextSpec) -> f32 {
-        let box_em = self.ascent + self.descent;
-        let half_leading = (t.line_h - box_em * t.size) / 2.0;
-        half_leading + self.ascent * t.size
+        crate::metrics::baseline_from_top(t.line_h, self.ascent, self.descent, t.size)
     }
 
     /// **ink 中心相对布局盒中心的水平偏差**（正 = 墨迹偏右，单位 px）。
@@ -900,21 +718,6 @@ mod tests {
         }
         let refs: Vec<&std::path::Path> = files.iter().map(|p| p.as_path()).collect();
         Some(TextEngine::new_weights(&refs, "MiSans").unwrap())
-    }
-
-    /// 小粗体标题只换拉丁字母区间：中文、空格、数字、标点都留给雅黑。
-    #[test]
-    fn 拉丁区间按_utf16_切分且不动中文数字() {
-        assert_eq!(
-            latin_word_ranges("新邮件来自 Xiaomi Corporation"),
-            vec![(6, 6), (13, 11)]
-        );
-        // 非 BMP 字符占 2 个 UTF-16 单元，后续拉丁起点要跟着走。
-        assert_eq!(latin_word_ranges("😀Ab 中文"), vec![(2, 2)]);
-        assert_eq!(latin_word_ranges("123 % 中文"), Vec::<(u32, u32)>::new());
-        assert_eq!(latin_word_ranges(""), Vec::<(u32, u32)>::new());
-        // 带重音的拉丁扩展也归入同一条。
-        assert_eq!(latin_word_ranges("café"), vec![(0, 4)]);
     }
 
     /// CSS 字重必须落到浏览器会用的那一面：400 → Regular(330)、500 → Medium(380)、
@@ -1161,9 +964,9 @@ mod tests {
     }
 }
 
-/// 画一段文字：布局 → 上色 → 按 `MC_TEXT_RASTER` 走 Dw / FT / D2D。
+/// 画一段文字：DWrite 排版 → `dw` 五段式（coverage/blend/quant）→ 失败回退 D2D 直画。
 ///
-/// 默认 `dw`（DWrite A8 + 分档 LUT）；`ft` 回退 FreeType，`dwrite` 回退 D2D 直画。
+/// 2026-12-11 起只有这一条栅格路径；`FT`/`MC_TEXT_RASTER` 开关已删除。
 ///
 /// 2026-11-13 用户「全部都不要阴影，也不要叠模糊副本」：卡片文字不再画
 /// `text-shadow`（那套「偏移 0.833px + 3×3 高斯核 9 遍低透明度副本」已整体删除）。
@@ -1183,21 +986,9 @@ pub fn draw_text(
     use windows_numerics::Vector2;
     let lay = te.layout_spec(spec, w, h, mode)?;
     crate::paint::set_color(g, color)?;
-    match crate::ft::raster() {
-        crate::ft::Raster::Ft => {
-            // DWrite 只负责排版；如果 FT 里任何一步失败，draw_layout 会把该 run 回退
-            // DWrite（见 ft::Renderer），这里再兜一层布局级失败。
-            if crate::ft::draw_layout(g, &lay, x, y, spec.weight).is_ok() {
-                return Ok(());
-            }
-        }
-        crate::ft::Raster::Dw => {
-            // B 探针：DWrite 自己的 A8 覆盖率 + 同一个 LUT；单 run 失败回退 D2D。
-            if crate::dw::draw_layout(g, &lay, x, y, spec.weight, &te.factory).is_ok() {
-                return Ok(());
-            }
-        }
-        crate::ft::Raster::D2D => {}
+    // 主路径：DWrite 排版 + 五段式栅格（coverage/blend/quant）；单 run 失败回退 D2D。
+    if crate::dw::draw_layout(g, &lay, x, y, spec.weight, &te.factory).is_ok() {
+        return Ok(());
     }
     unsafe {
         g.d2d.DrawTextLayout(
@@ -1274,73 +1065,14 @@ unsafe fn custom_rendering_params(
     p1.cast()
 }
 
-/// 超采样时给文字加的灰阶对比度补偿：2× 盒式降采样会把字压瘦 ~3–6%，
-/// 这个参数把灰阶 AA 的中间调抬回来（spike 实测 w50 1.333→1.434，接近参考 1.495）。
-const SS_GRAYSCALE_CONTRAST: f32 = 0.5;
-
-/// `IDWriteRenderingParams3`：比 v1 多出 `grayscaleEnhancedContrast` 与 `gridFitMode`。
-unsafe fn install_params3(
-    d2d: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
-    gc: f32,
-    downsampled: bool,
-) -> Result<()> {
-    use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_PIXEL_GEOMETRY_FLAT,
-        DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
-        DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC_DOWNSAMPLED,
-    };
-    let f: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-    let f3: IDWriteFactory3 = f.cast()?;
-    let rmode = if downsampled {
-        DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC_DOWNSAMPLED
-    } else {
-        DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC
-    };
-    let rp3 = f3.CreateCustomRenderingParams(
-        DEFAULT_TEXT_GAMMA,
-        0.0,
-        gc,
-        0.0,
-        DWRITE_PIXEL_GEOMETRY_FLAT,
-        rmode,
-        DWRITE_GRID_FIT_MODE_DEFAULT,
-    )?;
-    let rp: windows::Win32::Graphics::DirectWrite::IDWriteRenderingParams = rp3.cast()?;
-    d2d.SetTextRenderingParams(&rp);
-    Ok(())
-}
-
 /// 把出图默认参数套到一个 D2D 设备上下文上（由 `Gfx::new` 通过钩子调用）。
+///
+/// 只服务 D2D 直画回退（彩色 emoji / 五段式失败的 run）；主路径的覆盖率由
+/// `coverage.rs` 自己出，不走这套 DWrite gamma。
 fn install_default_text_raster(
     d2d: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
-    ss: u32,
+    _ss: u32,
 ) {
-    // 实验钩子（默认不生效）：MC_TEXT_MODE=ds[+gc] / gs[+gc]
-    //   ds = NATURAL_SYMMETRIC_DOWNSAMPLED（DWrite 为「高分辨率渲染后再降采样」准备的档）
-    //   gs = NATURAL_SYMMETRIC + grayscaleEnhancedContrast（只影响灰阶 AA 的中间调）
-    if let Ok(mode) = std::env::var("MC_TEXT_MODE") {
-        if mode.starts_with("ds") || mode.starts_with("gs") {
-            let downsampled = mode.starts_with("ds");
-            let gc: f32 = mode[2..].trim_start_matches('+').parse().unwrap_or(0.0);
-            match unsafe { install_params3(d2d, gc, downsampled) } {
-                Ok(()) => minicard_shell::mlog!(
-                    "文字栅格化：MC_TEXT_MODE={mode}（downsampled={downsampled}, gc={gc}）"
-                ),
-                Err(e) => minicard_shell::mlog!("MC_TEXT_MODE 失败（回落默认）: {e:?}"),
-            }
-            return;
-        }
-    }
-    // 超采样：默认改用 params3 + 灰阶对比度补偿（不然 2× 降采样会让字变瘦）
-    if ss > 1 {
-        match unsafe { install_params3(d2d, SS_GRAYSCALE_CONTRAST, false) } {
-            Ok(()) => minicard_shell::mlog!(
-                "文字栅格化：超采样 ss={ss} → grayscaleEnhancedContrast={SS_GRAYSCALE_CONTRAST}"
-            ),
-            Err(e) => minicard_shell::mlog!("超采样文字参数失败（回落默认）: {e:?}"),
-        }
-        return;
-    }
     // COM 指针不 Send，用 thread_local 缓存：每线程建一次参数对象，之后每窗只是套一遍。
     thread_local! {
         static RP: std::cell::RefCell<

@@ -2,14 +2,18 @@
 //!
 //! B 段在这里补场景树与布局（`layout`），M0 验证过的三件（text/glass/color）先搬成 crate。
 
+pub mod blend;
 pub mod color;
+pub mod coverage;
 pub mod dw;
-pub mod ft;
 pub mod gradient;
 pub mod glass;
 pub mod image;
 pub mod layout;
+pub mod metrics;
 pub mod path;
 pub mod paint;
+pub mod quant;
 pub mod shadow;
 pub mod text;
+pub mod weight;

@@ -1,24 +1,22 @@
-//! B 探针：DWrite 排版 + DWrite 自己的 A8 覆盖率 + 现役覆盖率 LUT。
+//! 现役 DWrite 文字栅格：DWrite 排版（`text.rs`）+ 新高覆盖率/混合/量化五段式。
 //!
-//! 和 `ft.rs` 的区别只在栅格源：
-//! - FT：DWrite 给 advance/位置，FreeType 给字形位图；
-//! - Dw：DWrite 给 advance/位置，`IDWriteGlyphRunAnalysis` 给字形位图。
+//! 2026-12-11 S1 定案后，本文件不再自己做 LUT/gain：
+//! - `coverage.rs`：`CLEARTYPE_3x1` → 三通道平均，渲染模式按 `gasp` × 设备 ppem 选；
+//! - `blend.rs`：Skia 8 桶 mask gamma → 预乘查色表；
+//! - `quant.rs`：掩码只缓存 alpha（键不含颜色），shade 只取整一次。
 //!
-//! 后者是 Chromium/Skia 在 Windows 灰阶路径上实际调用的 API（见
-//! `docs/text-rendering-architecture.md` §2.1）：同一个 face、同一套 grid fit、
-//! 同一套 fallback，位图和 advance 不再来自两个解释器。
-//!
-//! 开关：`MC_TEXT_RASTER=dw`。默认仍是 ft，探针/回退用 `dwrite`（D2D 直画）。
+//! 证据：`.engineering/font-render-20261211/s1/S1-RESULT.md`。
+//! 单 run 失败（彩色字体 / COM 失败）回退 D2D 直画；没有第二套栅格路径。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
+use std::hash::{Hash, Hasher};
+
 use std::slice;
 
 use minicard_shell::gfx::Gfx;
 use windows::core::{implement, Interface, BOOL, Ref, Result};
-use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -27,24 +25,16 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteFactory2, IDWriteInlineObject, IDWritePixelSnapping_Impl,
-    IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl, DWRITE_GLYPH_OFFSET,
-    DWRITE_GLYPH_RUN, DWRITE_GRID_FIT_MODE_ENABLED, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_STRIKETHROUGH,
-    DWRITE_TEXTURE_ALIASED_1x1, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, DWRITE_UNDERLINE,
+    IDWriteFactory, IDWriteFactory2, IDWriteFontFace, IDWriteInlineObject, IDWritePixelSnapping_Impl,
+    IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl, DWRITE_GLYPH_RUN,
+    DWRITE_MEASURING_MODE, DWRITE_STRIKETHROUGH, DWRITE_UNDERLINE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Vector2;
 
-/// 字形缓存 key。`ppd` 也进来：同一个设备 px 在 96/144 DPI 下 grid fit 可能不同。
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-struct GlyphKey {
-    face: u64,
-    glyph: u16,
-    px: u32,
-    ppd: u32,
-    color: u32,
-}
+use crate::blend;
+use crate::coverage::{self, RasterJob};
+use crate::quant::{self, GlyphKey, MaskCache};
 
 struct GlyphEntry {
     bmp: ID2D1Bitmap,
@@ -56,10 +46,15 @@ struct GlyphEntry {
 }
 
 thread_local! {
-    static CACHE: RefCell<HashMap<GlyphKey, GlyphEntry>> = RefCell::new(HashMap::new());
+    /// 掩码只存 alpha；键不含颜色/透明度。
+    static MASKS: RefCell<MaskCache> = RefCell::new(MaskCache::new());
+    /// 上屏位图按 (掩码键, 笔色) 缓存；这是唯一仍按颜色分的缓存，有上限。
+    static BITMAPS: RefCell<HashMap<(GlyphKey, u32), GlyphEntry>> = RefCell::new(HashMap::new());
+    /// `hint_tier` 只依赖 (face, ppem)，读 gasp/maxp，算一次。
+    static TIERS: RefCell<HashMap<(u64, u32), u8>> = RefCell::new(HashMap::new());
 }
 
-/// 用 DWrite A8 画一次 layout。`x/y` 是 layout 原点（DIP）。
+/// 用 DWrite 画一次 layout。`x/y` 是 layout 原点（DIP）。
 pub fn draw_layout(
     g: &Gfx,
     layout: &IDWriteTextLayout,
@@ -81,7 +76,7 @@ pub fn draw_layout(
 struct Renderer {
     gfx: *const Gfx,
     factory: IDWriteFactory,
-    /// 本次 draw_text 请求的字重（决定 LUT 的粗体分支；glyph run 本身不带字重）
+    /// 本次 draw_text 请求的字重（raster job / 诊断用）
     weight: u16,
 }
 
@@ -108,17 +103,17 @@ impl Renderer {
 #[allow(non_snake_case)]
 impl IDWritePixelSnapping_Impl for Renderer_Impl {
     fn IsPixelSnappingDisabled(&self, _clientdrawingcontext: *const c_void) -> Result<BOOL> {
-        // 和 ft.rs 一致：DWrite 给我们分数 origin，再由我们吸到整像素。
+        // 和 ft.rs 一致：DWrite 给分数 origin，再由我们吸到整像素。
         Ok(BOOL(1))
     }
 
     fn GetCurrentTransform(
         &self,
         _clientdrawingcontext: *const c_void,
-        transform: *mut DWRITE_MATRIX,
+        transform: *mut windows::Win32::Graphics::DirectWrite::DWRITE_MATRIX,
     ) -> Result<()> {
         unsafe {
-            *transform = DWRITE_MATRIX {
+            *transform = windows::Win32::Graphics::DirectWrite::DWRITE_MATRIX {
                 m11: 1.0,
                 m12: 0.0,
                 m21: 0.0,
@@ -208,14 +203,19 @@ fn draw_bmp(
     top_px: f32,
     w: u32,
     h: u32,
-    ppd: f32,
+    dest_ppd: f32,
+    bitmap_ppd: f32,
 ) {
-    let x = left_px / ppd;
-    let y = top_px / ppd;
-    let dw = w as f32 / ppd;
-    let dh = h as f32 / ppd;
+    // 目标位置/尺寸用**有效** ppd（含动画缩放），源矩形用位图自身 ppd：
+    // 预览 1.4× 时按 1.4× 栅格、1:1 上屏，不再让 D2D 重采样。
+    let x = left_px / dest_ppd;
+    let y = top_px / dest_ppd;
+    let dw = w as f32 / dest_ppd;
+    let dh = h as f32 / dest_ppd;
+    let sw = w as f32 / bitmap_ppd;
+    let sh = h as f32 / bitmap_ppd;
     let dest = D2D_RECT_F { left: x, top: y, right: x + dw, bottom: y + dh };
-    let src = D2D_RECT_F { left: 0.0, top: 0.0, right: dw, bottom: dh };
+    let src = D2D_RECT_F { left: 0.0, top: 0.0, right: sw, bottom: sh };
     unsafe {
         g.d2d.DrawBitmap(
             bmp,
@@ -228,77 +228,24 @@ fn draw_bmp(
     }
 }
 
-/// B 专属覆盖率增益。
-///
-/// DWrite 的 A8 覆盖率分布比 FT native 窄：直接套 FT 的 LUT，13px/400 会轻 7.6%、
-/// 14.5px/400 轻 6.6%、15px/700 反而重 13.8%。这里按**设备像素 × 字重**给覆盖率
-/// 一个乘性 gain（比 gamma 更直接），目标是回到 Chromium 灰阶的 ±3%。
-///
-/// 分段来自 `text-specimen` 11 行实测（`.engineering/text-dw-probe/RESULT.md`），
-/// 不是拍脑袋的全局 gain；换字体/DPI 需要重新标。
-fn dw_gain(em_px: f32, weight: u16, light_text: bool) -> f32 {
-    if weight >= 600 {
-        if em_px <= 14.0 {
-            // 13.5px/600 tile 标题：B 只比 FT 轻 1%，不再加。
-            1.00
-        } else if em_px <= 16.0 {
-            // 15px/700 节标题：B 比 Chromium 重 13.8%，收一档。
-            0.88
-        } else {
-            // 72px 大字：B 轻 2.4%，补一点。
-            1.045
+fn color_key(rgba: [u8; 4]) -> u32 {
+    (rgba[0] as u32) << 24 | (rgba[1] as u32) << 16 | (rgba[2] as u32) << 8 | rgba[3] as u32
+}
+
+fn hint_tier_cached(face: &windows::Win32::Graphics::DirectWrite::IDWriteFontFace, face_key: u64, ppem: f32) -> u8 {
+    let px_u = (ppem * 64.0).round().max(64.0) as u32;
+    if let Some(t) = TIERS.with(|c| c.borrow().get(&(face_key, px_u)).copied()) {
+        return t;
+    }
+    let t = coverage::hint_tier(face, ppem);
+    TIERS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 512 {
+            c.clear();
         }
-    } else if !light_text && em_px <= 12.5 {
-        // 浅底 12px 说明文字：B 比 Chromium 轻 10.7%，比白字分支多补一点。
-        1.18
-    } else if em_px <= 11.5 {
-        1.15
-    } else if em_px <= 12.5 {
-        1.09
-    } else if em_px <= 13.5 {
-        // 13px 正文是 B 与 Chromium 差最大的一档（−7.6%）。
-        1.11
-    } else if em_px <= 14.8 {
-        // 14.5px 正文：−6.6%，单独一档。
-        1.10
-    } else if em_px <= 15.5 {
-        // 15px 正文：−4.2%，增益弱一点。
-        1.065
-    } else {
-        // 16/17/68px：−2~3%，补 2~3%。
-        1.03
-    }
-}
-
-fn dw_lut(light_text: bool, bold: bool, em_px: f32) -> [u8; 256] {
-    let base = crate::ft::ink_lut(light_text, bold);
-    let gain = dw_gain(em_px, if bold { 700 } else { 400 }, light_text);
-    if (gain - 1.0).abs() < 0.001 {
-        return *base;
-    }
-    let mut out = [0u8; 256];
-    for (i, &v) in base.iter().enumerate() {
-        out[i] = ((v as f32 * gain).min(255.0) + 0.5) as u8;
-    }
-    out
-}
-
-/// 诊断/调参用渲染模式：`MC_DW_RMODE=natural|gdi-natural|gdi-classic`。
-/// 默认 `NATURAL_SYMMETRIC`（Chromium 在雅黑 `gasp` 下的选择）。
-///
-/// 13.5px 的「移」曾试过 `NATURAL`，只能略好、不能根治；字号规则定下来之前
-/// 不要用它给单句打补丁，见 `.engineering/typography-rule/PROPOSAL.md`。
-fn dw_rmode() -> windows::Win32::Graphics::DirectWrite::DWRITE_RENDERING_MODE {
-    use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_RENDERING_MODE_GDI_CLASSIC, DWRITE_RENDERING_MODE_GDI_NATURAL,
-        DWRITE_RENDERING_MODE_NATURAL, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-    };
-    match std::env::var("MC_DW_RMODE").ok().as_deref() {
-        Some(v) if v.eq_ignore_ascii_case("natural") => DWRITE_RENDERING_MODE_NATURAL,
-        Some(v) if v.eq_ignore_ascii_case("gdi-natural") => DWRITE_RENDERING_MODE_GDI_NATURAL,
-        Some(v) if v.eq_ignore_ascii_case("gdi-classic") => DWRITE_RENDERING_MODE_GDI_CLASSIC,
-        _ => DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-    }
+        c.insert((face_key, px_u), t);
+    });
+    t
 }
 
 unsafe fn draw_run_dw(
@@ -316,23 +263,24 @@ unsafe fn draw_run_dw(
     let Some(face) = (&*run.fontFace).as_ref() else {
         return false;
     };
-    // 彩色字形（COLR/CPAL、bitmap emoji）不走这条 A8 路径：否则会像 FT 一样
-    // 静默丢字。整 run 回退 D2D；正式切换前再接 TranslateColorGlyphRun。
+    // 彩色字形（COLR/CPAL、bitmap emoji）不走 A8 路径：整 run 回退 D2D。
     if let Ok(face2) = face.cast::<windows::Win32::Graphics::DirectWrite::IDWriteFontFace2>() {
         if face2.IsColorFont().as_bool() {
             return false;
         }
     }
-    let Some(face_key) = crate::ft::face_identity(face) else {
+    let Some(face_key) = face_identity(face) else {
         return false;
     };
-    let ppd = (g.dpi / 96.0) * g.scale;
-    if !ppd.is_finite() || ppd <= 0.0 {
+    // 位图自身 ppd（D2D 位图 DPI）与文字有效 ppd（含动画缩放 k）分开：
+    // 预览/通知 pop 这类缩放内容按有效设备像素栅格，上屏 1:1。
+    let bitmap_ppd = (g.dpi / 96.0) * g.scale;
+    let ppd = bitmap_ppd * g.text_scale();
+    if !ppd.is_finite() || ppd <= 0.0 || !bitmap_ppd.is_finite() || bitmap_ppd <= 0.0 {
         return false;
     }
-    let px = run.fontEmSize * ppd;
-    let px_u = (px * 64.0).round().max(64.0) as u32;
-    let ppd_u = (ppd * 64.0).round().max(1.0) as u32;
+    // 设备像素字号：coverage 内部按 device px 栅格（em=ppem、identity matrix）。
+    let ppem = run.fontEmSize * ppd;
     let advances = if run.glyphAdvances.is_null() {
         return false;
     } else {
@@ -344,157 +292,80 @@ unsafe fn draw_run_dw(
         Some(slice::from_raw_parts(run.glyphOffsets, run.glyphCount as usize))
     };
 
-    let col = g.brush.GetColor();
-    let luma = 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;
-    let lut = dw_lut(luma > 0.5, weight >= 600, px);
-    let color_key = ((col.r * 255.0).round() as u32) << 24
-        | ((col.g * 255.0).round() as u32) << 16
-        | ((col.b * 255.0).round() as u32) << 8
-        | ((col.a * 255.0).round() as u32);
-
+    let f2: Option<IDWriteFactory2> = factory.cast().ok();
+    let Some(f2) = f2 else {
+        return false;
+    };
     let rt: ID2D1RenderTarget = match g.d2d.cast() {
         Ok(r) => r,
         Err(_) => return false,
     };
 
-    // Factory2 才能显式指定 grayscale A8。transform 负责 DPI 缩放；baseline 原点由
-    // 我们按 DIP 传入，纹理 bounds 是相对该原点的设备像素。
-    let f2: Option<IDWriteFactory2> = factory.cast().ok();
-    let matrix = DWRITE_MATRIX {
-        m11: ppd,
-        m12: 0.0,
-        m21: 0.0,
-        m22: ppd,
-        dx: 0.0,
-        dy: 0.0,
-    };
-    let log = std::env::var_os("MC_DW_LOG").is_some();
-    let rmode = dw_rmode();
+    let col = g.brush.GetColor();
+    let rgba = [
+        (col.r * 255.0).round().clamp(0.0, 255.0) as u8,
+        (col.g * 255.0).round().clamp(0.0, 255.0) as u8,
+        (col.b * 255.0).round().clamp(0.0, 255.0) as u8,
+        (col.a * 255.0).round().clamp(0.0, 255.0) as u8,
+    ];
+    let key_color = color_key(rgba);
+    let table = blend::premul_table(rgba, 1.0);
+    let tier = hint_tier_cached(face, face_key, ppem);
 
     let mut pen = 0.0f32;
     for i in 0..run.glyphCount as usize {
         let gid = *run.glyphIndices.add(i);
-        let key = GlyphKey {
-            face: face_key,
-            glyph: gid,
-            px: px_u,
-            ppd: ppd_u,
-            color: color_key,
-        };
         let off = offsets.map(|o| o[i]).unwrap_or_default();
         let ox = baseline_x + off.advanceOffset + pen;
         let oy = baseline_y + off.ascenderOffset;
-        // 先和现役 FT 路径同口径：origin 吸到整像素。B 先只换栅格源，不引入相位变量。
-        let ox_px = (ox * ppd).round();
-        let oy_px = (oy * ppd).round();
+        // 设备像素吸附（S6）：pen/baseline 取整，advance 仍是 DWrite 的分数值。
+        let (ox_px, oy_px) = crate::metrics::snap_origin(ox, oy, ppd);
+        let (ox_px, oy_px) = (ox_px as f32, oy_px as f32);
+        let key = GlyphKey::new(face_key, gid, ppem, ppd, tier, 0);
 
-        if let Some(e) = CACHE.with(|c| c.borrow().get(&key).map(|e| {
-            // 只借用位图接口，不把 entry 借出去；DrawBitmap 会 AddRef。
-            (e.bmp.clone(), e.left, e.top, e.w, e.h)
-        })) {
-            draw_bmp(g, &e.0, ox_px + e.1 as f32, oy_px + e.2 as f32, e.3, e.4, ppd);
+        // 1) 已上屏的 (掩码, 笔色) 位图
+        let hit = BITMAPS.with(|c| {
+            c.borrow().get(&(key, key_color)).map(|e| {
+                (e.bmp.clone(), e.left, e.top, e.w, e.h)
+            })
+        });
+        if let Some((bmp, left, top, w, h)) = hit {
+            draw_bmp(g, &bmp, ox_px + left as f32, oy_px + top as f32, w, h, ppd, bitmap_ppd);
             pen += advances[i];
             continue;
         }
 
-        let advance0 = 0.0f32;
-        let offset0 = DWRITE_GLYPH_OFFSET::default();
-        let mut glyph_run = DWRITE_GLYPH_RUN {
-            fontFace: ManuallyDrop::new(Some(face.clone())),
-            fontEmSize: run.fontEmSize,
-            glyphCount: 1,
-            glyphIndices: &gid,
-            glyphAdvances: &advance0,
-            glyphOffsets: &offset0,
-            isSideways: run.isSideways,
-            bidiLevel: run.bidiLevel,
+        // 2) 掩码缓存（无颜色）
+        let mask = MASKS.with(|c| c.borrow_mut().get(&key)).or_else(|| {
+            let job = RasterJob {
+                face,
+                factory2: &f2,
+                glyph: gid,
+                ppem,
+                phase_x: 0.0,
+                color_glyph: false,
+                weight,
+            };
+            let m = coverage::raster(face, &f2, &job)?;
+            let arc = MASKS.with(|c| c.borrow_mut().insert(key, m));
+            Some(arc)
+        });
+        let Some(mask) = mask else {
+            // 栅格失败：整 run 回退 D2D（可能重画已画字形，罕见，可接受）。
+            return false;
         };
-        // `DWRITE_GLYPH_RUN.fontFace` 是 ManuallyDrop：clone 进来后必须自己放。
-        macro_rules! bail {
-            () => {{
-                unsafe { ManuallyDrop::drop(&mut glyph_run.fontFace) };
-                return false;
-            }};
-        }
-
-        let analysis = if let Some(f2) = &f2 {
-            f2.CreateGlyphRunAnalysis(
-                &glyph_run,
-                Some(&matrix),
-                rmode,
-                DWRITE_MEASURING_MODE_NATURAL,
-                DWRITE_GRID_FIT_MODE_ENABLED,
-                DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-                0.0,
-                0.0,
-            )
-        } else {
-            factory.CreateGlyphRunAnalysis(
-                &glyph_run,
-                ppd,
-                None,
-                rmode,
-                DWRITE_MEASURING_MODE_NATURAL,
-                0.0,
-                0.0,
-            )
-        };
-        let analysis = match analysis {
-            Ok(a) => a,
-            Err(e) => {
-                if log {
-                    minicard_shell::mlog!("DW analysis ERR glyph={gid}: {e:?}");
-                }
-                bail!();
-            }
-        };
-        let bounds: RECT = match analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1) {
-            Ok(b) => b,
-            Err(e) => {
-                if log {
-                    minicard_shell::mlog!("DW bounds ERR glyph={gid}: {e:?}");
-                }
-                bail!();
-            }
-        };
-        let w = bounds.right - bounds.left;
-        let h = bounds.bottom - bounds.top;
-        if w <= 0 || h <= 0 {
-            // 空格/纯空白字形：没有纹理，但 advance 照走。
-            unsafe { ManuallyDrop::drop(&mut glyph_run.fontFace) };
+        if mask.is_empty() {
             pen += advances[i];
             continue;
         }
-        if log {
-            minicard_shell::mlog!(
-                "DW glyph={gid} px={px:.2} bounds=({}, {}, {}, {}) size={}x{}",
-                bounds.left,
-                bounds.top,
-                bounds.right,
-                bounds.bottom,
-                w,
-                h
-            );
-        }
-        let mut alpha = vec![0u8; (w * h) as usize];
-        if let Err(e) = analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &bounds, &mut alpha) {
-            if log {
-                minicard_shell::mlog!("DW texture ERR glyph={gid}: {e:?}");
-            }
-            bail!();
-        }
 
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
-        for (idx, &a8) in alpha.iter().enumerate() {
-            // LUT 输出的是覆盖率；颜色必须和 col.a 一起预乘，否则通知淡入/ghost
-            // 的 alpha 会像 FT 现役路径一样被吞掉。
-            let a = lut[a8 as usize] as f32 / 255.0 * col.a;
-            bgra[idx * 4] = (col.b * a * 255.0).round() as u8;
-            bgra[idx * 4 + 1] = (col.g * a * 255.0).round() as u8;
-            bgra[idx * 4 + 2] = (col.r * a * 255.0).round() as u8;
-            bgra[idx * 4 + 3] = (a * 255.0).round() as u8;
+        // 3) 一次查表上色 + 建位图
+        let shaded = quant::shade(&mask, &table);
+        let mut bgra = vec![0u8; shaded.len() * 4];
+        for (j, v) in shaded.iter().enumerate() {
+            bgra[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-
+        let (w, h) = (mask.w, mask.h);
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -504,20 +375,15 @@ unsafe fn draw_run_dw(
             dpiY: g.dpi * g.scale,
         };
         let bmp = match rt.CreateBitmap(
-            D2D_SIZE_U { width: w as u32, height: h as u32 },
+            D2D_SIZE_U { width: w, height: h },
             Some(bgra.as_ptr() as *const c_void),
             (w * 4) as u32,
             &props,
         ) {
             Ok(b) => b,
-            Err(e) => {
-                if log {
-                    minicard_shell::mlog!("DW bitmap ERR glyph={gid}: {e:?}");
-                }
-                bail!();
-            }
+            Err(_) => return false,
         };
-        let entry = GlyphEntry { bmp, left: bounds.left, top: bounds.top, w: w as u32, h: h as u32 };
+        let entry = GlyphEntry { bmp, left: mask.left, top: mask.top, w, h };
         draw_bmp(
             g,
             &entry.bmp,
@@ -526,35 +392,53 @@ unsafe fn draw_run_dw(
             entry.w,
             entry.h,
             ppd,
+            bitmap_ppd,
         );
-        CACHE.with(|c| {
-            c.borrow_mut().insert(key, entry);
+        BITMAPS.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() > 4096 {
+                c.clear();
+            }
+            c.insert((key, key_color), entry);
         });
-        unsafe { ManuallyDrop::drop(&mut glyph_run.fontFace) };
         pen += advances[i];
     }
     true
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{dw_gain, dw_lut};
+/// 字形缓存用的 face 身份：字体文件 reference key + TTC face index + 合成位。
+///
+/// **必须带 index**：`msyh.ttc` 里同时有「雅黑」和「雅黑 UI」，只 hash 文件 key
+/// 会让两个 face 共用同一份字形缓存。
+pub(crate) unsafe fn face_identity(font_face: &IDWriteFontFace) -> Option<u64> {
+    let (key, index) = font_face_key(font_face)?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    index.hash(&mut h);
+    // 合成粗体/斜体是同一个 face 的不同栅格结果，必须进 key。
+    font_face.GetSimulations().0.hash(&mut h);
+    Some(h.finish())
+}
 
-    #[test]
-    fn b_gain_covers_ui_size_bands() {
-        // 小字加墨、15px 粗体收墨、13.5px 粗体不动。
-        assert!(dw_gain(13.0, 400, false) > 1.05);
-        assert!(dw_gain(11.0, 400, false) > dw_gain(13.0, 400, false));
-        assert!(dw_gain(15.0, 700, false) < 0.95);
-        assert_eq!(dw_gain(13.5, 700, false), 1.0);
-        // 浅底 12px 说明文字比白字分支多加一点。
-        assert!(dw_gain(12.0, 400, false) > dw_gain(12.0, 400, true));
+/// 只取 DWrite 字体文件的 reference key + face index（不读字体字节）。
+unsafe fn font_face_key(font_face: &IDWriteFontFace) -> Option<(Vec<u8>, u32)> {
+    let mut count = 0u32;
+    font_face.GetFiles(&mut count, None).ok()?;
+    if count == 0 {
+        return None;
     }
-
-    #[test]
-    fn b_lut_preserves_endpoints() {
-        let lut = dw_lut(true, false, 13.0);
-        assert_eq!(lut[0], 0);
-        assert_eq!(lut[255], 255);
+    let mut files: Vec<Option<windows::Win32::Graphics::DirectWrite::IDWriteFontFile>> =
+        vec![None; count as usize];
+    font_face
+        .GetFiles(&mut count, Some(files.as_mut_ptr()))
+        .ok()?;
+    let file = files.into_iter().flatten().next()?;
+    let mut key_ptr: *mut c_void = std::ptr::null_mut();
+    let mut key_size = 0u32;
+    file.GetReferenceKey(&mut key_ptr, &mut key_size).ok()?;
+    if key_ptr.is_null() || key_size == 0 {
+        return None;
     }
+    let key = slice::from_raw_parts(key_ptr as *const u8, key_size as usize).to_vec();
+    Some((key, font_face.GetIndex()))
 }

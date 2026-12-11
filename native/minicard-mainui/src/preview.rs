@@ -94,9 +94,6 @@ pub fn paint_card(
     accent: (u8, u8, u8),
     dark: bool,
 ) -> Result<()> {
-    // 卡片预览保持 DWrite：桌面真卡进程仍走 DWrite，预览不能先用 FreeType 变粗，
-    // 否则「主界面预览」和「桌面上的卡」字重对不上。
-    let _dwrite = minicard_draw::ft::dwrite_scope();
     let scale = scale.max(0.01);
     let radius = card_radius(scale);
     // 卡片逻辑尺寸：桌面卡的 Tokens 就是按这个尺寸算的，预览只叠一个缩放。
