@@ -5694,6 +5694,77 @@ mod gfx_tests {
         TextEngine::new_weights(&refs, "MiSans").ok()
     }
 
+    /// 一进程多窗（每窗一个 `Gfx`）：文字位图缓存不能跨窗口复用。
+    ///
+    /// 2026-12-11 十张卡全接 v4 后 live 第一次暴露：`dw.rs` 的上屏位图缓存键只有
+    /// (字形, 颜色)，位图却绑在某个窗口的 D2D 上下文上；下一个窗口复用它，
+    /// `EndDraw` 报 `D2DERR_WRONG_FACTORY`（0x88990012），整个绘制进程退出。
+    #[test]
+    fn 两个窗口交替画字不复用别的窗口的字形位图() {
+        let Some(h1) = hidden_window() else {
+            eprintln!("跳过：建不了窗口");
+            return;
+        };
+        let Some(h2) = hidden_window() else {
+            eprintln!("跳过：建不了第二个窗口");
+            unsafe {
+                let _ = DestroyWindow(h1);
+            }
+            return;
+        };
+        let mk = |hwnd: HWND| Gfx::new_scaled(hwnd, 240, 120, 96.0, 16.0, 1).ok();
+        let (Some(g1), Some(g2)) = (mk(h1), mk(h2)) else {
+            eprintln!("跳过：D3D/D2D 不可用");
+            unsafe {
+                let _ = DestroyWindow(h1);
+                let _ = DestroyWindow(h2);
+            }
+            return;
+        };
+        let te = TextEngine::from_system("Microsoft YaHei").expect("系统雅黑");
+        let spec = minicard_draw::layout::TextSpec {
+            s: "12:34".into(),
+            size: 32.0,
+            line_h: 38.0,
+            weight: 400,
+            wrap: false,
+            align: 0,
+            tabular: true,
+            spacing_em: 0.0,
+        };
+        let fg = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        // 交替画两轮：第二轮若命中「另一个窗口」的位图缓存，就是这次 live 退出的那个 bug。
+        for round in 0..2 {
+            for (i, g) in [&g1, &g2].iter().enumerate() {
+                g.begin().expect("begin");
+                minicard_draw::text::draw_text(
+                    g,
+                    &spec,
+                    8.0,
+                    8.0,
+                    200.0,
+                    40.0,
+                    minicard_draw::text::Mode::Clip,
+                    fg,
+                    &te,
+                )
+                .unwrap_or_else(|e| panic!("第 {round} 轮窗口 {i} 画字失败: {e:?}"));
+                g.end().unwrap_or_else(|e| {
+                    panic!("第 {round} 轮窗口 {i} EndDraw 失败（跨窗复用字形位图？）: {e:?}")
+                });
+            }
+        }
+        unsafe {
+            let _ = DestroyWindow(h1);
+            let _ = DestroyWindow(h2);
+        }
+    }
+
     /// 磁盘卡：1 / 3 / 5 盘 → 窗口 60 / 120 / 180（逻辑点），且每次都重造了 Gfx。
     #[test]
     fn 磁盘卡换高度真的改窗口尺寸并重建绘图() {

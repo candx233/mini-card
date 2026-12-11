@@ -61,7 +61,7 @@
 | `cargo check`（minicard-cards / minicard-bin） | 通过（仅 `liquid_demo.rs` 既有警告） |
 | `cargo check`（src-tauri，含主界面预览） | 通过 |
 | `cargo test` minicard-cards | **154 passed**（153 旧 + 1 新守卫） |
-| `cargo test` minicard-bin | **65 passed / 1 ignored**（含「空态与异常态各画出一行居中的字」，会 dump 真 Gfx 帧） |
+| `cargo test` minicard-bin | **66 passed / 1 ignored**（含「空态与异常态各画出一行居中的字」与多窗缓存回归；都会 dump 真 Gfx 帧） |
 | `cargo build --release` | 通过（≈40s） |
 
 ### 2.2 逐卡离屏 dump 对照（`--probe … --ss 1 --no-glass --dump`）
@@ -108,7 +108,35 @@
 - 玻璃底：`shots/before_glass_*.png` / `after_glass_*.png`；
 - 空态：`shots/status_empty_dark_4x.png`、`status_error_dark_4x.png`。
 
-## 3. 复跑
+## 4. 迁移后暴露的真机 bug：多窗口串 D2D 工厂（已修）
+
+**现象**：十张卡接上 v4 后，重启绘制进程 0.2s 就退出；日志停在「通知面板已建」，stderr：
+
+```
+Error: Error { code: HRESULT(0x88990012), message: "一起使用的对象必须创建自相同的工厂实例。" }
+```
+
+`0x88990012 = D2DERR_WRONG_FACTORY`，错误在 `EndDraw` 才浮出来。探针（一个进程一个 Gfx）
+全过，只有 live（一个进程 9 个 Gfx：8 卡 + Dock，外加通知面板）必挂。
+
+**根因**：`minicard-draw/src/dw.rs` 的上屏位图缓存 `BITMAPS` 键是 `(GlyphKey, 笔色)`，
+但位图是**窗口级设备资源**（每个 `Gfx` 有自己的 D2D factory / device context）。缓存是
+线程级共享的：窗口 A 画的字形位图，窗口 B 直接拿来 `DrawBitmap` → 跨工厂 → 失败。
+
+之前没暴露是因为 live 里只有通知面板用 `draw_text`（单窗口，缓存从不跨窗）；这一轮八张卡 +
+Dock 全部接上后，同一渲染线程第一次出现「多个窗口轮流用同一份位图缓存」。
+
+**修法**：缓存键加目标上下文身份 `g.d2d.as_raw() as usize`（与 `paint.rs` 里描边样式/位图
+缓存同一套做法），上限 4096 → 16384（每窗一套）。单窗口输出逐字节不变。
+
+**回归测试**：`live.rs::gfx_tests::两个窗口交替画字不复用别的窗口的字形位图` —— 两个隐藏窗
+各一个 `Gfx`，交替 `draw_text` 两轮，断言 `EndDraw` 不报错。已验证：去掉修复键时该测试以
+`0x88990012` 失败，加上后通过。
+
+> 这也是本轮最重要的教训：**渲染器改的是「一个窗口内」的路径，接线是「多窗口共享进程」的
+> 语义**；离屏探针覆盖不到跨窗口共享缓存，必须在 live 里真跑一次。
+
+## 5. 复跑
 
 ```powershell
 $d = ".engineering/card-render-migration-20261211"
@@ -125,7 +153,7 @@ cd native\minicard-cards; cargo test
 cd ..\minicard-bin; cargo test
 ```
 
-## 4. 未覆盖 / 遗留（本轮之外）
+## 6. 未覆盖 / 遗留（本轮之外）
 
 1. **Dock 名字气泡（hover）与空条提示**：代码已接 `draw_text`（与已探针覆盖的三处同一个
    入口），但探针没有「真 hover」与「零条目 dock」两种状态，本轮只有代码级保证。

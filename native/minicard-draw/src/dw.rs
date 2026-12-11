@@ -48,8 +48,13 @@ struct GlyphEntry {
 thread_local! {
     /// 掩码只存 alpha；键不含颜色/透明度。
     static MASKS: RefCell<MaskCache> = RefCell::new(MaskCache::new());
-    /// 上屏位图按 (掩码键, 笔色) 缓存；这是唯一仍按颜色分的缓存，有上限。
-    static BITMAPS: RefCell<HashMap<(GlyphKey, u32), GlyphEntry>> = RefCell::new(HashMap::new());
+    /// 上屏位图按 **(目标上下文, 掩码键, 笔色)** 缓存。
+    ///
+    /// 目标上下文身份不能省：live 一个进程里每张卡 / Dock / 通知面板各有一个 `Gfx`
+    /// （各自独立的 D2D 设备上下文），位图是**设备资源**，跨窗口复用会在 `EndDraw`
+    /// 报 `D2DERR_WRONG_FACTORY`（0x88990012）。2026-12-11 全面接 v4 后第一次暴露，
+    /// 因为此前同一进程里只有通知面板用这套缓存。
+    static BITMAPS: RefCell<HashMap<(usize, GlyphKey, u32), GlyphEntry>> = RefCell::new(HashMap::new());
     /// `hint_tier` 只依赖 (face, ppem)，读 gasp/maxp，算一次。
     static TIERS: RefCell<HashMap<(u64, u32), u8>> = RefCell::new(HashMap::new());
 }
@@ -300,6 +305,8 @@ unsafe fn draw_run_dw(
         Ok(r) => r,
         Err(_) => return false,
     };
+    // 位图绑在具体设备上下文上：缓存键必须带目标身份，否则窗口之间会串资源。
+    let target = g.d2d.as_raw() as usize;
 
     let col = g.brush.GetColor();
     let rgba = [
@@ -323,9 +330,9 @@ unsafe fn draw_run_dw(
         let (ox_px, oy_px) = (ox_px as f32, oy_px as f32);
         let key = GlyphKey::new(face_key, gid, ppem, ppd, tier, 0);
 
-        // 1) 已上屏的 (掩码, 笔色) 位图
+        // 1) 已上屏的 (掩码, 笔色) 位图（键含目标上下文，不跨窗口复用）
         let hit = BITMAPS.with(|c| {
-            c.borrow().get(&(key, key_color)).map(|e| {
+            c.borrow().get(&(target, key, key_color)).map(|e| {
                 (e.bmp.clone(), e.left, e.top, e.w, e.h)
             })
         });
@@ -396,10 +403,11 @@ unsafe fn draw_run_dw(
         );
         BITMAPS.with(|c| {
             let mut c = c.borrow_mut();
-            if c.len() > 4096 {
+            // 每窗一套：9 个窗口 × 几百字形 × 颜色档，上限放到 16k 再清
+            if c.len() > 16384 {
                 c.clear();
             }
-            c.insert((key, key_color), entry);
+            c.insert((target, key, key_color), entry);
         });
         pen += advances[i];
     }
