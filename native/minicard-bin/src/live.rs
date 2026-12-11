@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
@@ -352,7 +352,10 @@ struct CardWin {
     timing: DisplayTiming,
     /// `MC_FPS_LOG=1` 时的动画帧间隔采样（默认 None：不分配、不动）
     fps: Option<FpsProbe>,
-    /// 在 config.cards 里的下标（拖动/勾选要回写）
+    /// 对应的 `config.cards[i].id`。config 热载时按 id 对齐窗口（增/删/换序都不错卡）；
+    /// 面板窗为空串。
+    id: String,
+    /// 在 config.cards 里的下标（拖动/勾选要回写）；热载时按 id 重排。
     cfg_idx: usize,
     /// 该窗口的 DPI（客户区像素 → 逻辑点）
     dpi: f32,
@@ -1246,6 +1249,7 @@ fn spawn_notify_panel(
         timing: crate::display::detect(hwnd),
         // 面板也是卡窗口：`MC_FPS_LOG=1` 时同样采样它的动画帧间隔（量「200Hz 到底跑没跑到」用）
         fps: FpsProbe::enabled().then(FpsProbe::new),
+        id: String::new(),
         cfg_idx: usize::MAX,
         dpi,
         cover_at: now,
@@ -1492,6 +1496,260 @@ fn tick_ticker(now: Instant, dt: f32, hover: bool) {
     if st.target <= 0.0 && st.a <= 0.02 {
         *guard = None;
         TICKER_VISIBLE.store(false, Ordering::Relaxed);
+    }
+}
+
+/// 建一张桌面卡窗口。
+///
+/// 启动建窗与 config 热载「新启用一张卡」共用这一份，避免两套初始化漂移。
+/// 返回的 `CardWin` 已经显示、已经写进 `PINNED`；失败时已销毁半成品窗口。
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_card_window(
+    cfg: &Config,
+    cfg_idx: usize,
+    card: &config::CardInstance,
+    blur: f32,
+    topmost: bool,
+    cls: PCWSTR,
+    hinst: HINSTANCE,
+    dpi_sys: f32,
+    wshared: &wx::SharedWeather,
+    timing_seen: &mut Vec<(u32, &'static str)>,
+) -> Result<CardWin> {
+    let (win_w, win_h) = (card.size[0], card.size[1]);
+    let w_px = (win_w * dpi_sys / 96.0).round() as i32;
+    let h_px = (win_h * dpi_sys / 96.0).round() as i32;
+    let z = if topmost {
+        minicard_core::config::ZOrder::Top
+    } else {
+        cfg.settings.z_order
+    };
+    let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    if matches!(z, minicard_core::config::ZOrder::Top) {
+        ex |= WS_EX_TOPMOST;
+    }
+    let title: Vec<u16> = format!("MiniCardLive · {:?}", card.kind)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let hwnd = CreateWindowExW(
+        ex,
+        cls,
+        PCWSTR(title.as_ptr()),
+        WS_POPUP,
+        card.pos[0].round() as i32,
+        card.pos[1].round() as i32,
+        w_px,
+        h_px,
+        None,
+        None,
+        Some(hinst),
+        None,
+    )?;
+    let dpi = {
+        let d = GetDpiForWindow(hwnd);
+        if d == 0 {
+            dpi_sys as u32
+        } else {
+            d
+        }
+    } as f32;
+    let w_px = (win_w * dpi / 96.0).round() as u32;
+    let h_px = (win_h * dpi / 96.0).round() as u32;
+    let radius = radius_of(card.kind, win_w, win_h);
+    let mut gfx = match Gfx::new_scaled(hwnd, w_px, h_px, dpi, radius, ss_factor()) {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = DestroyWindow(hwnd);
+            return Err(e);
+        }
+    };
+    gfx.text_dx = 0.0;
+    // σ 跟外观页的「模糊」走（WUC 合成器背板）
+    gfx.set_backdrop_sigma(blur);
+
+    let now = Instant::now();
+    let state = match card.kind {
+        CardKind::Performance => State::Perf {
+            show_gpu: card.show_gpu,
+            tweens: [
+                net::Tween::with_ms(0.0, 0.0, now, 950.0),
+                net::Tween::with_ms(0.0, 0.0, now, 950.0),
+                net::Tween::with_ms(0.0, 0.0, now, 950.0),
+            ],
+        },
+        CardKind::Disks => State::Disks { warn90: card.warn90 },
+        CardKind::Clock => {
+            let mut c = clock::Clock::new();
+            let (_, _, _, hh, mm, _) = now_parts();
+            c.snap(hh, mm);
+            State::Clock(c)
+        }
+        CardKind::NetRate => State::Net(net::NetState::new(0.0, 0.0, now)),
+        CardKind::Pomodoro => State::Pomo(pomo_from_state(cfg.pomodoro.as_ref(), now)),
+        CardKind::Todo => State::Todo(todo_items(&card.todo)),
+        CardKind::Weather => State::Weather {
+            // 初值就取当前快照的 at：首次绘制之后只有「换了一版」才触发额外重绘
+            seen_at: wshared
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|s| s.at)
+                .unwrap_or(i64::MIN),
+        },
+        CardKind::Music => State::Music {
+            cover: None,
+            prev: None,
+            flip_t0: None,
+            flip_dir: 1.0,
+            flip_dir_run: 1.0,
+            demo_t0: None,
+            plan: music::FlipPlan::new(),
+            bad_cover: None,
+        },
+        CardKind::Calendar => {
+            let (y, m, d, _, _, _) = now_parts();
+            State::Calendar(calendar_of(y, m, d), 0, d)
+        },
+        CardKind::Notify => State::Notify {
+            motion: notify_card::Motion::new(),
+            show_body: cfg.settings.notify_show_body,
+            per_app: cfg.settings.notify_max_per_app.clamp(1, 3) as usize,
+            clear_armed: None,
+        },
+    };
+    // Desktop 档：插到 Progman/WorkerW 锚点正上方（被普通窗口压住 = 与真卡同层）
+    if matches!(z, minicard_core::config::ZOrder::Desktop) {
+        if let Err(e) = minicard_shell::desktop::insert_above_desktop(hwnd) {
+            minicard_shell::mlog!("桌面层插入失败: {e:?}");
+        }
+    }
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    PINNED.lock().unwrap().push((hwnd.0 as isize, card.pinned));
+    // 显示同步：按这张卡所在显示器探测刷新率（多屏可以不同档）
+    let timing = crate::display::detect(hwnd);
+    log_timing_once(&timing, timing_seen);
+    Ok(CardWin {
+        hwnd,
+        gfx: Some(gfx),
+        kind: card.kind,
+        w: win_w,
+        h: win_h,
+        state,
+        panel: false,
+        panel_anim: None,
+        panel_sigma: 0.0,
+        next_draw: Instant::now(),
+        refresh: Duration::from_millis(card.refresh_ms.clamp(200, 60_000)),
+        timing,
+        fps: FpsProbe::enabled().then(FpsProbe::new),
+        id: card.id.clone(),
+        cfg_idx,
+        dpi,
+        cover_at: Instant::now(),
+        covered: false,
+    })
+}
+
+/// 把每个卡窗的 `cfg_idx` 按 `id` 对到当前 config。
+///
+/// config 增删卡会移动后续下标；窗口必须按 id 认卡，否则「写回 pinned/pos/refresh」
+/// 会落到别的卡上（2026-12-10 起卡窗可以热增删）。
+fn remap_cfg_idx(wins: &mut [CardWin], cfg: &Config) {
+    for w in wins.iter_mut().filter(|w| !w.panel) {
+        if let Some((idx, _)) = cfg.cards.iter().enumerate().find(|(_, c)| c.id == w.id) {
+            w.cfg_idx = idx;
+        }
+    }
+}
+
+/// config 热载：让卡窗集合与 `cfg.cards` 里「启用且需要独立窗」的卡对齐。
+///
+/// 只增删差集、按 `id` 对齐：桌面卡片页的「显示在桌面」开关或卡片库的「添加/移除」
+/// 改的是同一条 config，绘制进程下一拍就补/撤对应窗口。
+///
+/// **不能退化成重启进程**：2026-12-10 用户反馈点一下开关「所有卡消失一下」——旧实现
+/// 在 `sync_cards` 里 stop+spawn，全部窗口重建期间桌面是空的。这里只动变化的那几张。
+#[allow(clippy::too_many_arguments)]
+unsafe fn reconcile_card_windows(
+    wins: &mut Vec<CardWin>,
+    cfg: &Config,
+    blur: f32,
+    topmost: bool,
+    cls: PCWSTR,
+    hinst: HINSTANCE,
+    dpi_sys: f32,
+    wshared: &wx::SharedWeather,
+    timing_seen: &mut Vec<(u32, &'static str)>,
+) {
+    let dock_notify = dock_notify_integrated(cfg);
+    let desired: Vec<(usize, &config::CardInstance)> = cfg
+        .cards
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.enabled && !(dock_notify && c.kind == CardKind::Notify))
+        .collect();
+
+    let unchanged = desired.len() == wins.iter().filter(|w| !w.panel).count()
+        && desired
+            .iter()
+            .all(|(_, c)| wins.iter().any(|w| !w.panel && w.id == c.id));
+    if unchanged {
+        // 只重排下标（config 里卡片的顺序可能变了：删中间一张、再加一张）。
+        remap_cfg_idx(wins, cfg);
+        return;
+    }
+
+    // 先撤掉不再需要显示的卡（按 id 判断，不按 index）。
+    let mut i = 0;
+    while i < wins.len() {
+        if wins[i].panel || desired.iter().any(|(_, c)| c.id == wins[i].id) {
+            i += 1;
+            continue;
+        }
+        let dead = wins.remove(i);
+        PINNED
+            .lock()
+            .unwrap()
+            .retain(|(h, _)| *h != dead.hwnd.0 as isize);
+        // 先放掉 Gfx（WUC 合成目标绑在 HWND 上）再销毁窗口，避免对已销毁窗口做合成清理。
+        let (dead_hwnd, dead_id, dead_kind) = (dead.hwnd, dead.id.clone(), dead.kind);
+        drop(dead);
+        let _ = DestroyWindow(dead_hwnd);
+        minicard_shell::mlog!("config 热载：撤下卡片窗 {dead_id} ({dead_kind:?})");
+    }
+
+    // 再补上新启用的；同时按 id 修正已有窗口的 cfg_idx。
+    for (idx, card) in desired {
+        if let Some(w) = wins.iter_mut().find(|w| !w.panel && w.id == card.id) {
+            w.cfg_idx = idx;
+            continue;
+        }
+        match create_card_window(
+            cfg, idx, card, blur, topmost, cls, hinst, dpi_sys, wshared, timing_seen,
+        ) {
+            Ok(w) => {
+                minicard_shell::mlog!("config 热载：补上卡片窗 {} ({:?})", w.id, w.kind);
+                wins.push(w);
+            }
+            Err(e) => minicard_shell::mlog!(
+                "config 热载：补卡片窗失败 {:?} ({:?}): {e:?}",
+                card.id,
+                card.kind
+            ),
+        }
+    }
+
+    // 拖拽中的窗口被撤掉：清掉拖拽态，别让 SetCapture 留在一个已销毁的 HWND 上。
+    let dragging_gone = DRAG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|d| !wins.iter().any(|w| w.hwnd.0 as isize == d.hwnd));
+    if dragging_gone {
+        *DRAG.lock().unwrap() = None;
+        let _ = ReleaseCapture();
+        crate::guide::hide();
     }
 }
 
@@ -1768,6 +2026,7 @@ pub fn run(
                 refresh: Duration::from_millis(card.refresh_ms.clamp(200, 60_000)),
                 timing,
                 fps: FpsProbe::enabled().then(FpsProbe::new),
+                id: card.id.clone(),
                 cfg_idx,
                 dpi,
                 cover_at: Instant::now(),
@@ -2599,6 +2858,9 @@ pub fn run(
                 if now_m != cfg_mtime {
                     cfg_mtime = now_m;
                     let nc = Config::load();
+                    // 卡片可能被增删/换序：先把窗口的 cfg_idx 按 id 对齐到新 config。
+                    // 不先对齐的话，下面按 index 读 card.pinned/pos/refresh 会串到别的卡上。
+                    remap_cfg_idx(&mut wins, &nc);
                     set_notify_enabled(notify_wanted(&nc));
                     SNAP_ON.store(nc.settings.snap_on_drag, std::sync::atomic::Ordering::Relaxed);
                     SNAP_GAP.store(
@@ -2716,6 +2978,19 @@ pub fn run(
                             || a.notify != b.notify
                     };
                     cfg = nc;
+                    // 卡片增删：按 id 对齐窗口集合，只补/撤差集（不重启进程 → 不闪）。
+                    // 桌面卡片页「显示在桌面」、卡片库「添加/移除」都走这条。
+                    reconcile_card_windows(
+                        &mut wins,
+                        &cfg,
+                        blur,
+                        topmost,
+                        cls,
+                        hinst.into(),
+                        dpi_sys,
+                        &wshared,
+                        &mut timing_seen,
+                    );
                     // 只有尺寸/条目数/位置/圆角等几何项才重建 Dock 窗（含 Gfx）。
                     // 模糊/白纱变化绝不走这里 —— 重建 swapchain 会留一帧空档，就是「Dock 闪」。
                     if dock_geom_changed {
@@ -4770,8 +5045,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DESTROY => {
+            // 卡窗现在会被 config 热载**动态销毁**（切换「显示在桌面」/ 卡片库增删）。
+            // 以前这里无条件 PostQuitMessage：销毁任意一张卡都会让整个绘制进程退出，
+            // 表现为「所有卡消失」。进程退出统一走 clean_exit()/ESC。
             crate::guide::hide();
-            PostQuitMessage(0);
             LRESULT(0)
         }
         // 显示器增删 / 每显示器 DPI 变化：只入队，真正的重采样在主循环做（能借用 wins/cfg）
@@ -5383,6 +5660,7 @@ mod gfx_tests {
             refresh: Duration::from_millis(5000),
             timing: DisplayTiming::new(60, crate::display::TimingSource::Fallback),
             fps: None,
+            id: String::new(),
             cfg_idx: 0,
             dpi,
             cover_at: Instant::now(),

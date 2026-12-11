@@ -2447,9 +2447,12 @@ fn stop_native_cards() {
     }
 }
 
-/// config ↔ 卡片窗口双向同步：enabled 的保证存在，禁用/删掉的关掉
-/// 上一次交给绘制进程的「启用卡 id 列表」：变了就重启进程，
-/// 否则主界面里的开关只改了 config，原生窗口不会增减（= 用户说的「按钮失效」）
+/// config ↔ 卡片窗口双向同步：enabled 的保证存在，禁用/删掉的关掉。
+///
+/// 上一次交给绘制进程的「启用卡 id 列表」：变了只记日志，**不重启进程**。
+/// `minicard-bin --live` 自己按 config mtime 对齐窗口集合（见 `live.rs` 的
+/// `reconcile_card_windows`）；以前在这里 stop+spawn 会让用户点一下「显示在桌面」
+/// 就看到桌面上所有卡一起消失再出现（2026-12-10 反馈）。
 static NATIVE_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn sync_cards(app: &AppHandle, cfg: &Config) {
@@ -2469,15 +2472,31 @@ fn sync_cards(app: &AppHandle, cfg: &Config) {
         {
             let mut last = NATIVE_IDS.lock().unwrap();
             if *last != want {
-                // 已经跑着的进程不会给自己加/删窗口 → 直接重启（新集合 = 新窗口布局）
-                let had = !last.is_empty();
+                spawn_log(&format!(
+                    "card set changed → live 热载增删（{} → {} 张）",
+                    last.len(),
+                    want.len()
+                ));
                 *last = want.clone();
-                if had || NATIVE_CHILD.lock().unwrap().is_some() {
-                    stop_native_cards();
-                }
             }
         }
-        ensure_native_cards(app, cfg);
+        // 活着的绘制进程会自己热载；只有进程没起来/已经退出时才拉起。
+        let dead = {
+            let mut guard = NATIVE_CHILD.lock().unwrap();
+            match guard.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(_)) => {
+                        *guard = None;
+                        true
+                    }
+                    _ => false,
+                },
+                None => true,
+            }
+        };
+        if dead {
+            ensure_native_cards(app, cfg);
+        }
         return;
     }
     stop_native_cards();
