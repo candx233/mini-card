@@ -91,6 +91,67 @@ fn copy_database() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+// ───────────────────────── 临时库启动清理 ─────────────────────────
+
+/// 启动时清理崩溃残留的临时通知库目录（`%TEMP%\minicard-wpn-<pid>-<stamp>`）。
+///
+/// 正常路径 `for_notification` 读完就 `remove_dir_all`，只有进程崩在「点通知」那条路径上
+/// 才会残留。只删**超过 `older_than` 岁**的（按目录 mtime）：正在点的那一份是刚建的，
+/// 年龄远小于阈值，不会被误删；名字不是本程序口径的目录一律不动；删不掉的（被占用 /
+/// 权限不足）直接跳过，不 panic。返回真正删掉的目录数。
+pub fn cleanup_stale_temp(older_than: std::time::Duration) -> usize {
+    cleanup_stale_temp_in(&std::env::temp_dir(), older_than)
+}
+
+/// 拆出目录参数，单测在私有目录里跑同一条逻辑（不去碰真实 `%TEMP%` 里正在用的那份）。
+fn cleanup_stale_temp_in(dir: &Path, older_than: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_temp_db_name(name) {
+            continue;
+        }
+        let Ok(md) = e.metadata() else { continue };
+        if !md.is_dir() {
+            continue;
+        }
+        let Ok(mtime) = md.modified() else { continue };
+        // 时钟回拨/未来时间 → `duration_since` 报错：宁可不删
+        let Ok(age) = now.duration_since(mtime) else {
+            continue;
+        };
+        if age < older_than {
+            continue;
+        }
+        if std::fs::remove_dir_all(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// `copy_database` 的目录名口径：`minicard-wpn-<pid>-<stamp>`，两段都必须是十进制数字。
+/// 做结构校验而不是只认前缀：`minicard-wpn-backup` / `minicard-wpn-debug-1` 这类不许删。
+fn is_temp_db_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("minicard-wpn-") else {
+        return false;
+    };
+    let Some((pid, stamp)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !stamp.is_empty()
+        && pid.len() <= 10
+        && stamp.len() <= 20
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && stamp.bytes().all(|b| b.is_ascii_digit())
+}
+
 // ───────────────────────── winsqlite3 动态绑定 ─────────────────────────
 
 const SQLITE_OK: i32 = 0;
@@ -377,5 +438,42 @@ mod tests {
     #[test]
     fn 未知实体原样保留() {
         assert_eq!(unescape_xml("a &unknown; b"), "a &unknown; b");
+    }
+
+    /// P1-3：启动清理只删**够旧且名字合规**的临时库目录。
+    ///
+    /// 私有沙箱里造 4 个目录：旧的本程序临时库（该删）、刚建的本程序临时库（正在用，不许删）、
+    /// 名字不合规的 `minicard-wpn-backup`（不许删）、别的程序的目录（不许删）。
+    /// 年龄用「先建旧目录 → 睡 400ms → 建新目录」构造，不去改系统 mtime。
+    #[test]
+    fn 启动清理只删够旧的临时库目录() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("minicard-wpn-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("建沙箱目录");
+
+        let old = root.join(format!("minicard-wpn-{}-{}", std::process::id(), 1));
+        let fresh = root.join(format!("minicard-wpn-{}-{}", std::process::id(), 2));
+        let odd_name = root.join("minicard-wpn-backup");
+        let unrelated = root.join("wpndatabase-other");
+        for d in [&old, &odd_name, &unrelated] {
+            std::fs::create_dir_all(d).expect("建子目录");
+        }
+        // 先让 old / odd_name / unrelated 越过 250ms 阈值
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        // 再建「正在用」的那一份：刚建，年龄 ≈ 0
+        std::fs::create_dir_all(&fresh).expect("建新子目录");
+
+        let removed = cleanup_stale_temp_in(&root, std::time::Duration::from_millis(250));
+
+        assert_eq!(removed, 1, "只该删掉那个旧的临时库目录");
+        assert!(!old.exists(), "超过阈值的临时库应删掉");
+        assert!(fresh.exists(), "刚建的临时库可能在用，不能删");
+        assert!(odd_name.exists(), "名字不是 pid-stamp 口径的目录不能删");
+        assert!(unrelated.exists(), "别的程序的目录不能删");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -137,7 +137,7 @@ fn notify_wanted(cfg: &Config) -> bool {
 /// 通知是否由 Dock 承接（2026-11-26）：Dock 开着、走原生绘制、且 `dock.notify` 打开。
 /// 此时不再单独建通知卡窗口，通知改由 Dock 端头铃铛 + 贴靠面板承载。
 fn dock_notify_integrated(cfg: &Config) -> bool {
-    cfg.dock.enabled && cfg.dock.native && cfg.dock.notify
+    cfg.dock.enabled && cfg.dock.notify
 }
 
 /// 从 config 恢复番茄钟（0.1.3 持久化）：run 态按绝对结束时刻补偿；end 已过 = 「本轮完成」。
@@ -361,6 +361,9 @@ struct CardWin {
     /// 直接跳过重绘（露出来立刻补一帧）。
     cover_at: Instant,
     covered: bool,
+    /// 上一次绘制失败的 `(错误码, 上次打日志时刻, 连续失败次数)`：同一张卡连续失败
+    /// 不每帧刷日志（同码 1 次/秒），错误码变了或恢复后再失败就立刻打。`None` = 没失败过。
+    draw_err: Option<(i32, Instant, u32)>,
 }
 
 /// Dock 自绘窗口（D0：静态条；D1 接 hover 放大）
@@ -670,6 +673,63 @@ pub fn radius_of(kind: CardKind, w: f32, h: f32) -> f32 {
         CardKind::Calendar => calendar::Tokens::cal(w, h).radius,
         CardKind::Notify => notify_card::Tokens::notify(w, h).radius,
     }
+}
+
+/// 按窗口几何造一份能画的 `Gfx`（建窗 / 绘制失败重建共用同一条路径，别各写一份）。
+///
+/// `Gfx` 的 swapchain、D2D 目标位图、layer 池都是按「窗口 + 这一份上下文」建的：
+/// 绘制中途报错后 layer 深度可能停在半空、`BeginDraw` 也没有配对的 `EndDraw`，
+/// 这份上下文不能再画，只能整份重造（见 `recover_card_gfx`）。
+/// 调用前旧的那份必须已经 `detach()` 并 drop 干净（同一 HWND 再建 WUC 目标会撞车）。
+fn new_card_gfx(hwnd: HWND, w: f32, h: f32, dpi: f32, kind: CardKind, blur: f32) -> Result<Gfx> {
+    let w_px = (w * dpi / 96.0).round().max(1.0) as u32;
+    let h_px = (h * dpi / 96.0).round().max(1.0) as u32;
+    let mut g = Gfx::new_scaled(hwnd, w_px, h_px, dpi, radius_of(kind, w, h), ss_factor())?;
+    g.text_dx = 0.0;
+    // σ 跟外观页的「模糊」走（WUC 合成器背板）
+    g.set_backdrop_sigma(blur);
+    Ok(g)
+}
+
+/// 单卡绘制失败的恢复：把画坏的 `Gfx`（layer 栈 / 未配对的 `BeginDraw`）整份丢掉，
+/// 用 `new_card_gfx` 重造这一张，下一拍接着画；日志按卡限流（同码 1 次/秒）。
+///
+/// 以前帧循环里是 `draw_one(...)?`：任意一张卡报错都冒到 `run()` → 整个 minicard-bin 退出、
+/// 主程序再拉起，用户看到所有卡一起消失/闪一下（0.1.6 P1-1）。完整 device-lost（整块
+/// D3D 设备没了）的重建不在本版，这里只保证「一张卡不带走全部」。
+fn recover_card_gfx(win: &mut CardWin, err: &windows::core::Error, blur: f32, now: Instant) {
+    let code = err.code().0;
+    let code_u = code as u32;
+    // 连续失败次数 + 这次要不要打日志：同码 1 次/秒，换码/恢复后再失败立刻打
+    let (n, log_it) = match win.draw_err {
+        Some((c, t, n)) if c == code => (n + 1, now.duration_since(t) >= Duration::from_secs(1)),
+        _ => (1, true),
+    };
+    win.draw_err = match win.draw_err {
+        Some((_, t, _)) if !log_it => Some((code, t, n)),
+        _ => Some((code, now, n)),
+    };
+    // 旧 Gfx 先 detach 再 drop：同一 HWND 再建 WUC 目标会报 WINDOW_ALREADY_COMPOSED
+    // （layer 栈也随之丢弃，新 Gfx 的 depth 从 0 起）
+    if let Some(old) = win.gfx.take() {
+        old.detach();
+    }
+    let rebuilt = new_card_gfx(win.hwnd, win.w, win.h, win.dpi, win.kind, blur);
+    if log_it {
+        let id = if win.id.is_empty() { "-" } else { win.id.as_str() };
+        match &rebuilt {
+            Ok(_) => minicard_shell::mlog!(
+                "卡绘制失败（id {id} kind {:?}，错误 0x{code_u:08X}，第 {n} 次）：已重建该卡 Gfx，下一拍继续",
+                win.kind
+            ),
+            Err(e) => minicard_shell::mlog!(
+                "卡绘制失败（id {id} kind {:?}，错误 0x{code_u:08X}，第 {n} 次）：重建 Gfx 也失败（0x{:08X}），1s 后重试",
+                win.kind,
+                e.code().0 as u32
+            ),
+        }
+    }
+    win.gfx = rebuilt.ok();
 }
 
 /// 采样多久没有新值算「数据异常」。
@@ -1266,6 +1326,7 @@ fn spawn_notify_panel(
         dpi,
         cover_at: now,
         covered: false,
+        draw_err: None,
     };
     // 面板默认隐藏：起雾动画从「清晰」起步，σ 归零
     if let Some(g) = win.gfx.as_ref() {
@@ -1566,19 +1627,13 @@ unsafe fn create_card_window(
             d
         }
     } as f32;
-    let w_px = (win_w * dpi / 96.0).round() as u32;
-    let h_px = (win_h * dpi / 96.0).round() as u32;
-    let radius = radius_of(card.kind, win_w, win_h);
-    let mut gfx = match Gfx::new_scaled(hwnd, w_px, h_px, dpi, radius, ss_factor()) {
+    let gfx = match new_card_gfx(hwnd, win_w, win_h, dpi, card.kind, blur) {
         Ok(g) => g,
         Err(e) => {
             let _ = DestroyWindow(hwnd);
             return Err(e);
         }
     };
-    gfx.text_dx = 0.0;
-    // σ 跟外观页的「模糊」走（WUC 合成器背板）
-    gfx.set_backdrop_sigma(blur);
 
     let now = Instant::now();
     let state = match card.kind {
@@ -1660,6 +1715,7 @@ unsafe fn create_card_window(
         dpi,
         cover_at: Instant::now(),
         covered: false,
+        draw_err: None,
     })
 }
 
@@ -1784,6 +1840,11 @@ pub fn run(
     let mut tween_t0: Option<Instant> = None;
     // 通知卡总开关：关着时即使 config 里有通知卡，也不启动轮询
     set_notify_enabled(notify_wanted(&cfg));
+    // 验收钩子 `MC_TEST_DRAW_ERR=1`：让第一张要画的卡下一次绘制失败一次（见 `draw_one`）。
+    // 只在启动时读一次环境变量；不设时后面每帧只是一次 Relaxed 原子读，行为与以前一致。
+    if std::env::var_os("MC_TEST_DRAW_ERR").is_some() {
+        TEST_DRAW_ERR.store(true, Ordering::Relaxed);
+    }
     // 层级以 config 的 z_order 为准；`--live-topmost` 只是取证覆盖
     let z = if topmost {
         minicard_core::config::ZOrder::Top
@@ -1821,6 +1882,13 @@ pub fn run(
             }
             Err(e) => minicard_shell::mlog!("单实例互斥量创建失败: {e:?}"),
         }
+    }
+
+    // 启动清理：点通知时会把系统通知库拷到 `%TEMP%\minicard-wpn-<pid>-<stamp>`，正常读完即删；
+    // 进程崩在点击路径才会残留。这里顺手清掉超过 1 小时的（正在点的那份 mtime 是新的，不动）。
+    let stale = minicard_core::notify_launch::cleanup_stale_temp(Duration::from_secs(3600));
+    if stale > 0 {
+        minicard_shell::mlog!("启动清理：删掉 {stale} 个残留的临时通知库目录");
     }
 
     let snap: SharedSnap = data::spawn_sampler();
@@ -1952,13 +2020,7 @@ pub fn run(
                     d
                 }
             } as f32;
-            let w_px = (win_w * dpi / 96.0).round() as u32;
-            let h_px = (win_h * dpi / 96.0).round() as u32;
-            let radius = radius_of(card.kind, win_w, win_h);
-            let mut gfx = Gfx::new_scaled(hwnd, w_px, h_px, dpi, radius, ss_factor())?;
-            gfx.text_dx = 0.0;
-            // σ 跟外观页的「模糊」走（WUC 合成器背板）
-            gfx.set_backdrop_sigma(blur);
+            let gfx = new_card_gfx(hwnd, win_w, win_h, dpi, card.kind, blur)?;
 
             // 玻璃缓存：建窗后由 reslice 一次切好（固定 pad + 1/6 降采样），
             // 之后模糊滑条逐帧只糊小图，不再重切壁纸（见 reblur）。
@@ -2043,22 +2105,22 @@ pub fn run(
                 dpi,
                 cover_at: Instant::now(),
                 covered: false,
+                draw_err: None,
             });
         }
         // 磁吸参数 + 辅助线窗口
         SNAP_ON.store(cfg.settings.snap_on_drag, std::sync::atomic::Ordering::Relaxed);
         SNAP_GAP.store(cfg.settings.card_gap.round() as i32, std::sync::atomic::Ordering::Relaxed);
         let _ = crate::guide::ensure_overlay();
-        // ── Dock 自绘（dock.enabled && dock.native） ──
+        // ── Dock 自绘（唯一路径：dock.enabled） ──
         minicard_shell::mlog!(
-            "dock 配置：enabled={} native={} items={} path={:?}",
+            "dock 配置：enabled={} items={} path={:?}",
             cfg.dock.enabled,
-            cfg.dock.native,
             cfg.dock.items.len(),
             minicard_core::config::path()
         );
         let mut dock_win: Option<DockWin> = None;
-        if cfg.dock.enabled && cfg.dock.native {
+        if cfg.dock.enabled {
             let d = cfg.dock.clone();
             let dk = minicard_cards::dock::Tokens::dock(&d);
             let w_px = (dk.w * dpi_sys / 96.0).round() as i32;
@@ -2217,7 +2279,7 @@ pub fn run(
         // 通知面板：常驻隐藏窗（铃铛点开）。窗口类名与卡相同 → 全局热键枚举得到，
         // 主程序那边会把它固定隐藏（见 src-tauri 的 toggle_cards）。
         // 只要走原生 Dock 就先建好（`dock.notify` 动态开关时不用重启）。
-        if cfg.dock.native {
+        {
             match spawn_notify_panel(cls, hinst, &cfg, blur, dpi_sys) {
                 Ok(panel) => wins.push(panel),
                 Err(e) => minicard_shell::mlog!("通知面板创建失败: {e:?}"),
@@ -3018,7 +3080,7 @@ pub fn run(
                         if let Some(p) = wins.iter().find(|w| w.panel) {
                             apply_z(p.hwnd, cfg.dock.z);
                         }
-                        if cfg.dock.enabled && cfg.dock.native && cfg.dock.notify {
+                        if cfg.dock.enabled && cfg.dock.notify {
                             if PANEL_OPEN.load(Ordering::Relaxed) {
                                 panel_show(&mut wins, &cfg);
                             }
@@ -3752,8 +3814,23 @@ pub fn run(
                         win.panel_sigma = k;
                     }
                 }
+                // 上次绘制失败、连 Gfx 都没重建回来（典型是整块 D3D 设备丢了；完整 device-lost
+                // 恢复不在本版）：按 1s 节拍重试这一张，别留一张永远空白的卡。
+                if win.gfx.is_none() {
+                    match new_card_gfx(win.hwnd, win.w, win.h, win.dpi, win.kind, blur) {
+                        Ok(g) => win.gfx = Some(g),
+                        Err(_) => {
+                            // 第一次失败时 `recover_card_gfx` 已经打过一行；这里不重复刷日志
+                            win.next_draw = now + Duration::from_secs(1);
+                            if win.next_draw < earliest {
+                                earliest = win.next_draw;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let st_draw_t0 = Instant::now();
-                let animating = draw_one(
+                let drew = draw_one(
                     win,
                     &snap,
                     &wshared,
@@ -3764,14 +3841,44 @@ pub fn run(
                     (y, mo, d, hh, mm),
                     &date,
                     &lunar_txt,
-                )?;
+                );
                 st_draws += 1;
                 st_draw_us += st_draw_t0.elapsed().as_micros() as u64;
-                if let Some(g) = win.gfx.as_ref() {
-                    st_end_us += (g.t_end_raw.get() * 1000.0) as u64;
-                    st_present_us += (g.t_present.get() * 1000.0) as u64;
-                }
-                st_kind_draws[kind_index(win.kind)] += 1;
+                let animating = match drew {
+                    Ok(animating) => {
+                        // 上一次失败过 → 这拍画成了：记一行恢复（正常路径不写）
+                        if win.draw_err.take().is_some() {
+                            let id = if win.id.is_empty() { "-" } else { win.id.as_str() };
+                            minicard_shell::mlog!("卡绘制恢复（id {id} kind {:?}），继续出帧", win.kind);
+                        }
+                        if let Some(g) = win.gfx.as_ref() {
+                            st_end_us += (g.t_end_raw.get() * 1000.0) as u64;
+                            st_present_us += (g.t_present.get() * 1000.0) as u64;
+                        }
+                        st_kind_draws[kind_index(win.kind)] += 1;
+                        animating
+                    }
+                    Err(e) => {
+                        // 单卡绘制失败只影响这一张（P1-1）：重建它的 Gfx、下一拍继续画，
+                        // 其他卡和 Dock 完全不受影响。以前这里是 `draw_one(...)?`：任意一张卡
+                        // 报错都冒到 `run()`，整个 minicard-bin 退出、十张卡一起消失/闪一下。
+                        recover_card_gfx(win, &e, blur, now);
+                        // 连续失败时逐步拉长重试间隔（最多 2s）：既不让用户为一次错误等太久，
+                        // 也不让「每次都失败」的坏状态把重建 Gfx 跑成热循环。
+                        let fails = win.draw_err.map(|(_, _, n)| n).unwrap_or(1).min(10) as u64;
+                        win.next_draw = now
+                            + if win.gfx.is_some() {
+                                // 建回来了就尽快补这一帧（第一次失败只等 200ms）
+                                Duration::from_millis(200 * fails)
+                            } else {
+                                Duration::from_secs(1)
+                            };
+                        if win.next_draw < earliest {
+                            earliest = win.next_draw;
+                        }
+                        continue;
+                    }
+                };
                 // 动画中按显示器节拍：短动效（待办勾选/FLIP、翻月、时钟翻位）每显示帧一步；
                 // 连续补间（性能/网络条、音乐播放、番茄钟进度）按 max(1,floor(hz/60)) 帧抽帧
                 // （保证 ≥60fps，别让常驻卡白烧 CPU）；静置按卡片自己的 refresh。
@@ -3878,6 +3985,14 @@ pub fn run(
     }
 }
 
+/// `MC_TEST_DRAW_ERR=1` 的验收开关：`run()` 读一次环境变量后置位，由 `draw_one` 消费一次。
+/// 默认 false：正常路径只有一次 Relaxed 原子读，不改变任何行为。
+static TEST_DRAW_ERR: AtomicBool = AtomicBool::new(false);
+
+/// `D2DERR_WRONG_STATE`（0x88990001）：`BeginDraw` 没配 `EndDraw` 时最常报的一个。
+/// `MC_TEST_DRAW_ERR` 注入也用它，日志里能一眼认出来是台架而不是真故障。
+const D2DERR_WRONG_STATE: i32 = 0x8899_0001u32 as i32;
+
 #[allow(clippy::too_many_arguments)]
 fn draw_one(
     win: &mut CardWin,
@@ -3896,6 +4011,17 @@ fn draw_one(
     let Some(gfx) = win.gfx.as_ref() else {
         return Ok(false);
     };
+    // 验收钩子（`MC_TEST_DRAW_ERR=1`，见 `run()`）：让某一张卡这次绘制失败一次。
+    // 先 `begin()` 再返回错误、故意不配 `EndDraw` —— 这正是真实 paint 中途报错留下的
+    // 「上下文不能再画」的坏状态，用来验证单卡失败不带走进程、且该卡下一拍自己恢复。
+    // 未设环境变量时这里只是一次 Relaxed 原子读，不改变任何行为。
+    if TEST_DRAW_ERR.swap(false, Ordering::Relaxed) {
+        gfx.begin()?;
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(D2DERR_WRONG_STATE),
+            "MC_TEST_DRAW_ERR 注入的绘制错误（只失败一次）",
+        ));
+    }
     // 背板由合成器给（真背板 + GPU 模糊），内容层不再画壁纸切片
     let glass_pair: Option<(&ID2D1Bitmap1, D2D_RECT_F)> = None;
     // 性能 / 磁盘 / 网络：采样没到 → 「等待数据…」，3.5s 没新值 → 「数据异常」。
@@ -5677,6 +5803,7 @@ mod gfx_tests {
             dpi,
             cover_at: Instant::now(),
             covered: false,
+            draw_err: None,
         })
     }
 

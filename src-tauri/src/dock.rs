@@ -96,57 +96,6 @@ pub fn ensure_icon(item: &DockItem) -> Option<PathBuf> {
     }
 }
 
-/// 自定义图标：把用户选的图片转成 PNG 存进图标目录（asset 协议只覆盖 icons/**）。
-/// 文件名带**内容指纹** —— 同名覆盖会被 WebView 的 asset 缓存住，重选图标看着没变。
-/// 只缩不放：大图等比缩到 ≤256，小图保持原样（48 档在 150% 缩放下也够清晰）。
-pub fn custom_icon(id: &str, src: &str) -> Result<String, String> {
-    let p = PathBuf::from(win_path(src));
-    let bytes = std::fs::read(&p).map_err(|e| format!("读不了这个文件：{e}"))?;
-    let img = image::load_from_memory(&bytes).map_err(|e| format!("不是能识别的图片：{e}"))?;
-    let (w, h) = (img.width().max(1), img.height().max(1));
-    let k = (256.0 / w.max(h) as f32).min(1.0);
-    let (nw, nh) = (
-        ((w as f32) * k).round().max(1.0) as u32,
-        ((h as f32) * k).round().max(1.0) as u32,
-    );
-    let img = if nw < w || nh < h {
-        img.resize(nw, nh, image::imageops::FilterType::Lanczos3)
-    } else {
-        img
-    };
-    let dir = icons_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let tag = sanitize_id(id);
-    let stamp = fnv1a_hex_bytes(&bytes);
-    let out = dir.join(format!("custom_{}_{}.png", tag, &stamp[..8]));
-    img.save_with_format(&out, image::ImageFormat::Png)
-        .map_err(|e| format!("写图标失败：{e}"))?;
-    // 同一 id 的旧指纹图标顺手清掉（来回换图标不会把 icons/ 越积越多）
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        let prefix = format!("custom_{}_", tag);
-        for e in rd.flatten() {
-            let path = e.path();
-            if path != out && e.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-    Ok(out.to_string_lossy().to_string())
-}
-
-/// 文件名里的 id 白名单（id 本来就只含 [0-9a-f]；防手改 config 带入奇怪字符）
-fn sanitize_id(id: &str) -> String {
-    let s: String = id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    if s.is_empty() {
-        "item".to_string()
-    } else {
-        s
-    }
-}
-
 /// 提取图标 → PNG（三档择优；见文件头注释）
 fn extract_icon_png(path: &str, out: &std::path::Path) -> Result<(), String> {
     if let Some(dir) = out.parent() {
@@ -312,7 +261,6 @@ fn save_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), S
 }
 
 /// ShellExecuteW 启动条目（exe / lnk / 文件夹 / URL）
-#[allow(dead_code)] // C 段 dock_action 命令接线
 pub fn launch(item: &DockItem) -> Result<(), String> {
     if item.path.trim().is_empty() {
         return Err("路径为空".into());
@@ -364,72 +312,6 @@ unsafe fn proc_exe(pid: u32) -> String {
 }
 
 // ─── C 段：条目标识 / 显示名 / 打开所在文件夹 / 桌面图标显隐 ───
-
-/// 8 位短 id（时间 + 计数器混合；不引 uuid 依赖）。dock_add 里会再查一次重
-pub fn short_id() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static SEQ: AtomicU32 = AtomicU32::new(0);
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed) as u64;
-    let x = t ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    format!("{:08x}", (x ^ (x >> 32)) as u32)
-}
-
-/// 显示名：`.exe/.lnk` 取主文件名；文件夹取末级目录；URL 取主机名（去 www.）；
-/// 取不出来（空 / 盘根）就原样返回，绝不留空串
-pub fn display_name(path: &str) -> String {
-    let p = path.trim();
-    if p.is_empty() {
-        return String::new();
-    }
-    if is_url(p) {
-        let rest = p.split("://").nth(1).unwrap_or(p);
-        let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        let host = host.trim_start_matches("www.");
-        return if host.is_empty() {
-            p.to_string()
-        } else {
-            host.to_string()
-        };
-    }
-    let base = win_path(p);
-    let trimmed = base.trim_end_matches('\\');
-    if trimmed.is_empty() {
-        return base;
-    }
-    let name = trimmed.rsplit('\\').next().unwrap_or(trimmed).to_string();
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 4 => stem.to_string(),
-        _ => name,
-    }
-}
-
-/// 「打开所在文件夹」：文件 → `explorer /select` 定位到它；文件夹 → 直接开。
-/// 走 `raw_arg` 是为了让 `/select,"D:\带 空格\a.exe"` 原样进命令行（std 的自动加引号会把整串包起来，explorer 不认）
-pub fn reveal(path: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    let p = win_path(path.trim());
-    if p.is_empty() {
-        return Err("路径为空".into());
-    }
-    if is_url(&p) {
-        return Err("网址没有「所在文件夹」".into());
-    }
-    let raw = if PathBuf::from(&p).is_dir() {
-        format!("\"{p}\"")
-    } else {
-        format!("/select,\"{p}\"")
-    };
-    Command::new("explorer.exe")
-        .raw_arg(raw)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("打开资源管理器失败：{e}"))
-}
 
 const EXPLORER_ADV: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 const HIDE_ICONS: &str = "HideIcons";
@@ -784,107 +666,6 @@ pub fn running_set() -> std::collections::HashSet<String> {
     visible_windows().into_iter().map(|(_, exe)| exe).collect()
 }
 
-/// 目标应用的可见顶层窗口，**前台那个排最前**（匹配规则见 `same_app`）；
-/// 带标题、有实际面积、非 IME 之类的辅助窗才算候选
-fn windows_of(item_key: &str) -> Vec<isize> {
-    use ws::UI::WindowsAndMessaging as wam;
-    let fg = unsafe { wam::GetForegroundWindow() } as isize;
-    let mut hits: Vec<isize> = visible_windows()
-        .into_iter()
-        .filter(|(h, exe)| same_app(item_key, exe) && is_main_window(*h))
-        .map(|(h, _)| h)
-        .collect();
-    hits.sort_by_key(|h| if *h == fg { 0 } else { 1 });
-    hits
-}
-
-/// 像「主窗」吗：有标题 + 面积够（`无标题 - Notepad` 这类打包应用的多顶层窗都算，
-/// IME / GDI+ 钩子那类 0×0 无名窗被挡在外面）
-fn is_main_window(h: isize) -> bool {
-    use ws::UI::WindowsAndMessaging as wam;
-    unsafe {
-        let hwnd = h as ws::Foundation::HWND;
-        let mut r = ws::Foundation::RECT::default();
-        if wam::GetWindowRect(hwnd, &mut r) == 0 {
-            return false;
-        }
-        // 标题不再强制（有些应用主窗标题是空的）；只挡 0×0 / 小工具条
-        (r.right - r.left) >= 120 && (r.bottom - r.top) >= 90
-    }
-}
-
-/// 点已运行的图标：**有窗口在前台 → 全部最小化**（与任务栏一致：Win11 记事本这种一个应用
-/// 多顶层窗的情况，一次收干净）；否则恢复 + 抢前台，抢不到就闪任务栏。
-/// 返回 `minimized` / `activated` / `flash`
-pub fn activate_or_minimize(item_key: &str) -> Result<&'static str, String> {
-    use ws::System::Threading as th;
-    use ws::UI::WindowsAndMessaging as wam;
-    let wins = windows_of(item_key);
-    let Some(&first) = wins.first() else {
-        return Err("没找到该应用的窗口".into());
-    };
-    unsafe {
-        let fg = wam::GetForegroundWindow();
-        if wins.iter().any(|x| *x as ws::Foundation::HWND == fg) {
-            for h in &wins {
-                wam::ShowWindow(*h as ws::Foundation::HWND, wam::SW_MINIMIZE);
-            }
-            return Ok("minimized");
-        }
-        let h = first as ws::Foundation::HWND;
-        if wam::IsIconic(h) != 0 {
-            wam::ShowWindow(h, wam::SW_RESTORE);
-        } else {
-            wam::ShowWindow(h, wam::SW_SHOW);
-        }
-        let fg_tid = wam::GetWindowThreadProcessId(fg, std::ptr::null_mut());
-        let me = th::GetCurrentThreadId();
-        let mut at = 0;
-        let sf1 = wam::SetForegroundWindow(h);
-        if sf1 != 0 {
-            return Ok("activated");
-        }
-        // 抢前台被拒（Windows 只放行「刚有输入的那个进程」之外的前台切换）
-        // ① 临时把输入队列挂到前台线程上再抢
-        if fg_tid != 0 && fg_tid != me {
-            th::AttachThreadInput(me, fg_tid, 1);
-            at = wam::SetForegroundWindow(h);
-            th::AttachThreadInput(me, fg_tid, 0);
-            if at != 0 {
-                return Ok("activated");
-            }
-        }
-        // ② 合成一次 ALT：把「最后输入事件」抢到本进程，前台锁就放行了（经典手法）
-        {
-            use ws::UI::Input::KeyboardAndMouse as kbd;
-            const VK_MENU: u8 = 0x12;
-            kbd::keybd_event(VK_MENU, 0, 0, 0); // ALT 按下
-            kbd::keybd_event(VK_MENU, 0, kbd::KEYEVENTF_KEYUP, 0); // ALT 抬起
-        }
-        let sf2 = wam::SetForegroundWindow(h);
-        if sf2 != 0 {
-            return Ok("activated");
-        }
-        // ③ SwitchToThisWindow（未公开但任务栏那套一直在用）
-        wam::SwitchToThisWindow(h, 1);
-        if wam::GetForegroundWindow() == h {
-            return Ok("activated");
-        }
-        crate::mlog(&format!(
-            "dock activate 全败：sf1={sf1} at={at} sf2={sf2} fg_tid={fg_tid} me={me}"
-        ));
-        // 兜底：闪任务栏（至少让用户看到它在哪）
-        let fwi = wam::FLASHWINFO {
-            cbSize: std::mem::size_of::<wam::FLASHWINFO>() as u32,
-            hwnd: h,
-            dwFlags: wam::FLASHW_ALL | wam::FLASHW_TIMERNOFG,
-            uCount: 3,
-            dwTimeout: 0,
-        };
-        wam::FlashWindowEx(&fwi);
-        Ok("flash")
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -945,44 +726,4 @@ mod tests {
         assert!(!item_running("", &set));
     }
 
-    #[test]
-    fn custom_icon_saves_png_and_replaces_old() {
-        let dir = std::env::temp_dir().join(format!("mc_icon_test_{}", short_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("src.png");
-        image::RgbaImage::from_pixel(300, 150, image::Rgba([200, 40, 30, 255]))
-            .save_with_format(&src, image::ImageFormat::Png)
-            .unwrap();
-        let out = custom_icon("testid", &src.to_string_lossy()).unwrap();
-        let p = PathBuf::from(&out);
-        assert!(p.exists());
-        assert!(p
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("custom_testid_"));
-        let got = image::open(&p).unwrap();
-        assert!(got.width() <= 256 && got.height() <= 256);
-        // 同一 id 换一张图：换新文件名（缓存失效），旧文件被清掉
-        let src2 = dir.join("src2.png");
-        image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]))
-            .save_with_format(&src2, image::ImageFormat::Png)
-            .unwrap();
-        let out2 = custom_icon("testid", &src2.to_string_lossy()).unwrap();
-        assert_ne!(out, out2);
-        let left = std::fs::read_dir(icons_dir())
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("custom_testid_")
-            })
-            .count();
-        assert_eq!(left, 1);
-        let _ = std::fs::remove_file(out2);
-        let _ = std::fs::remove_file(&src);
-        let _ = std::fs::remove_file(&src2);
-        let _ = std::fs::remove_dir(&dir);
-    }
 }

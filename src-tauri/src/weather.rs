@@ -1,24 +1,18 @@
 //! 天气：**外壳适配层**（实现在 `minicard_core::weather`，自绘卡进程共用同一份）。
 //!
-//! 这里只保留 Tauri 特有的两件事：`emit("weather")` 广播、30 分钟轮询线程。
+//! 0.1.6 起没有 WebView 页面订阅 `weather` 事件：这里只保留 30 分钟轮询线程，
+//! 结果写进 `SharedWeather`（Tauri `State`），原生主窗/卡片直接读。
 
 pub use minicard_core::weather::*;
 
 use std::thread;
-use tauri::{AppHandle, Emitter};
-
-/// 拉一轮并广播；失败时保留旧值（卡片自己按 35 分钟判「数据源异常」）
-pub fn refresh(shared: &SharedWeather, app: &AppHandle) -> Result<WeatherSnap, String> {
-    let s = refresh_local(shared)?;
-    let _ = app.emit("weather", &s);
-    Ok(s)
-}
 
 /// 开机：先贴上次落盘的值（卡片立刻有数），再起 30 分钟轮询线程
-pub fn spawn(shared: SharedWeather, app: AppHandle) {
+pub fn spawn(shared: SharedWeather) {
     seed(&shared);
     thread::spawn(move || loop {
-        let _ = refresh(&shared, &app);
+        // 失败时保留旧值（卡片自己按 35 分钟判「数据源异常」）
+        let _ = refresh_local(&shared);
         thread::sleep(PERIOD);
     });
 }

@@ -712,8 +712,9 @@ pub fn paint_body(
             hits.set_clip(None);
             g.reset_transform();
             g.pop_clip_round();
-            if h < 740.0 {
-                // 底部渐隐：Dock 页内容比 670 高一点，提示可滚（文案在「Dock 上的应用」行尾）。
+            // 0.1.6：底部「Dock 上的应用」占位行已删（P0-1），内容底 = 左右控制卡 578.5。
+            // 只有窗口真的装不下时才需要底部渐隐提示可滚。
+            if h < 578.5 {
                 let fade = d(64.0, h - 44.0, w - 64.0, 44.0);
                 let (fg, stops) = linear_two(180.0, fade, rgba(BG, 0.0), rgba(BG, 0.94));
                 grad_fill_round(g, fade, 0.0, &fg, &stops)?;
@@ -721,7 +722,7 @@ pub fn paint_body(
             scrollbar(
                 g,
                 viewport,
-                712.0,
+                578.5,
                 sdisp,
                 anim.scroll_hot,
                 crate::anim::SCROLLBAR_NS,

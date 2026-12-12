@@ -87,7 +87,7 @@ mod tests {
             9
         }
         fn app_version(&self) -> String {
-            "0.1.5".into()
+            "0.1.6".into()
         }
         fn main_state(&self) -> Option<MainState> {
             Some(MainState {
@@ -106,7 +106,7 @@ mod tests {
     fn probe_returns_sync_and_async_results() {
         let s = probe(&MockHost, Duration::from_millis(50));
         assert!(s.contains("cards=9"), "{s}");
-        assert!(s.contains("version=0.1.5"), "{s}");
+        assert!(s.contains("version=0.1.6"), "{s}");
         assert!(s.contains("weather=ok(3)"), "{s}");
     }
 }

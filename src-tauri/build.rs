@@ -12,7 +12,6 @@ use std::path::PathBuf;
 /// debug 构建不嵌（保持改 native 后 `cargo build` 立即生效）；
 /// release 构建必须先把 `native/minicard-bin` 编出来，否则直接 panic。
 fn main() {
-    println!("cargo:rerun-if-changed=../web");
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));

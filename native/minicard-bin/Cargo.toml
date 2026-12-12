@@ -13,6 +13,7 @@ path = "src/main.rs"
 minicard-cards = { path = "../minicard-cards" }
 minicard-core = { path = "../minicard-core" }
 minicard-draw = { path = "../minicard-draw" }
+minicard-menu = { path = "../minicard-menu" }
 minicard-shell = { path = "../minicard-shell" }
 windows = { version = "0.62.2", default-features = false, features = [
   "Foundation",

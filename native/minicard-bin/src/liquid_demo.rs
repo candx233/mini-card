@@ -429,7 +429,7 @@ fn paint_content(g: &Gfx, te: &TextEngine, hover: f32, drag: bool) -> Result<()>
     let rows = [
         ("DeepSeek Harness", "任务已完成 · 3 分钟前", [0.35f32, 0.62, 1.0]),
         ("网易云音乐", "正在播放 · 夜航星", [0.95, 0.45, 0.45]),
-        ("下载", "minicard-0.1.5.exe · 已完成", [0.45, 0.80, 0.55]),
+        ("下载", "minicard-0.1.6.exe · 已完成", [0.45, 0.80, 0.55]),
     ];
     for (i, (title, body, tint)) in rows.iter().enumerate() {
         let y = 66.0 + i as f32 * 76.0;

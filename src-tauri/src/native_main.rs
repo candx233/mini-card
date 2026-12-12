@@ -3,7 +3,7 @@
 //! 与 `native/ui-spike` 的区别：这里不带 P0 样张，只跑 `minicard-mainui` 五页；
 //! 窗口生命周期/位置落盘/托盘唤回/Tauri 退出都走产品路径。
 //!
-//! 开关：默认启用；设 `MC_WEBVIEW_MAIN=1` 可回退旧 WebView 主窗（发版兜底）。
+//! 0.1.6 起主界面**只有原生一条路**：运行时不再创建任何 WebView 窗口。
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -74,9 +74,9 @@ fn settings_scroll_max(h: f32) -> f32 {
     (792.0 + 16.0 - h).max(0.0)
 }
 
-/// Dock 页内容底 = 712（应用列表面板底）；视口从 y=30 开始。
+/// Dock 页内容底 = 578.5（左右控制卡底；底部「Dock 上的应用」面板 0.1.6 已删）；视口从 y=30 开始。
 fn dock_scroll_max(h: f32) -> f32 {
-    (712.0 - h).max(0.0)
+    (578.5 - h).max(0.0)
 }
 
 fn default_refresh(kind: &CardKind) -> u64 {
@@ -91,9 +91,6 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 static HWND_MAIN: AtomicIsize = AtomicIsize::new(0);
 static T0: OnceLock<Instant> = OnceLock::new();
 
-pub fn enabled() -> bool {
-    std::env::var("MC_WEBVIEW_MAIN").is_err()
-}
 
 fn log(s: &str) {
     use std::io::Write;
@@ -108,16 +105,19 @@ fn log(s: &str) {
     }
 }
 
-/// 在 Tauri 主线程创建 native 主窗。返回 false 时调用方应回退 WebView 主窗。
+/// 在 Tauri 主线程创建 native 主窗。失败返回 false（0.1.6 起没有 WebView 可回退，调用方只记日志）。
 pub fn start(app: &AppHandle) -> bool {
-    if !enabled() {
-        return false;
-    }
     if HWND_MAIN.load(Ordering::Relaxed) != 0 {
         return true;
     }
     let _ = APP.set(app.clone());
     install_update_listeners(app);
+    // 启动清理（P1-3）：点通知时会把系统通知库拷到 `%TEMP%\minicard-wpn-*`，正常读完即删；
+    // 进程被强杀时可能残留。绘制进程与主界面各清一次（只清 >1h 的，不碰正在用的）。
+    let stale = minicard_core::notify_launch::cleanup_stale_temp(Duration::from_secs(3600));
+    if stale > 0 {
+        log(&format!("启动清理：删掉 {stale} 个残留通知临时库"));
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         match create_window() {
@@ -127,7 +127,7 @@ pub fn start(app: &AppHandle) -> bool {
                 true
             }
             Err(e) => {
-                log(&format!("建窗失败：{e:?}，回退 WebView"));
+                log(&format!("建窗失败：{e:?}"));
                 false
             }
         }
@@ -148,6 +148,9 @@ pub fn show() {
     }
 }
 
+/// 关闭到托盘（WM_APP_HIDE）。0.1.6 起原生主窗的 WM_CLOSE 直接隐藏，暂无调用方；
+/// 保留为 0.1.7 纯 Win32 壳的对外 API（与 show 成对）。
+#[allow(dead_code)]
 pub fn hide() {
     let h = HWND_MAIN.load(Ordering::Relaxed);
     if h != 0 {
@@ -162,6 +165,9 @@ pub fn hide() {
     }
 }
 
+/// 切页（托盘/快捷键调用）。0.1.6 托盘菜单只有显示/退出两项，暂无调用方；
+/// 保留为 0.1.7 纯 Win32 壳的对外 API。
+#[allow(dead_code)]
 pub fn show_page(page: Page) {
     let h = HWND_MAIN.load(Ordering::Relaxed);
     if h != 0 {
@@ -658,9 +664,17 @@ impl NativeMain {
                 maxed: unsafe { IsZoomed(self.hwnd).as_bool() },
             },
         );
-        self.gfx.pop_clip();
+        // 内容画到一半失败时，layer 栈可能还有没弹的层：先清回本帧开始时的深度，
+        // 再 end()。否则一次失败会让 layer 计数永久抬高、之后每帧多堆一层。
+        if paint_res.is_ok() {
+            self.gfx.pop_clip();
+        } else {
+            self.gfx.reset_layers();
+        }
+        // begin() 成功后无论绘制成败都要 end()：否则 swapchain 停在 BeginDraw 里，之后每帧都黑。
+        let end_res = self.gfx.end();
         paint_res?;
-        self.gfx.end()?;
+        end_res?;
         self.frame_count += 1;
         if self.frame_count <= 8 || std::env::var_os("MC_PAINT_LOG").is_some() {
             log(&format!(
@@ -779,14 +793,36 @@ impl NativeMain {
             env!("CARGO_PKG_VERSION"),
             Instant::now(),
         );
-        for (i, item) in self.config.dock.items.iter().enumerate() {
-            if let Some(d) = self.preview.dock.get_mut(i) {
-                d.icon_path = crate::dock::ensure_icon(item);
-            }
-        }
+        // Dock 页预览与桌面 Dock 同一份数据：图标沿用外壳的 `ensure_icon`（与 live 同一套
+        // 缓存命名），这里先降到 96（桌面 Dock 的最大视觉尺寸 84），绘制每帧只需建位图。
+        self.preview.dock_icons = self
+            .config
+            .dock
+            .items
+            .iter()
+            .map(|item| {
+                crate::dock::ensure_icon(item).and_then(|path| {
+                    minicard_mainui::imgcache::load_file(&path)
+                        .map(|img| Arc::new(minicard_draw::image::downscale(&img, 96)))
+                })
+            })
+            .collect();
+        self.refresh_dock_running();
         self.state.cards_on_desk = self.preview.cards.len();
         self.sync_selected();
         self.last_data_hash = self.preview.dynamic_hash();
+    }
+
+    /// Dock 运行点：与桌面 Dock 同一套 `running_set` + `match_key`/`item_running`。
+    fn refresh_dock_running(&mut self) {
+        let set = crate::dock::running_set();
+        self.preview.dock_running = self
+            .config
+            .dock
+            .items
+            .iter()
+            .map(|it| crate::dock::item_running(&crate::dock::match_key(&it.path), &set))
+            .collect();
     }
 
     /// 把当前选中卡的字段搬到 MainState（右侧面板/命中写回都读它）。
@@ -914,6 +950,8 @@ impl NativeMain {
             }
         }
         self.preview.tick(&snap, weather.as_ref(), music.as_ref());
+        // Dock 运行点跟桌面 Dock 同一套判定；1s 一次（枚举可见窗，代价与数据 tick 同量级）
+        self.refresh_dock_running();
         let h = self.preview.dynamic_hash();
         if h != self.last_data_hash {
             self.last_data_hash = h;
@@ -921,13 +959,17 @@ impl NativeMain {
         }
     }
 
+    /// Dock 页点图标 → **按 index** 取 config 里同一条（与桌面 Dock 同一份数据）。
+    ///
+    /// 旧实现按 `id` 反查：config 里 OpenCode / 钉钉都是空 id 时会冒认到第一条（点钉钉开 OpenCode）。
     fn launch_dock(&self, idx: usize) {
-        let Some(d) = self.preview.dock.get(idx) else {
+        let Some(item) = self.config.dock.items.get(idx).cloned() else {
+            log(&format!("dock launch: 第 {idx} 项不存在"));
             return;
         };
-        let id = d.id.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = crate::dock_launch(id).await {
+        // ShellExecuteW 可能被慢启动器拖住，别卡主界面线程
+        std::thread::spawn(move || {
+            if let Err(e) = crate::dock::launch(&item) {
                 log(&format!("dock launch ERR {e}"));
             }
         });
@@ -969,47 +1011,6 @@ impl NativeMain {
                 let _ = self.paint();
             }
             Err(e) => log(&format!("dock add ERR {e}")),
-        }
-    }
-
-    fn remove_dock_first(&mut self) {
-        if self.config.dock.items.is_empty() {
-            return;
-        }
-        let mut cfg = Config::load();
-        let removed = cfg.dock.items.remove(0);
-        match cfg.save() {
-            Ok(()) => {
-                if let Some(app) = APP.get() {
-                    crate::dock_after_change(app, &cfg);
-                }
-                self.config = cfg;
-                self.rebuild_preview();
-                log(&format!("dock remove {}", removed.name));
-                let _ = self.paint();
-            }
-            Err(e) => log(&format!("dock remove ERR {e}")),
-        }
-    }
-
-    fn move_dock_first(&mut self, up: bool) {
-        if self.config.dock.items.len() < 2 {
-            return;
-        }
-        let mut cfg = Config::load();
-        if up {
-            cfg.dock.items.swap(0, 1);
-        } else {
-            let first = cfg.dock.items.remove(0);
-            cfg.dock.items.push(first);
-        }
-        if cfg.save().is_ok() {
-            if let Some(app) = APP.get() {
-                crate::dock_after_change(app, &cfg);
-            }
-            self.config = cfg;
-            self.rebuild_preview();
-            let _ = self.paint();
         }
     }
 
@@ -1692,8 +1693,13 @@ impl NativeMain {
                 self.open_edit(library::ID_SEARCH, &initial, rect);
                 return;
             }
+            // 整块 tile 与「添加/移除」同义（0.1.6 P1-3）：以前只打一行日志，
+            // 手型光标 + 点击无反应。点按钮或点卡片同一动作：切换「显示在桌面」。
             x if (library::ID_TILE0..=library::ID_TILE0 + 8).contains(&x) => {
-                log(&format!("tile {}", x - library::ID_TILE0));
+                if let Some(kind) = library::kind_at((x - library::ID_TILE0) as usize) {
+                    self.toggle_kind(&kind);
+                    return;
+                }
             }
             x if (library::ID_REMOVE0..=library::ID_REMOVE0 + 8).contains(&x) => {
                 if let Some(kind) = library::kind_at((x - library::ID_REMOVE0) as usize) {
@@ -1715,17 +1721,6 @@ impl NativeMain {
             x if (dock::ID_ICON0..dock::ID_ICON0 + dock::MAX_ICONS).contains(&x) => {
                 self.launch_dock((x - dock::ID_ICON0) as usize);
                 return;
-            }
-            dock::ID_ROW_REMOVE => {
-                self.remove_dock_first();
-                return;
-            }
-            dock::ID_ROW_UP | dock::ID_ROW_DOWN => {
-                self.move_dock_first(dock::ID_ROW_UP == id);
-                return;
-            }
-            dock::ID_ROW_MORE => {
-                log("dock: 更多菜单（S2 接）");
             }
             dock::ID_ENABLE => self.state.dock_enabled = !self.state.dock_enabled,
             dock::ID_PIN => self.state.dock_pin = !self.state.dock_pin,

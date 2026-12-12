@@ -199,6 +199,7 @@ dependencies = [
  "minicard-cards",
  "minicard-core",
  "minicard-draw",
+ "minicard-menu",
  "minicard-shell",
  "windows",
  "windows-core",
@@ -237,6 +238,15 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-numerics",
+]
+
+[[package]]
+name = "minicard-menu"
+version = "0.1.0"
+dependencies = [
+ "minicard-draw",
+ "minicard-shell",
+ "windows",
 ]
 
 [[package]]

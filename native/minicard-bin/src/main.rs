@@ -110,7 +110,7 @@ impl Args {
             w_set: false,
             h_set: false,
             ss: 1,
-            font: PathBuf::from(r"..\assets\fonts\MiSans-Regular.ttf"),
+            font: PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
             glass: 30.0,
             blur: 30.0,
             no_glass: false,
@@ -560,22 +560,6 @@ impl App {
             self.gfx.t_present.get()
         );
     }
-}
-
-/// 同目录下的三个字面（Regular/Medium/Semibold）——MiSans 私有字集时代的旧辅助函数。
-/// 2026-11-19 全栈换系统字体后 live/probe 都不再调用，保留仅为兼容潜在的外部 probe 脚本。
-#[allow(dead_code)]
-pub fn font_set(font: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let dir = font.parent().unwrap_or(std::path::Path::new("."));
-    let mut files: Vec<std::path::PathBuf> = ["MiSans-Regular.ttf", "MiSans-Medium.ttf", "MiSans-Semibold.ttf"]
-        .iter()
-        .map(|n| dir.join(n))
-        .filter(|p| p.exists())
-        .collect();
-    if files.is_empty() {
-        files.push(font.to_path_buf());
-    }
-    files
 }
 
 fn main() -> Result<()> {

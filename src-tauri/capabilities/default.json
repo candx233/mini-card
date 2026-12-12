@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口 + 卡片窗口 + Dock + 自绘托盘菜单：默认能力（事件监听/快照推送）+ 拖动",
-  "windows": ["main", "card-*", "dock", "tray-menu"],
-  "permissions": ["core:default", "core:window:allow-start-dragging", "dialog:allow-open"]
+  "description": "0.1.6 起运行时不再创建 WebView 窗口：保留默认能力配置（无窗口、无插件权限）。",
+  "windows": [],
+  "permissions": ["core:default"]
 }

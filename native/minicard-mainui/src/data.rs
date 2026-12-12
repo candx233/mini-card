@@ -4,7 +4,6 @@
 //! 这里统一映射成卡片 crate 能吃的类型。这样 desk 大卡与 library 小卡共用同一份数据，
 //! 不会一边 32% 一边 61% 的假数。
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,7 +14,7 @@ use minicard_cards::music::Music;
 use minicard_cards::pomo::{Pomo, PomoMode};
 use minicard_cards::todo::Item;
 use minicard_cards::weather::{Day, Weather};
-use minicard_core::config::{CardInstance, CardKind, Config};
+use minicard_core::config::{CardInstance, CardKind, Config, Dock};
 use minicard_core::data::DataSnapshot;
 use minicard_core::media::MusicSnap;
 use minicard_core::weather::WeatherSnap;
@@ -133,16 +132,6 @@ pub fn kind_desc(k: &CardKind) -> &'static str {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct DockView {
-    pub id: String,
-    pub name: String,
-    pub path: String,
-    pub args: String,
-    /// `ensure_icon` 提前解出来的 PNG 路径；None = 显示首字母占位。
-    pub icon_path: Option<PathBuf>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct Metric {
     pub label: String,
@@ -156,7 +145,14 @@ pub struct PreviewData {
     /// 全部卡（卡片库状态用）
     pub all_cards: Vec<CardView>,
     pub selected: usize,
-    pub dock: Vec<DockView>,
+    /// Dock 页预览的**唯一数据源**：直接用 config 的 `Dock`（与桌面 Dock 同一套语义与命中），
+    /// 不再维护第二份 `id/name/path`。尺寸/放大/通知融合由 `MainState` 的控件状态在绘制时覆盖。
+    pub dock: Dock,
+    /// 每个 Dock 条目的图标（`ensure_icon` 的 PNG，已降到 96 的 CPU 位图）。
+    /// 与 `dock.items` 下标一一对应；`None` = 画首字母色块兜底。
+    pub dock_icons: Vec<Option<Arc<Image>>>,
+    /// 每个 Dock 条目的「运行中」（`running_set` + `item_running`）。
+    pub dock_running: Vec<bool>,
     pub clock: ClockView,
     pub perf: [Metric; 3],
     pub mem_pct: f32,
@@ -180,7 +176,9 @@ impl Default for PreviewData {
             cards: Vec::new(),
             all_cards: Vec::new(),
             selected: 0,
-            dock: Vec::new(),
+            dock: Dock::default(),
+            dock_icons: Vec::new(),
+            dock_running: Vec::new(),
             clock: clock.clone(),
             perf: [
                 Metric {
@@ -309,24 +307,17 @@ impl PreviewData {
             .unwrap_or_default();
 
         let pomo = map_pomo(cfg);
-        let dock = cfg
-            .dock
-            .items
-            .iter()
-            .map(|it| DockView {
-                id: it.id.clone(),
-                name: it.name.clone(),
-                path: it.path.clone(),
-                args: it.args.clone(),
-                icon_path: None,
-            })
-            .collect();
+        let dock = cfg.dock.clone();
+        let dock_icons = vec![None; dock.items.len()];
+        let dock_running = vec![false; dock.items.len()];
 
         Self {
             cards,
             all_cards,
             selected: 0,
             dock,
+            dock_icons,
+            dock_running,
             clock: clock.clone(),
             perf,
             mem_pct,
@@ -534,20 +525,21 @@ impl PreviewData {
             Some(&weather),
             Some(&music),
             None,
-            "0.1.5",
+            "0.1.6",
             Instant::now(),
         );
-        p.dock = ["网易云", "微信", "Edge", "文件", "设置"]
+        p.dock.items = ["网易云", "微信", "Edge", "文件", "设置"]
             .iter()
             .enumerate()
-            .map(|(i, name)| DockView {
+            .map(|(i, name)| minicard_core::config::DockItem {
                 id: format!("demo-dock-{i}"),
                 name: (*name).into(),
                 path: format!("C:\\Apps\\{name}.exe"),
-                args: String::new(),
-                icon_path: None,
+                ..Default::default()
             })
             .collect();
+        p.dock_icons = vec![None; p.dock.items.len()];
+        p.dock_running = vec![false; p.dock.items.len()];
         p
     }
 
@@ -584,6 +576,10 @@ impl PreviewData {
         for t in &self.todo {
             t.text.hash(&mut h);
             t.done.hash(&mut h);
+        }
+        // Dock 运行点：桌面上的应用开了/关了要立刻反映到预览（动态数据，不是 config）
+        for r in &self.dock_running {
+            r.hash(&mut h);
         }
         h.finish()
     }
@@ -731,7 +727,7 @@ mod tests {    use super::*;
             None,
             None,
             None,
-            "0.1.5",
+            "0.1.6",
             Instant::now(),
         );
         assert!(p.weather.empty);

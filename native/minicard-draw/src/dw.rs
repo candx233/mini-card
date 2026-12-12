@@ -54,7 +54,8 @@ thread_local! {
     /// （各自独立的 D2D 设备上下文），位图是**设备资源**，跨窗口复用会在 `EndDraw`
     /// 报 `D2DERR_WRONG_FACTORY`（0x88990012）。2026-12-11 全面接 v4 后第一次暴露，
     /// 因为此前同一进程里只有通知面板用这套缓存。
-    static BITMAPS: RefCell<HashMap<(usize, GlyphKey, u32), GlyphEntry>> = RefCell::new(HashMap::new());
+    /// 键 = (Gfx 代号, D2D 上下文地址, 字形, 笔色)。Gfx 重建后代号变了，旧设备的位图不会被复用。
+static BITMAPS: RefCell<HashMap<(u64, usize, GlyphKey, u32), GlyphEntry>> = RefCell::new(HashMap::new());
     /// `hint_tier` 只依赖 (face, ppem)，读 gasp/maxp，算一次。
     static TIERS: RefCell<HashMap<(u64, u32), u8>> = RefCell::new(HashMap::new());
     /// 只量不画的那一趟（[`ink_center`]）累积的墨迹重心：(覆盖权重, x, y)。
@@ -443,7 +444,8 @@ unsafe fn draw_run_dw(
         Err(_) => return false,
     };
     // 位图绑在具体设备上下文上：缓存键必须带目标身份，否则窗口之间会串资源。
-    let target = g.d2d.as_raw() as usize;
+    // COM 地址会被复用（单卡失败重建 Gfx 后可能撞回同一地址），所以再带上实例代号。
+    let target = (g.generation(), g.d2d.as_raw() as usize);
 
     let col = g.brush.GetColor();
     let rgba = [
@@ -469,7 +471,7 @@ unsafe fn draw_run_dw(
 
         // 1) 已上屏的 (掩码, 笔色) 位图（键含目标上下文，不跨窗口复用）
         let hit = BITMAPS.with(|c| {
-            c.borrow().get(&(target, key, key_color)).map(|e| {
+            c.borrow().get(&(target.0, target.1, key, key_color)).map(|e| {
                 (e.bmp.clone(), e.left, e.top, e.w, e.h)
             })
         });
@@ -544,7 +546,7 @@ unsafe fn draw_run_dw(
             if c.len() > 16384 {
                 c.clear();
             }
-            c.insert((target, key, key_color), entry);
+            c.insert((target.0, target.1, key, key_color), entry);
         });
         pen += advances[i];
     }

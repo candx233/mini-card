@@ -759,9 +759,38 @@ fn paint_ticker(
     Ok(())
 }
 
-/// 画整条 Dock。`icons[i]` 为空 = 该条目没图标（画首字母色块兜底）。
+/// 画整条 Dock（**含** `begin()` / `end()`）：桌面 Dock 窗与 `--probe dock` 走这条。
+///
+/// `icons[i]` 为空 = 该条目没图标（画首字母色块兜底）。
 #[allow(clippy::too_many_arguments)]
 pub fn paint(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &Palette,
+    t: &Tokens,
+    d: &Dock,
+    geo: &Geo,
+    icons: &[Option<&ID2D1Bitmap1>],
+    running: &[bool],
+    glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
+    bubble: Option<&Bubble>,
+    drag: Option<&DragDraw>,
+    notify: Option<&NotifyDraw>,
+) -> Result<()> {
+    g.begin()?;
+    // 内容画失败也要 end()：否则 swapchain 停在 BeginDraw 里，下一帧 Begin 直接失败/黑帧
+    let drawn = paint_inner(g, te, pal, t, d, geo, icons, running, glass, bubble, drag, notify);
+    let ended = g.end();
+    drawn?;
+    ended?;
+    Ok(())
+}
+
+/// 只画内容（**不** begin/end）：主界面 Dock 页的预览复用同一条绘制路径与同一套像素口径。
+///
+/// 调用方负责已经 `begin()` 过、并把坐标系摆到「Dock 窗内坐标」。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_inner(
     g: &Gfx,
     te: &TextEngine,
     pal: &Palette,
@@ -780,7 +809,6 @@ pub fn paint(
     // 兜底色块的颜色一次算好（纯函数、16 个哈希，可以每帧算）
     let fills = fallback_colors(&d.items);
     unsafe {
-        g.begin()?;
 
         // 玻璃只铺在条上：条以外的窗口区域必须透（上面 172 是气泡/菜单预留）
         if let Some((bmp, rect)) = glass {
@@ -1081,26 +1109,33 @@ pub fn paint(
             (t.radius - 0.5).max(0.0),
             1.0,
         )?;
-
-        g.end()?;
     }
     Ok(())
 }
 
-/// 窗内坐标 (x, y) 命中哪个图标（用**画出来的**那一帧 `Geo`，与绘制同源）。
-/// 盒子 = 图标视觉框（`size·k` 见方、底边贴 `icon_bottom`），再往下多认 6px 让运行点也能点。
-pub fn hit(t: &Tokens, geo: &Geo, x: f32, y: f32) -> Option<usize> {
+/// 第 `i` 个图标的命中盒（**窗内**坐标）：图标视觉框（`size·k` 见方、底边贴 `icon_bottom`），
+/// 再往下多认 6px 让运行点也能点。绘制、桌面 Dock 命中、主界面预览命中同源。
+pub fn hit_rect(t: &Tokens, geo: &Geo, i: usize) -> D2D_RECT_F {
     let bottom = t.icon_bottom();
-    for (i, &cx) in geo.cx.iter().enumerate() {
-        let k = geo.ks.get(i).copied().unwrap_or(1.0);
-        let half = t.size * k / 2.0;
-        let top = bottom - t.size * k;
-        if x >= cx - half && x <= cx + half && y >= top && y <= bottom + 6.0 {
-            return Some(i);
-        }
+    let k = geo.ks.get(i).copied().unwrap_or(1.0);
+    let half = t.size * k / 2.0;
+    let cx = geo.cx.get(i).copied().unwrap_or(0.0);
+    D2D_RECT_F {
+        left: cx - half,
+        top: bottom - t.size * k,
+        right: cx + half,
+        bottom: bottom + 6.0,
     }
-    None
 }
+
+/// 窗内坐标 (x, y) 命中哪个图标（用**画出来的**那一帧 `Geo`，与绘制同源）。
+pub fn hit(t: &Tokens, geo: &Geo, x: f32, y: f32) -> Option<usize> {
+    (0..geo.cx.len()).find(|&i| {
+        let r = hit_rect(t, geo, i);
+        x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+    })
+}
+
 
 #[cfg(test)]
 mod tests {

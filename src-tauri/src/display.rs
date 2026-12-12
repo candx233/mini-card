@@ -9,9 +9,9 @@
 //! 所以把「显示器是谁、工作区在哪、窗口相对显示器在哪」集中到这个模块 ——
 //! 纯函数部分（visible_enough / clamp_into）可单测，Win32 只在下半区碰。
 
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, HDC, HMONITOR,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromRect, HDC, HMONITOR,
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 
@@ -79,17 +79,6 @@ pub fn monitors() -> Vec<(R4, R4)> {
     out
 }
 
-/// 窗口所在显示器：(句柄原始值, rcMonitor)。
-/// 句柄值给「换屏检测」当身份比较用（磨砂切片按显示器定位，换屏必须重推全量）。
-pub fn window_monitor(hwnd: HWND) -> Option<(isize, R4)> {
-    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    if hmon.is_null() {
-        return None;
-    }
-    info(hmon).map(|(m, _w)| (hmon as isize, m))
-}
-
-/// 离 rect 最近的显示器工作区（完全在屏外也返回最近那台）
 pub fn nearest_work(rect: R4) -> Option<R4> {
     let rc = rect_of(rect);
     let hmon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };

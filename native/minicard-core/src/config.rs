@@ -190,10 +190,6 @@ pub struct Dock {
     pub z: ZOrder,
     /// 隐藏系统桌面图标（HKCU\...\Explorer\Advanced\HideIcons）
     pub hide_desktop_icons: bool,
-    /// Dock 走 Rust 自绘（`minicard-bin` 里的 dock 模块）而不是 dock.html。
-    /// 0.1.3 起默认 true；手改 false 仍可回退 WebView 版（一次性迁移见 `dock_native_version`）。
-    #[serde(default = "default_true")]
-    pub native: bool,
     /// 通知融合进 Dock（2026-11-26）：右端常驻铃铛 + 应用未读角标 + 到达提醒，
     /// 点铃铛在 Dock 上方弹出通知面板；开启时不再单独创建通知卡窗口。
     /// 关掉则退回独立通知卡（老行为）。
@@ -215,7 +211,6 @@ impl Default for Dock {
             mag: 55,
             z: ZOrder::Top,
             hide_desktop_icons: false,
-            native: true,
             notify: true,
             auto_hide: false,
             items: Vec::new(),
@@ -525,11 +520,6 @@ pub struct Settings {
     /// 全局热键总开关（设置页那个 switch）；关掉就注销热键，键位与录制结果都留着
     pub hotkey_on: bool,
     pub z_order: ZOrder,
-    /// 卡片走 Rust 自绘（`minicard-bin --live`）而不是 WebView2：
-    /// 打开后主窗不再建 card.html 的窗口，改由一个原生绘制进程把九张卡画出来。
-    /// 0.1.2 起设置页已移除这个选项，默认只走原生（字段保留作内部回滚）。
-    #[serde(default)]
-    pub native_cards: bool,
     /// 卡片白色叠加 alpha（玻璃厚度），0-255
     pub glass_alpha: u8,
     /// 玻璃来源：`acrylic`/`mica` = DWM 系统背景材质（真磨砂，Win11 22H2+）；
@@ -580,7 +570,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            native_cards: true,
             snap_on_drag: true,
             card_gap: 0.0,
             autostart: false,
@@ -637,10 +626,6 @@ pub struct Config {
     /// `Config::default()`（= UI_VERSION）补缺字段，老 config 就永远迁不动。
     #[serde(default = "ui_version_legacy")]
     pub ui_version: u32,
-    /// Dock 原生自绘转正迁移版本（< DOCK_NATIVE_VERSION 时把 `dock.native` 置 true，只做一次）。
-    /// 0.1.2 的 config 里 `native` 被显式写成 false，靠 serde 默认补不到 → 单独记一位。
-    #[serde(default = "dock_native_version_legacy")]
-    pub dock_native_version: u32,
     /// 通知卡双行骨架尺寸迁移（< NOTIFY_SIZE_VERSION 时把旧的 240×180 升到 240×240，只做一次）。
     #[serde(default = "notify_size_version_legacy")]
     pub notify_size_version: u32,
@@ -665,11 +650,6 @@ fn size_version_legacy() -> u32 {
 
 /// 老 config 缺 `ui_version` 时按 0 处理（= 需要迁移一次）
 fn ui_version_legacy() -> u32 {
-    0
-}
-
-/// 老 config 缺 `dock_native_version` 时按 0 处理（= 需要迁移一次）
-fn dock_native_version_legacy() -> u32 {
     0
 }
 
@@ -700,8 +680,6 @@ fn default_two() -> u32 {
 
 /// 当前尺寸迁移版本
 pub const SIZE_VERSION: u32 = 4;
-/// Dock 原生自绘转正迁移版本（0.1.3：把老 config 里显式写死的 `native=false` 迁到 true）
-pub const DOCK_NATIVE_VERSION: u32 = 1;
 /// 通知卡双行骨架尺寸迁移版本（0.1.3：旧 240×180/240×240 → 240×300，只做一次）
 pub const NOTIFY_SIZE_VERSION: u32 = 2;
 /// 通知融合进 Dock（2026-11-26）：桌面通知卡让位给 Dock 铃铛 + 面板。
@@ -768,7 +746,6 @@ impl Default for Config {
             main_maxed: false,
             size_version: SIZE_VERSION,
             ui_version: UI_VERSION,
-            dock_native_version: DOCK_NATIVE_VERSION,
             notify_size_version: NOTIFY_SIZE_VERSION,
             notify_dock_version: NOTIFY_DOCK_VERSION,
             dock_item_ids_version: DOCK_ITEM_IDS_VERSION,
@@ -1126,11 +1103,6 @@ impl Config {
             cfg.size_version = SIZE_VERSION;
             let _ = cfg.save();
         }
-        // Dock 原生自绘转正（只做一次）：0.1.2 的 config 把 `dock.native` 显式写成了 false，
-        // serde 默认补不到 → 用版本位迁一次；迁完之后用户手改 false 仍会被尊重（回退口）。
-        if cfg.migrate_dock_native() {
-            let _ = cfg.save();
-        }
         // Dock 条目 id 唯一化（一次性）：手工编辑 config 可能留下空 id / 重复 id，
         // 会让「按 id 定位」的面板互斥、remove/update/click/reorder 全部歧义。
         // 算法确定性 → 主进程与原生绘制进程读同一份配置算出同一批 id，各自 save 也收敛。
@@ -1156,7 +1128,7 @@ impl Config {
         // 通知融合进 Dock（0.1.6）：开了原生 Dock + 通知融合后，桌面通知卡让位给
         // Dock 铃铛/面板。卡条目保留（只置 enabled=false），关掉融合后还能手动开回来。
         if cfg.notify_dock_version < NOTIFY_DOCK_VERSION {
-            if cfg.dock.enabled && cfg.dock.native && cfg.dock.notify {
+            if cfg.dock.enabled && cfg.dock.notify {
                 for card in cfg.cards.iter_mut() {
                     if card.kind == CardKind::Notify {
                         card.enabled = false;
@@ -1167,17 +1139,6 @@ impl Config {
             let _ = cfg.save();
         }
         cfg
-    }
-
-    /// Dock 原生自绘转正（只做一次，纯内存）。返回是否有改动（`load` 据此决定落盘）。
-    fn migrate_dock_native(&mut self) -> bool {
-        if self.dock_native_version < DOCK_NATIVE_VERSION {
-            self.dock.native = true;
-            self.dock_native_version = DOCK_NATIVE_VERSION;
-            true
-        } else {
-            false
-        }
     }
 
     /// 主窗恢复计划：(外框几何, 是否最大化)。
@@ -1337,28 +1298,27 @@ size = [320.0, 190.0]
         assert_eq!(cfg.cards[0].kind.migrated_size(320.0, 190.0), [240.0, 120.0]);
     }
 
-    /// Dock 原生自绘转正：老 config 显式 `native=false` 也要迁一次；迁完之后手改 false 要被尊重
+    /// 0.1.6 移除了 WebView 回退：老 config 里残留的 `dock.native` / `settings.native_cards` /
+    /// `dock_native_version` 必须被 serde 忽略（不能解析失败），且新 config 不再写这些字段。
     #[test]
-    fn dock_native_migrates_once() {
-        let mut cfg: Config = toml::from_str(
+    fn legacy_webview_flags_are_ignored() {
+        let cfg: Config = toml::from_str(
             r#"
+dock_native_version = 0
+
 [dock]
 native = false
+
+[settings]
+native_cards = false
 "#,
         )
-        .expect("老 config 应能解析");
-        assert!(!cfg.dock.native);
-        assert_eq!(cfg.dock_native_version, 0, "缺字段必须按 0 = 待迁移");
-        assert!(cfg.migrate_dock_native());
-        assert!(cfg.dock.native, "迁移后 Dock 必须默认原生");
-        assert_eq!(cfg.dock_native_version, DOCK_NATIVE_VERSION);
-        // 迁移只做一次：用户之后手改 false 是回退口，不能被再次覆盖
-        cfg.dock.native = false;
-        assert!(!cfg.migrate_dock_native());
-        assert!(!cfg.dock.native);
-        // 字段整个缺失时 serde 默认 true（新装 / 极老 config）
-        let fresh: Config = toml::from_str("").expect("空 config 应能解析");
-        assert!(fresh.dock.native);
+        .expect("老 config（带 WebView 回退字段）应能解析");
+        // 新结构里没有这些字段 → 解析后仍能正常用；Dock 默认仍是关闭（enabled=false）
+        assert!(!cfg.dock.enabled);
+        let text = toml::to_string(&cfg).expect("应能序列化");
+        assert!(!text.contains("native_cards"), "新 config 不再写 native_cards");
+        assert!(!text.contains("dock_native_version"), "新 config 不再写迁移版本位");
     }
 
     /// 迁移：不管老尺寸是什么，都落到该卡类型的固定尺寸，且固定尺寸本身必须是整格

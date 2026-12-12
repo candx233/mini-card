@@ -1252,6 +1252,9 @@ pub fn cal_flip(
 }
 
 /// 自绘右键菜单出图（`--probe menu` / `--probe menu-hover`）
+///
+/// 0.1.6 P0-5 起菜单绘制在共享 crate `minicard-menu` 里（bin 不再自己实现一套），
+/// 这里直接调它的纯绘制入口；盒子仍是 208×108（3 项 × 32 + 上下 6，0.1.5 基线）。
 pub fn menu_sheet(
     g: &Gfx,
     te: &TextEngine,
@@ -1259,9 +1262,9 @@ pub fn menu_sheet(
     hover: Option<usize>,
 ) -> Result<()> {
     let items = vec![
-        crate::menu::Item { label: "打开所在文件夹".into(), danger: false, disabled: false },
-        crate::menu::Item { label: "从 Dock 移除".into(), danger: true, disabled: false },
-        crate::menu::Item { label: "在此前加分隔线".into(), danger: false, disabled: false },
+        minicard_menu::Item { label: "打开所在文件夹".into(), danger: false, disabled: false },
+        minicard_menu::Item { label: "从 Dock 移除".into(), danger: true, disabled: false },
+        minicard_menu::Item { label: "在此前加分隔线".into(), danger: false, disabled: false },
     ];
     // 先铺一层假壁纸（渐变），好看清圆角与描边
     unsafe {
@@ -1284,7 +1287,7 @@ pub fn menu_sheet(
         g.d2d.FillRectangle(&full, &g.brush);
         g.end()?;
     }
-    crate::menu::paint(g, te, pal, &items, hover, 208.0, 108.0)
+    minicard_menu::paint_sheet(g, te, pal, &items, hover, 208.0, 108.0)
 }
 
 // ── 通知卡动效探针：合成时间轴 + `--dump-seq` 逐帧落盘 ────────────────────

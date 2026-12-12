@@ -83,6 +83,9 @@ fn flush_pending_text_raster() {
 }
 
 pub struct Gfx {
+    /// 单调递增的实例代号：D2D/字形位图缓存用它区分「换了设备上下文」的新窗口。
+    /// COM 对象地址会被复用，只按 d2d.as_raw() 做键可能在重建后命中旧设备的位图。
+    gen: u64,
     /// 鼠标在本卡内的位置（逻辑点）；None = 不在卡上。hover 态由各卡自己按 id/矩形判定。
     pub hover: Option<(f32, f32)>,
     pub d2d: ID2D1DeviceContext,
@@ -124,7 +127,15 @@ pub struct Gfx {
     pub t_present: std::cell::Cell<f32>,
 }
 
+/// 每建一个 Gfx 领一个代号（进程内单调递增，不复用）。
+static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Gfx {
+    /// 本实例的代号：设备相关的缓存键必须带上它（见 dw.rs 的字形位图缓存）。
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
+
     pub fn new(hwnd: HWND, w_px: u32, h_px: u32, dpi: f32, radius_dip: f32) -> Result<Self> {
         Self::new_scaled(hwnd, w_px, h_px, dpi, radius_dip, 1)
     }
@@ -254,6 +265,7 @@ impl Gfx {
             let clip: ID2D1Geometry = clip_geo.cast()?;
 
             Ok(Self {
+                gen: NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 hover: None,
                 d2d,
                 device,
@@ -501,6 +513,16 @@ impl Gfx {
             self.depth.set(d - 1);
         }
         unsafe { self.d2d.PopLayer() };
+    }
+
+    /// 出错兜底：把本帧已经 Push 的 layer 全部弹出（嵌套深度清回 0）。
+    ///
+    /// 只在「绘制中途失败、某个 `push_clip*` 没有配对的 `pop`」时调用；正常路径不要调。
+    /// 它不看 D2D 的真实栈，按自己的嵌套计数成对弹出——正常路径下两者恒等。
+    pub fn reset_layers(&self) {
+        while self.depth.get() > 0 {
+            self.pop_layer();
+        }
     }
 
     /// 断开这个窗口的合成（重设尺寸要换一份 Gfx 时先调它）：
