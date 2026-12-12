@@ -42,8 +42,7 @@ docs/verify/**/*.png
 # 设计阶段的截图/对比图产物（本地取证，不进仓库）
 /design-shots/
 
-# 工程台账（.engineering/）：只收三件套契约文档（*.md），
-# 取证产物（bgra/png 帧、脚本、txt dump、日志）留本地不进公开仓库。
-/.engineering/**
-!/.engineering/*/
-!/.engineering/**/*.md
+# 工程台账（.engineering/）：整个目录只留本地，不进公开仓库。
+# 2026-12-12 起契约文档（SPEC/EVIDENCE/DEFECTS）也撤出，源码注释里的
+# `.engineering/...` 证据指向的是本地台账。
+/.engineering/
