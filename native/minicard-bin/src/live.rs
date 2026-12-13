@@ -2636,7 +2636,14 @@ pub fn run(
                                                     .file_stem()
                                                     .map(|s| s.to_string_lossy().to_string())
                                                     .unwrap_or_else(|| path.clone());
+                                                let id =
+                                                    minicard_core::store::new_dock_item_id(
+                                                        &cfg.dock.items,
+                                                        &path,
+                                                        &name,
+                                                    );
                                                 cfg.dock.items.push(minicard_core::config::DockItem {
+                                                    id,
                                                     name,
                                                     path: path.clone(),
                                                     ..Default::default()

@@ -181,7 +181,7 @@ pub struct PomoState {
 /// Dock 配置（单例）。
 /// `cx`/`y` 是逻辑像素下的窗口位置：`cx` = 窗口**中心 x**（宽随图标数变化，按中心回推左上角，
 /// 免得整条漂移），`y` = 上边缘。-1 = 未设置 → 建窗时按「主屏底部居中、距底边 8px」自动落位并写回。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Dock {
     pub enabled: bool,

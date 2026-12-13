@@ -955,6 +955,11 @@ pub fn run_version_migrations(cfg: &mut Config, role: Role) -> bool {
         cfg.notify_dock_version = NOTIFY_DOCK_VERSION;
         changed = true;
     }
+    // 自愈：盘上还有空 id 的 Dock 条目（老版本拖入时一直生成空 id）→ 补成唯一 id。
+    // 不补的话差量意图只能退化到整段替换，而整段替换正是有覆盖风险的那条路。
+    if owns(role, Section::Dock) && heal_dock_item_ids(cfg) {
+        changed = true;
+    }
     changed
 }
 
@@ -1051,9 +1056,20 @@ pub enum Op {
         id: String,
         patch: serde_json::Value,
     },
+    /// `cards.replace`：整段替换卡片列表。
+    ///
+    /// 只在「id 不能唯一定位」时用（空 id / 重复 id）：那种配置下按 id 反查会认错条目，
+    /// 差量意图会把 A 的字段写到 B 身上。宁可整段替换，也不认错人。
+    CardsReplace {
+        cards: Vec<CardInstance>,
+    },
     /// `dock.update`：改 Dock 的非条目字段（开关 / 尺寸 / 放大 / 层级 / 位置…）
     DockUpdate {
         patch: serde_json::Value,
+    },
+    /// `dock.replace`：整段替换 Dock（含条目）—— 同样只在 id 不能唯一定位时用。
+    DockReplace {
+        dock: Dock,
     },
     /// `dock.item.add`：加一个 Dock 条目（主界面「添加应用」/ 拖入）
     DockItemAdd {
@@ -1091,7 +1107,9 @@ impl Op {
             Op::CardAdd { .. } => "card.add",
             Op::CardRemove { .. } => "card.remove",
             Op::CardUpdate { .. } => "card.update",
+            Op::CardsReplace { .. } => "cards.replace",
             Op::DockUpdate { .. } => "dock.update",
+            Op::DockReplace { .. } => "dock.replace",
             Op::DockItemAdd { .. } => "dock.item.add",
             Op::DockItemRemove { .. } => "dock.item.remove",
             Op::DockItemUpdate { .. } => "dock.item.update",
@@ -1110,7 +1128,9 @@ impl Op {
             Op::CardAdd { card, insert } => serde_json::json!({ "card": card, "insert": insert }),
             Op::CardRemove { id } => serde_json::json!({ "id": id }),
             Op::CardUpdate { id, patch } => serde_json::json!({ "id": id, "patch": patch }),
+            Op::CardsReplace { cards } => serde_json::json!({ "cards": cards }),
             Op::DockUpdate { patch } => serde_json::json!({ "patch": patch }),
+            Op::DockReplace { dock } => serde_json::json!({ "dock": dock }),
             Op::DockItemAdd { item, insert } => {
                 serde_json::json!({ "item": item, "insert": insert })
             }
@@ -1132,12 +1152,14 @@ impl Op {
             Op::CardEnable { .. }
             | Op::CardAdd { .. }
             | Op::CardRemove { .. }
-            | Op::CardUpdate { .. } => Section::Cards,
+            | Op::CardUpdate { .. }
+            | Op::CardsReplace { .. } => Section::Cards,
             Op::DockUpdate { .. }
             | Op::DockItemAdd { .. }
             | Op::DockItemRemove { .. }
             | Op::DockItemUpdate { .. }
-            | Op::DockItemMove { .. } => Section::Dock,
+            | Op::DockItemMove { .. }
+            | Op::DockReplace { .. } => Section::Dock,
             Op::SettingsUpdate { .. } => Section::Settings,
             Op::WindowUpdate { .. } => Section::Window,
             Op::RuntimeSet { .. } => Section::Runtime,
@@ -1188,8 +1210,20 @@ impl Op {
                 id: opt_str("id").ok_or_else(|| need("id"))?,
                 patch: patch("patch")?,
             },
+            "cards.replace" => Op::CardsReplace {
+                cards: serde_json::from_value(
+                    body.get("cards").cloned().ok_or_else(|| need("cards"))?,
+                )
+                .map_err(|e| format!("{name}.cards 非法: {e}"))?,
+            },
             "dock.update" => Op::DockUpdate {
                 patch: patch("patch")?,
+            },
+            "dock.replace" => Op::DockReplace {
+                dock: serde_json::from_value(
+                    body.get("dock").cloned().ok_or_else(|| need("dock"))?,
+                )
+                .map_err(|e| format!("{name}.dock 非法: {e}"))?,
             },
             "dock.item.add" => Op::DockItemAdd {
                 item: serde_json::from_value(
@@ -1268,6 +1302,7 @@ impl Op {
                     .ok_or_else(|| format!("card.update: 找不到卡片 {id}"))?;
                 apply_patch(card, patch)?;
             }
+            Op::CardsReplace { cards } => cfg.cards = cards.clone(),
             Op::DockUpdate { patch } => {
                 // items 只走 dock.item.*：这里先摘掉，免得整数组覆盖掉对方刚做的增删
                 let mut p = patch.clone();
@@ -1276,6 +1311,7 @@ impl Op {
                 }
                 apply_patch(&mut cfg.dock, &p)?;
             }
+            Op::DockReplace { dock } => cfg.dock = dock.clone(),
             Op::DockItemAdd { item, insert } => {
                 // 幂等：同路径已存在就不再塞一条
                 if cfg
@@ -1360,6 +1396,59 @@ fn dock_item_id(it: &DockItem, idx: usize) -> String {
     format!("{:08x}", (h ^ (h >> 32)) as u32)
 }
 
+/// 生成一个确定性、不与 `taken` 冲突的 8 位 id（同 path/name 靠盐值区分）。
+fn gen_dock_item_id<'a>(taken: impl Iterator<Item = &'a str>, path: &str, name: &str) -> String {
+    let set: std::collections::HashSet<&str> = taken.collect();
+    let mut salt = 0u32;
+    loop {
+        let h = crate::config::fnv1a64(format!("{path}\0{name}\0{salt}").as_bytes());
+        let cand = format!("{:08x}", (h ^ (h >> 32)) as u32);
+        if !set.contains(cand.as_str()) {
+            return cand;
+        }
+        salt = salt.saturating_add(1);
+    }
+}
+
+/// 给**新加**的 Dock 条目生成一个确定性、不撞车的 id。
+///
+/// 拖入 / 右键「添加应用」原来直接用 `DockItem::default()` 的空 id，而
+/// `dock_item_ids_version` 那次一次性迁移不会为后来新增的条目补 id ——
+/// 空 id 一多，意图里的 `dock.item.*` 就再也定位不到具体条目了（真机踩过）。
+pub fn new_dock_item_id(existing: &[DockItem], path: &str, name: &str) -> String {
+    gen_dock_item_id(existing.iter().map(|i| i.id.as_str()), path, name)
+}
+
+/// 给空的 Dock 条目补 id（**不覆盖已有 id**，也不去重）：只做「空 → 非空」这一件事。
+///
+/// 与 `config::normalize_dock_item_ids` 的区别：那个是版本位驱动的一次性迁移，
+/// 这里是每次启动都能跑的自愈 —— 只要盘上还有空 id 就补上，补完之后的差量意图
+/// 就能按 id 唯一定位，不用退化到整段替换。
+pub fn heal_dock_item_ids(cfg: &mut Config) -> bool {
+    let mut taken: std::collections::HashSet<String> = cfg
+        .dock
+        .items
+        .iter()
+        .filter(|i| !i.id.is_empty())
+        .map(|i| i.id.clone())
+        .collect();
+    let mut changed = false;
+    for i in 0..cfg.dock.items.len() {
+        if !cfg.dock.items[i].id.is_empty() {
+            continue;
+        }
+        let id = gen_dock_item_id(
+            taken.iter().map(|s| s.as_str()),
+            &cfg.dock.items[i].path,
+            &cfg.dock.items[i].name,
+        );
+        taken.insert(id.clone());
+        cfg.dock.items[i].id = id;
+        changed = true;
+    }
+    changed
+}
+
 // ─────────────────────────────── 意图：差量 → op ───────────────────────────────
 
 /// 浅层 JSON 差：`mine` 里与 `base` 不同的键。没差异返回 None。
@@ -1380,6 +1469,15 @@ fn json_diff(base: &serde_json::Value, mine: &serde_json::Value) -> Option<serde
 
 fn to_json<T: Serialize>(v: &T) -> Result<serde_json::Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+/// id 是否**能唯一定位**：全部非空且两两不同。
+///
+/// 空 id / 重复 id 的配置是真实存在的（拖入 Dock 的旧代码一直生成空 id），
+/// 这种配置下 `find(|it| it.id == x)` 会命中第一个同 id 的条目 —— 差量意图就会认错人。
+fn ids_resolvable<'a>(ids: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter().all(|id| !id.is_empty() && seen.insert(id))
 }
 
 /// 把 patch 盖到任意可序列化值上（只做顶层键覆盖）。
@@ -1407,6 +1505,18 @@ fn plan_intents(cfg: &Config, sec: Section) -> Result<Vec<Op>, String> {
     match sec {
         Section::Cards => {
             let base = &cfg.bases.cards;
+            // id 不能唯一定位（空 id / 重复 id）时退化：否则按 id 反查会认错条目，
+            // 把一个条目的字段写到另一个身上（真机踩过：Dock 的 OpenCode 被钉钉顶掉）。
+            if !ids_resolvable(base.iter().map(|c| c.id.as_str()))
+                || !ids_resolvable(cfg.cards.iter().map(|c| c.id.as_str()))
+            {
+                if to_json(base)? != to_json(&cfg.cards)? {
+                    ops.push(Op::CardsReplace {
+                        cards: cfg.cards.clone(),
+                    });
+                }
+                return Ok(ops);
+            }
             for b in base {
                 if !cfg.cards.iter().any(|m| m.id == b.id) {
                     ops.push(Op::CardRemove { id: b.id.clone() });
@@ -1446,6 +1556,15 @@ fn plan_intents(cfg: &Config, sec: Section) -> Result<Vec<Op>, String> {
         Section::Dock => {
             let base = &cfg.bases.dock;
             let mine = &cfg.dock;
+            // 同 Cards：id 不能唯一定位就整段替换（宁可粗一点，也不认错条目）。
+            if !ids_resolvable(base.items.iter().map(|i| i.id.as_str()))
+                || !ids_resolvable(mine.items.iter().map(|i| i.id.as_str()))
+            {
+                if to_json(base)? != to_json(mine)? {
+                    ops.push(Op::DockReplace { dock: mine.clone() });
+                }
+                return Ok(ops);
+            }
             // 1) 非条目字段：一个 patch
             let bv = to_json(base)?;
             let mv = to_json(mine)?;
@@ -2244,6 +2363,19 @@ divider_before = true
             .unwrap_or(0)
     }
 
+    fn json_names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                    .filter(|n| n.ends_with(".json"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
     /// 每个角色只吃自己的段：卡片意图不能被壳顺手清掉，设置意图也不能被绘制吃掉。
     ///
     /// 这条同时钉住「两条游标各记各的文件」—— 共用一个游标时会出这种事：壳跳过卡片意图
@@ -2400,6 +2532,108 @@ divider_before = true
                 assert_eq!(poll_inbox(&mut cfg).unwrap(), 1);
                 assert!(!cfg.cards[0].enabled, "壳的改动要落到卡片上");
             });
+        });
+    }
+
+    /// 空 id / 重复 id 的 Dock 条目**不能**用 id 反查：没有改动时必须一条意图都不发。
+    ///
+    /// 真机事故（2026-12-13 换装首跑）：配置里两条空 id 的条目（OpenCode / 钉钉），
+    /// `find(|it| it.id == "")` 永远命中第一条 → 第二条被当成「改成了它自己」→
+    /// 无故发一条 `dock.item.update{id:""}`，绘制进程把它盖到第一条上，OpenCode 变成了钉钉。
+    #[test]
+    fn ambiguous_dock_ids_never_emit_phantom_intents() {
+        in_dir("dupid", |dir| {
+            ensure_migrated().unwrap();
+            let seed = vec![
+                DockItem {
+                    id: String::new(),
+                    name: "OpenCode".into(),
+                    path: "C:\\a.lnk".into(),
+                    ..Default::default()
+                },
+                DockItem {
+                    id: String::new(),
+                    name: "钉钉".into(),
+                    path: "C:\\b.lnk".into(),
+                    ..Default::default()
+                },
+            ];
+            with_role(Role::Standalone, || {
+                let mut cfg = Config::load();
+                cfg.dock.items = seed.clone();
+                cfg.save().unwrap();
+            });
+            // 只改自己的段（触发一次 save），Dock 一个字节都没动
+            with_role(Role::Shell, || {
+                let mut cfg = Config::load();
+                cfg.settings.glass_blur = 42;
+                cfg.save().unwrap();
+            });
+            assert_eq!(
+                count_json(dir),
+                0,
+                "Dock 没改动却发出了意图（空 id 反查认错了条目）：{:?}",
+                json_names(&dir.join(INBOX_DIR))
+            );
+            // 盘上两个条目都还在、都没被改名
+            let fin = load();
+            assert_eq!(fin.dock.items.len(), 2);
+            assert_eq!(fin.dock.items[0].name, "OpenCode");
+            assert_eq!(fin.dock.items[1].name, "钉钉");
+        });
+    }
+
+    /// 空 id 配置下真的改了 Dock → 退化成整段替换，且能原样落地（不丢条目）。
+    #[test]
+    fn ambiguous_dock_ids_fall_back_to_whole_replace() {
+        in_dir("duprep", |dir| {
+            ensure_migrated().unwrap();
+            with_role(Role::Standalone, || {
+                let mut cfg = Config::load();
+                cfg.dock.items = vec![
+                    DockItem {
+                        id: String::new(),
+                        name: "OpenCode".into(),
+                        path: "C:\\a.lnk".into(),
+                        ..Default::default()
+                    },
+                    DockItem {
+                        id: String::new(),
+                        name: "钉钉".into(),
+                        path: "C:\\b.lnk".into(),
+                        ..Default::default()
+                    },
+                ];
+                cfg.save().unwrap();
+            });
+            // 壳改名第一条（空 id，无法按 id 定位）
+            with_role(Role::Shell, || {
+                let mut cfg = Config::load();
+                cfg.dock.items[0].name = "OpenCode2".into();
+                cfg.save().unwrap();
+            });
+            let names = json_names(&dir.join(INBOX_DIR));
+            assert_eq!(names.len(), 1, "应只有一条意图：{names:?}");
+            assert!(
+                names[0].contains("dock-replace"),
+                "空 id 的 Dock 改动必须退化成 dock.replace，实际 {}",
+                names[0]
+            );
+            with_role(Role::Render, || {
+                let mut cfg = Config::load();
+                assert_eq!(poll_inbox(&mut cfg).unwrap(), 1);
+                assert_eq!(cfg.dock.items.len(), 2, "整段替换不能把第二条吃掉");
+                assert_eq!(cfg.dock.items[0].name, "OpenCode2");
+                assert_eq!(cfg.dock.items[1].name, "钉钉");
+            });
+            // 自愈：启动迁移给空 id 补上了唯一 id
+            with_role(Role::Render, || {
+                assert!(ensure_migrated().unwrap(), "有空 id 时 ensure_migrated 应补 id");
+            });
+            let ids: Vec<String> = load().dock.items.iter().map(|i| i.id.clone()).collect();
+            assert!(ids.iter().all(|i| !i.is_empty()), "补完不该再有空 id：{ids:?}");
+            let mut uniq = std::collections::HashSet::new();
+            assert!(ids.iter().all(|i| uniq.insert(i.clone())), "id 必须互不相同：{ids:?}");
         });
     }
 }

@@ -187,9 +187,13 @@ pub fn add_paths(paths: &[String], insert: usize) -> usize {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| p.clone());
         crate::icon::ensure(p);
+        // 必须给唯一 id：空 id 的条目一多，配置差量意图就再也定位不到具体条目
+        // （旧版本一直是空 id，真机踩过「OpenCode 被钉钉顶掉」）。
+        let id = minicard_core::store::new_dock_item_id(&cfg.dock.items, p, &name);
         cfg.dock.items.insert(
             at,
             DockItem {
+                id,
                 name,
                 path: p.clone(),
                 ..Default::default()
