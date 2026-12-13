@@ -8,7 +8,7 @@
 //! 背板由 WUC 合成器采样 + 高斯（见 `minicard_shell::composition`），内容层只压一层暗纱；
 //! 圆角 12、行高 32、内边距 6、hover 强调色 16%、danger 红、Esc/失焦/点外关闭。
 //!
-//! 0.1.6 的三处升级（行为等价，观感基线 = `.engineering/release-016/baseline/menu*.bgra`）：
+//! 0.1.6 的三处升级（行为等价，观感基线 = 本地台账 `.engineering/release-016/baseline/menu*.bgra`，不入库）：
 //!
 //! 1. **文字走 v4**：不再 `DrawTextLayout`（旧 D2D 灰阶），改 `minicard_draw::text::draw_text`
 //!    —— 与卡片/Dock 同一条五段式栅格。字重 400、字号 13.5、文字行盒 20（菜单行高仍是 32）。

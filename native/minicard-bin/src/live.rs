@@ -41,7 +41,8 @@ use crate::display::{advance_deadline, DisplayTiming};
 ///
 /// 2026-12-06 起卡片/Dock 文字改走 **FreeType 1× 栅格 + 覆盖率 LUT**，不再靠窗口级
 /// 超采样补墨或抹毛刺：2× 的加墨来自合成器降采样，代价是边缘更软（实测在
-/// `.engineering/text-arch-20261206/EVIDENCE.md`：小字墨量 +31%，边缘能量 114.5→102.8）。
+/// 本地台账 `.engineering/text-arch-20261206/EVIDENCE.md`（不入库）：小字墨量 +31%，
+/// 边缘能量 114.5→102.8）。
 /// 1× 下的字形质量由栅格器保证，所以 `ss` 回到 1，`MC_SS=2` 保留作 A/B。
 pub(crate) fn ss_factor() -> u32 {
     std::env::var("MC_SS")
@@ -5422,7 +5423,7 @@ fn cal_demo_period() -> Option<Duration> {
 pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Option<u64>) -> Result<()> {
     let cfg = Config::load();
     let _ = font; // 2026-11-19 全栈换系统字体，font 路径参数保留兼容但不再使用
-    // 系统字体集（雅黑）：自带系统回退、无缺字豆腐块（.engineering/font-swap-ms-default）
+    // 系统字体集（雅黑）：自带系统回退、无缺字豆腐块（本地台账 .engineering/font-swap-ms-default）
     let te = Arc::new(TextEngine::from_system("Microsoft YaHei")?);
     // 强调色/压在强调色上的字色按 config（口径同 card.html:paintOnAccent）
     let dark_theme = !matches!(cfg.settings.theme, minicard_core::config::Theme::Light);
@@ -6101,7 +6102,7 @@ mod gfx_tests {
         assert!(!notify_wanted(&cfg), "总开关关掉时不应轮询");
     }
 
-    // ── Dock 通知交互动效（纯函数，见 `.engineering/dock-notify-motion/SPEC.md`） ──
+    // ── Dock 通知交互动效（纯函数，见本地台账 `.engineering/dock-notify-motion/SPEC.md`） ──
 
     /// 测试用：`from → to` 这一段（透明度从 `alpha_from` 起）在归一化 u 处的 (缩放, 透明度)
     fn seg(from: f32, to: f32, alpha_from: f32, u: f32) -> (f32, f32) {

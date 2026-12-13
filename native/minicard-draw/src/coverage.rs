@@ -2,7 +2,7 @@
 //!
 //! 2026-12-11 S1 已定：DWrite `CLEARTYPE_3x1` → 三通道平均成 A8；`rendering_mode` 按字体
 //! `gasp` 表 × 设备 ppem 选 `NATURAL` / `NATURAL_SYMMETRIC`；`GRID_FIT_MODE_ENABLED` 恒开。
-//! 证据：`.engineering/font-render-20261211/s1/S1-RESULT.md`。
+//! 证据：本地台账 `.engineering/font-render-20261211/s1/S1-RESULT.md`（不入库）。
 //!
 //! 两条容易踩的坑（S1 §3「实施注意」）：
 //! 1. `CLEARTYPE_3x1` 的 bounds 与灰阶不是一套（左缘常多 1px），落点必须用**本次纹理类型

@@ -131,8 +131,8 @@ impl TextEngine {
         }
     }
 
-    /// 用**系统字体集**加载 family（2026-11-19 全栈换微软默认字体，见
-    /// `.engineering/font-swap-ms-default`）。与 [`Self::new_weights`] 的私有字集
+    /// 用**系统字体集**加载 family（2026-11-19 全栈换微软默认字体，见本地台账
+    /// `.engineering/font-swap-ms-default`，不入库）。与 [`Self::new_weights`] 的私有字集
     /// （AddFontFile 自建、无系统回退）不同，系统字体集自带 DWrite 的字体回退链：
     /// 字形缺失时由系统 fallback 映射，不再出豆腐块（历史文档多次建议、换系统字体后天然获得）。
     ///

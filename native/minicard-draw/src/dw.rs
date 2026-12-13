@@ -5,7 +5,7 @@
 //! - `blend.rs`：Skia 8 桶 mask gamma → 预乘查色表；
 //! - `quant.rs`：掩码只缓存 alpha（键不含颜色），shade 只取整一次。
 //!
-//! 证据：`.engineering/font-render-20261211/s1/S1-RESULT.md`。
+//! 证据：本地台账 `.engineering/font-render-20261211/s1/S1-RESULT.md`（不入库）。
 //! 单 run 失败（彩色字体 / COM 失败）回退 D2D 直画；没有第二套栅格路径。
 
 use std::cell::RefCell;

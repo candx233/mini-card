@@ -2,7 +2,7 @@
 //!
 //! 2026-12-11 S1 已定：`dst = 1 − src`，`contrast = 1.0 × srgb_decode(dst)`，
 //! 表输出 u8；再按笔色（含 alpha）预乘成 256 项 BGRA 查色表。
-//! 证据：`.engineering/font-render-20261211/s1/S1-RESULT.md`。
+//! 证据：本地台账 `.engineering/font-render-20261211/s1/S1-RESULT.md`（不入库）。
 //!
 //! 公式与 Rune `rune-text/src/raster/windows/skia_gamma.rs` 逐行一致；`srgb_encode` /
 //! `srgb_decode` 的分段口径与 Rune 该文件自带测试里对 `rune_core::color` 的逐位断言相同
