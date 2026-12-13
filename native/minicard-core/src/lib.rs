@@ -18,6 +18,7 @@ pub mod data;
 pub mod media;
 pub mod notify;
 pub mod notify_launch;
+pub mod store;
 pub mod util;
 pub mod weather;
 

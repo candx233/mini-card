@@ -63,10 +63,14 @@ fn cross_process_writers_do_not_lose_updates() {
         20 + (ITERS as u8),
         "alpha 有更新丢失（期望 20+{ITERS}）"
     );
-    assert!(
-        !dir.join("config.toml.bad").exists(),
-        "子进程读到过写了一半的配置"
-    );
+    // 0.1.7 起配置拆成 5 个段文件，坏文件取证副本是 `<段>.toml.bad`
+    let bad: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".bad"))
+        .collect();
+    assert!(bad.is_empty(), "子进程读到过写了一半的配置：{bad:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

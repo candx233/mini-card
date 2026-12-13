@@ -2202,7 +2202,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let scroll = nm.state.settings_scroll;
                 let dock_scroll = nm.state.dock_scroll;
                 let sel_id = nm.preview.selected_card().map(|c| c.id.clone());
-                let cfg = Config::load();
+                // P0：先把绘制进程投进来的意图（改 settings/window 的那几条）吃掉再读盘。
+                // 壳极少收到意图，但通道要完整：不然「绘制进程改了设置」会一直躺在 inbox 里。
+                let mut cfg = Config::load();
+                match cfg.poll_inbox() {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        log(&format!("inbox：应用 {n} 条意图（来自绘制进程）"));
+                        cfg = Config::load(); // 意图已落盘：重读拿真值
+                    }
+                    Err(e) => log(&format!("inbox 应用失败: {e}")),
+                }
                 nm.config = cfg.clone();
                 nm.state = MainState::from_config(&cfg);
                 nm.state.page = old;
@@ -2312,8 +2322,6 @@ mod tests {
         assert_eq!(edit_rect_px(r, 144.0), (150, 75, 238, 43));
     }
 }
-
-
 
 
 

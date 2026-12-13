@@ -652,7 +652,7 @@ fn main() -> Result<()> {
         }
     }
 
-    // 真数据接线模式：读 config.toml → 每张启用的卡一个窗口 → 共用采样线程
+    // 真数据接线模式：读配置（cards/dock/runtime.toml）→ 每张启用的卡一个窗口 → 共用采样线程
     if args.live {
         let _ = unsafe {
             windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(

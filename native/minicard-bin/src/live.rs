@@ -1,7 +1,9 @@
 //! 真数据接线：一个进程、每张启用的卡片一个窗口，共用一份采样快照。
 //!
 //! 与 `main.rs` 的单窗探针模式分开：探针用写死数据、逐像素对照；这里用 `minicard-core`
-//! 的真采样（与 Tauri 外壳同一份实现），窗口位置/尺寸/开关全部来自 `config.toml`。
+//! 的真采样（与 Tauri 外壳同一份实现），窗口位置/尺寸/开关全部来自配置
+//! （0.1.7 起是 `cards.toml` / `dock.toml` / `runtime.toml` 三个文件，见 `minicard_core::store`；
+//! 本进程是这三个文件的**唯一写者**，壳改卡片/Dock 只能通过 `inbox/` 意图）。
 //!
 //! 资源口径：**TextEngine 共享一份**（3.5 MB 字体只装一次），**Gfx 每窗一份**
 //! （D2D 设备上下文是窗口绑定的）。绘制层的笔刷/描边/位图缓存键都带上下文身份，
@@ -2115,10 +2117,10 @@ pub fn run(
         let _ = crate::guide::ensure_overlay();
         // ── Dock 自绘（唯一路径：dock.enabled） ──
         minicard_shell::mlog!(
-            "dock 配置：enabled={} items={} path={:?}",
+            "dock 配置：enabled={} items={} 配置目录={:?}",
             cfg.dock.enabled,
             cfg.dock.items.len(),
-            minicard_core::config::path()
+            minicard_core::config::dir()
         );
         let mut dock_win: Option<DockWin> = None;
         if cfg.dock.enabled {
@@ -2319,9 +2321,11 @@ pub fn run(
         let t_start = Instant::now();
         // 上一拍的数据健康度（只在换档时唤醒卡片，别每帧都叫）
         let mut last_health = DataHealth::Empty;
-        let mut cfg_mtime = std::fs::metadata(minicard_core::config::path())
-            .and_then(|m| m.modified())
-            .ok();
+        // 配置指纹：5 个段文件的 mtime/size + inbox 的最大 seq（P0 起不再是单一 config.toml）
+        let mut cfg_stamp = Config::stamp();
+        // 指纹查询要读 5 个文件 + 扫两遍 inbox：限到 ~40Hz。上游最快也就 25Hz
+        // （壳拖玻璃滑杆时的落盘节拍），查得比它勤纯属白烧 CPU。
+        let mut cfg_stamp_at = Instant::now();
         // 诊断（MC_DRAW_LOG=1）：帧循环的耗时账本，2 秒打一行 —— 用来区分
         // 「画得太多」和「单帧太贵」。只读不改变行为。
         let mut st_last = Instant::now();
@@ -2927,11 +2931,22 @@ pub fn run(
 
             // config 热载：设置/卡片选项改完不用重启绘制进程
             {
-                let now_m = std::fs::metadata(minicard_core::config::path())
-                    .and_then(|m| m.modified())
-                    .ok();
-                if now_m != cfg_mtime {
-                    cfg_mtime = now_m;
+                let now_stamp = if cfg_stamp_at.elapsed().as_millis() >= 25 {
+                    cfg_stamp_at = now;
+                    Some(Config::stamp())
+                } else {
+                    None
+                };
+                if now_stamp.is_some_and(|s| s != cfg_stamp) {
+                    // P0：先把壳投进来的意图吃掉（会反过来重写 cards/dock/runtime），再热载。
+                    // 两件事必须在同一个判定里做 —— 「意图生效」本身就是一次「配置变了」。
+                    let mut fresh = Config::load();
+                    match fresh.poll_inbox() {
+                        Ok(0) => {}
+                        Ok(n) => minicard_shell::mlog!("inbox：应用 {n} 条意图"),
+                        Err(e) => minicard_shell::mlog!("inbox 应用失败: {e}"),
+                    }
+                    cfg_stamp = Config::stamp();
                     let nc = Config::load();
                     // 卡片可能被增删/换序：先把窗口的 cfg_idx 按 id 对齐到新 config。
                     // 不先对齐的话，下面按 index 读 card.pinned/pos/refresh 会串到别的卡上。
@@ -5421,7 +5436,23 @@ fn cal_demo_period() -> Option<Duration> {
 
 /// 供 `main` 调用的入口：读 config、装字体、跑循环
 pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Option<u64>) -> Result<()> {
-    let cfg = Config::load();
+    // P0（docs/shell-plan-v1.md §3）：绘制进程是 cards/dock/runtime 的唯一写者。
+    // 先声明角色再迁移/建段 —— 顺序反过来，迁移会按 Standalone 把 settings/window 也写了。
+    minicard_core::config::set_role(minicard_core::config::Role::Render);
+    if let Err(e) = Config::ensure_migrated() {
+        minicard_shell::mlog!("配置迁移失败（继续跑，读到什么用什么）: {e}");
+    }
+    // 启动时先把上一轮遗留的意图（壳投的卡片/Dock 改动）吃掉：进程重启后指纹不会变，
+    // 光靠「指纹变了才吃」会让退出前投的意图一直躺着。
+    let mut cfg = Config::load();
+    match cfg.poll_inbox() {
+        Ok(0) => {}
+        Ok(n) => {
+            minicard_shell::mlog!("启动：应用 {n} 条遗留意图");
+            cfg = Config::load();
+        }
+        Err(e) => minicard_shell::mlog!("启动：遗留意图应用失败 {e}"),
+    }
     let _ = font; // 2026-11-19 全栈换系统字体，font 路径参数保留兼容但不再使用
     // 系统字体集（雅黑）：自带系统回退、无缺字豆腐块（本地台账 .engineering/font-swap-ms-default）
     let te = Arc::new(TextEngine::from_system("Microsoft YaHei")?);

@@ -28,3 +28,10 @@ windows = { version = "0.62.2", default-features = false, features = [
   "Win32_System_Ole",
   "Win32_System_WinRT",
 ] }
+
+[features]
+# 回退开关（docs/shell-plan-v1.md §3.6）：回到 0.1.6 的单文件读写（config.toml + 三方合并）。
+# 出问题用它编一版发回旧行为，不用改代码：
+#   cargo build --release --features legacy_config
+# 运行期等价开关：环境变量 MC_LEGACY_CONFIG=1（现场排障用）。
+legacy_config = []

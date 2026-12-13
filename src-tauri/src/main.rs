@@ -4,7 +4,9 @@
 //!
 //! 0.1.6 起运行时不再创建任何 WebView 窗口：主界面（`native_main`）、桌面卡片 / Dock
 //! （`minicard-bin` 子进程）与托盘右键菜单（`tray_menu_native`）全部是 Rust 原生 D2D 自绘。
-//! Tauri 只作为壳负责事件循环与系统集成；配置仍是同一份 config.toml。
+//! Tauri 只作为壳负责事件循环与系统集成；配置按所有权拆成
+//! `settings/window/cards/dock/runtime.toml`（`minicard_core::store`）——
+//! 壳只写前两个，卡片/Dock 的改动走 `inbox/` 意图交给绘制进程（docs/shell-plan-v1.md §3）。
 
 // 配置与采样快照已抽到 `native/minicard-core`（自绘卡进程共用同一份实现）。
 // `pub use` 而不是 `mod`：`crate::config::…` / `crate::data::…` 的引用一处都不用改。
@@ -723,7 +725,7 @@ fn apply_desktop_zorder(card: *mut core::ffi::c_void) {
 }
 
 /// 原生自绘进程（`minicard-bin --live`）：一个进程画全部卡片。
-/// 主窗只负责持有句柄，配置仍以 config.toml 为唯一真源。
+/// 主窗只负责持有句柄，配置以 store 里的五个段文件为真源（壳只拥有 settings/window）。
 static NATIVE_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 /// 找绘制进程的可执行文件：开发态在 native/minicard-bin/target/debug，
@@ -1017,7 +1019,26 @@ fn main() {
         .manage(CardVis(AtomicBool::new(true)))
         .setup(move |app| {
             let handle = app.handle().clone();
-            let cfg = Config::load();
+            // P0（docs/shell-plan-v1.md §3）：壳是 settings/window 的唯一写者；cards/dock/runtime
+            // 归绘制进程，壳对它们的改动一律写成 `inbox/` 意图。角色必须在第一次 Config::load
+            // 之前声明，否则迁移会按 Standalone 把绘制进程的文件也写了。
+            minicard_core::config::set_role(minicard_core::config::Role::Shell);
+            match Config::ensure_migrated() {
+                Ok(true) => mlog("配置已拆分为 settings/window/cards/dock/runtime.toml"),
+                Ok(false) => {}
+                Err(e) => mlog(&format!("配置迁移失败（按读到的内容继续跑）: {e}")),
+            }
+            // 启动时把上一轮没来得及消费的意图（绘制进程投的，改的是 settings/window）吃掉：
+            // 否则「壳已退出、意图还在 inbox」的那几条永远没人处理。
+            let mut cfg = Config::load();
+            match cfg.poll_inbox() {
+                Ok(0) => {}
+                Ok(n) => {
+                    mlog(&format!("启动：应用 {n} 条遗留意图"));
+                    cfg = Config::load();
+                }
+                Err(e) => mlog(&format!("启动：遗留意图应用失败 {e}")),
+            }
             // 桌面图标显隐以**注册表**为准（用户可能从桌面右键「查看→显示桌面图标」改回去过）：
             // 只把真值回写 config，不反向强推 —— 别跟用户抢这一格
             if let Some(hidden) = dock::desktop_icons_hidden() {
