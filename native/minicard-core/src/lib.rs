@@ -23,3 +23,28 @@ pub mod util;
 pub mod weather;
 
 pub use util::base64_encode;
+
+/// 壳 → 绘制进程：**只落盘、别退出**（`RegisterWindowMessageW`，全系统唯一）。
+///
+/// 关机握手的第一步（P0 报告 §6.2 / 计划 §4.2-5、§4.2-6）：系统发
+/// `WM_QUERYENDSESSION` 时壳据此让绘制进程把内存态写盘，但**不**杀进程 ——
+/// 会话结束是可以被别的应用取消的，取消了就还得接着跑，所以「落盘」和「退出」
+/// 必须拆成两条消息。
+pub const FLUSH_MSG_NAME: &str = "MiniCardFlush";
+
+/// 壳 → 绘制进程：**落盘并退出**（同上）。
+///
+/// 退出顺序的最后一步：绘制进程同步落盘后自己走 `clean_exit()`；壳最多等
+/// [`FLUSH_EXIT_WAIT_MS`] 再强杀（真挂住才走这条路）。
+///
+/// 两个名字都放在共享内核里，是因为**两个进程必须取到同一个字符串**：一边改一边没改，
+/// 消息就会静默失配 —— `RegisterWindowMessageW` 对没注册过的名字是「就地注册」，
+/// 发出去没人接，也不会报任何错。
+pub const FLUSH_EXIT_MSG_NAME: &str = "MiniCardFlushAndExit";
+
+/// 壳等绘制进程「落盘 + 自行退出」的上限；超时才强杀。
+///
+/// 取值依据：一次落盘 = 最多两次 `write_atomic`（每次 write + fsync + rename，实测
+/// 个位数毫秒）+ 最多 100ms 的帧循环等待；1500ms 已经是 10 倍余量。再长就会拖慢
+/// 用户点「退出」后的观感（壳要等它等完才退）。
+pub const FLUSH_EXIT_WAIT_MS: u64 = 1500;

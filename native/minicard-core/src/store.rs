@@ -1750,19 +1750,25 @@ fn intent_name(i: &Intent) -> String {
     format!("{:010}-{}.json", i.seq, i.op.replace('.', "-"))
 }
 
-/// 扫 `inbox/`（含 `failed/`）拿最大的 seq；`floor` 是 `last_applied_seq`。
-fn max_seq(dir: &Path, floor: u64) -> u64 {
-    let mut max = floor;
-    for d in [inbox_dir(dir), failed_dir(dir)] {
-        if let Ok(rd) = fs::read_dir(&d) {
-            for e in rd.flatten() {
-                if let Some(s) = e.file_name().to_str().and_then(seq_of) {
-                    max = max.max(s);
-                }
+/// 扫**一个**目录拿最大的意图 seq（一次 `read_dir`）。
+fn scan_max_seq(d: &Path) -> u64 {
+    let mut max = 0u64;
+    if let Ok(rd) = fs::read_dir(d) {
+        for e in rd.flatten() {
+            if let Some(s) = e.file_name().to_str().and_then(seq_of) {
+                max = max.max(s);
             }
         }
     }
     max
+}
+
+/// 扫 `inbox/`（含 `failed/`）拿最大的 seq；`floor` 是 `last_applied_seq`。
+/// **精确**：投意图时用，保证 seq 单调不撞号（走不了缓存）。
+fn max_seq(dir: &Path, floor: u64) -> u64 {
+    floor
+        .max(scan_max_seq(&inbox_dir(dir)))
+        .max(scan_max_seq(&failed_dir(dir)))
 }
 
 /// 往队列里投一条（调用方已持锁）。
@@ -1954,7 +1960,16 @@ pub fn stamp() -> u64 {
             Err(_) => feed(&mut h, 0),
         }
     }
-    feed(&mut h, max_seq(&dir, 0));
+    // 队列部分只扫 `inbox/`，不扫 `inbox/failed/`：`failed/` 里是「已作废」的意图，
+    // 不会有谁再等它 —— 把它算进指纹只会为「多写了一份 .why」白触发一次热载。
+    //
+    // 为什么没做成「目录 mtime 缓存」（P0 报告 §6.3 记的「索引化」）：
+    // ①Windows 上目录时间戳是延迟写回的，新建/删除条目后**当场**读 `modified()` 常常
+    //   还是旧值（实测直接读回 0 条 → 新意图永远看不见），不能当失效信号；
+    // ②实测成本：一次扫描空目录 ~24µs、100 条 ~59µs，5 个段文件的 metadata ~38µs，
+    //   40Hz 合计 0.35% 单核 —— 不值得为此引入一个新的「漏拍」风险。
+    // 真要让这条开销消失，是 P3 的命名管道（事件驱动，不再轮询目录）。
+    feed(&mut h, scan_max_seq(&inbox_dir(&dir)));
     h
 }
 
@@ -2326,6 +2341,100 @@ divider_before = true
                 .collect();
             seqs.sort();
             assert_eq!(seqs, (1..=50).collect::<Vec<u64>>());
+        });
+    }
+
+    /// 指纹只看 `inbox/`：失败档案（`failed/`）变化不该引起热载，但队列进出必须看见。
+    #[test]
+    fn stamp_tracks_inbox_but_not_the_failed_archive() {
+        in_dir("stamp-scope", |dir| {
+            ensure_migrated().unwrap();
+            let inbox = dir.join(INBOX_DIR);
+            let failed = inbox.join("failed");
+            fs::create_dir_all(&failed).unwrap();
+            let base = stamp();
+            // 失败档案里多一份（它不会再被谁消费）→ 指纹不动
+            fs::write(failed.join("0000000009-dock-explode.json"), "{}").unwrap();
+            fs::write(failed.join("0000000009-dock-explode.json.why"), "未知 op").unwrap();
+            assert_eq!(base, stamp(), "failed/ 里多一份档案不该触发热载");
+            // 队列里多一条 → 指纹必须变（消费者的热载靠它）
+            fs::write(inbox.join("0000000012-card-enable.json"), "{}").unwrap();
+            assert_ne!(base, stamp(), "inbox/ 里多一条必须让指纹变");
+            // 被消费（文件删掉）→ 指纹也要变
+            let with_one = stamp();
+            fs::remove_file(inbox.join("0000000012-card-enable.json")).unwrap();
+            assert_ne!(with_one, stamp(), "意图被删掉同样要让指纹回落");
+        });
+    }
+
+    /// 指纹仍然对「投意图 / 吃掉意图」敏感 —— 缓存不许把热载拖成瞎的。
+    #[test]
+    fn stamp_follows_intent_enqueue_and_consume() {
+        in_dir("stamp-live", |_dir| {
+            ensure_migrated().unwrap();
+            let s0 = stamp();
+            assert_eq!(s0, stamp(), "什么都没变时指纹必须稳定");
+            enqueue(Op::DockItemAdd {
+                item: DockItem {
+                    id: "s1".into(),
+                    path: "C:\\s1.exe".into(),
+                    ..Default::default()
+                },
+                insert: None,
+            })
+            .unwrap();
+            let s1 = stamp();
+            assert_ne!(s0, s1, "新意图必须让指纹变");
+            let mut cfg = load();
+            assert_eq!(poll_inbox(&mut cfg).unwrap(), 1);
+            let s2 = stamp();
+            assert_ne!(s1, s2, "意图被吃掉（文件删除 + 段文件重写）也要让指纹变");
+            assert_eq!(s2, stamp(), "吃完之后再查必须稳定");
+        });
+    }
+
+    /// 台架（默认 ignore）：量一下 `scan_max_seq` 的真实成本 —— 决定值不值得给目录做索引。
+    /// `cargo test --release --lib bench_scan_max_seq -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_scan_max_seq() {
+        in_dir("bench-scan", |dir| {
+            let inbox = dir.join(INBOX_DIR);
+            fs::create_dir_all(&inbox).unwrap();
+            for n in [0usize, 8, 100, 1000] {
+                // 补到 n 条（只增不减：n 是递增的）
+                let cur = fs::read_dir(&inbox).unwrap().count();
+                for i in cur..n {
+                    fs::write(
+                        inbox.join(format!("{i:010}-card-enable.json")),
+                        "{\"schema_version\":1,\"seq\":1,\"op\":\"card.enable\",\"body\":{\"id\":null,\"kind\":null,\"enabled\":true}}",
+                    )
+                    .unwrap();
+                }
+                let iters = 2000;
+                let t = std::time::Instant::now();
+                let mut acc = 0u64;
+                for _ in 0..iters {
+                    acc = acc.wrapping_add(scan_max_seq(&inbox));
+                }
+                let per = t.elapsed().as_nanos() as f64 / iters as f64;
+                println!("scan_max_seq {n:>4} 条：{per:>8.2} ns/次 = {:.2} µs（acc {acc}）", per / 1000.0);
+            }
+            // 顺带量「5 个段文件的 metadata」这一半
+            let iters = 2000;
+            let t = std::time::Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..iters {
+                for sec in Section::ALL {
+                    if let Ok(md) = fs::metadata(dir.join(sec.file())) {
+                        acc = acc.wrapping_add(md.len());
+                    }
+                }
+            }
+            println!(
+                "5 个段文件 metadata：{:.2} µs/次（acc {acc}）",
+                (t.elapsed().as_nanos() as f64 / iters as f64) / 1000.0
+            );
         });
     }
 

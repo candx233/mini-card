@@ -214,9 +214,69 @@ enum UiEvent {
     DockMenu { x: f32, y: f32 },
     /// 显示器增删 / DPI 变化（WM_DISPLAYCHANGE / WM_DPICHANGED）：0.1.3 保底重采样
     DisplayChanged,
+    /// 关机/退出：把内存态同步落盘（参数只进日志，说明是谁要求的）
+    Flush(&'static str),
+    /// 落盘之后退出进程；和 `Flush` 一前一后入队，**顺序就是约定**
+    Exit,
 }
 
 static EVENTS: Mutex<Vec<UiEvent>> = Mutex::new(Vec::new());
+
+/// `RegisterWindowMessageW` 的懒注册（名字全系统唯一，注册两次拿到同一个号）。
+fn reg_msg(name: &str) -> u32 {
+    let w: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+    unsafe { RegisterWindowMessageW(PCWSTR(w.as_ptr())) }
+}
+
+/// 壳发来的「只落盘」（关机握手第一步；名字见 [`minicard_core::FLUSH_MSG_NAME`]）。
+fn flush_msg() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| reg_msg(minicard_core::FLUSH_MSG_NAME))
+}
+
+/// 壳发来的「落盘并退出」（名字见 [`minicard_core::FLUSH_EXIT_MSG_NAME`]）。
+fn flush_exit_msg() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| reg_msg(minicard_core::FLUSH_EXIT_MSG_NAME))
+}
+
+/// 关机/退出前的**同步**落盘（计划 §4.2-6）：
+/// ①先把本段还挂着的意图吃掉（否则「壳投了、还没吃」的那几条会被带到下一个进程），
+/// ②再把内存态整段写回（拖到一半的卡片位置就存在 `cfg` 里）。
+///
+/// 必须同步做完再走：`write_atomic` 每次 write + fsync + rename，几毫秒量级；
+/// 交给后台线程的话进程已经 `exit(0)` 了，写没写成没人知道。
+fn flush_now(cfg: &mut Config, why: &str) {
+    match cfg.poll_inbox() {
+        Ok(n) if n > 0 => minicard_shell::mlog!("{why}：先应用 {n} 条意图"),
+        Ok(_) => {}
+        Err(e) => minicard_shell::mlog!("{why}：意图应用失败 {e}"),
+    }
+    match cfg.save() {
+        Ok(()) => minicard_shell::mlog!(
+            "{why}：已落盘（卡片 {} 项 / Dock {} 项）",
+            cfg.cards.len(),
+            cfg.dock.items.len()
+        ),
+        Err(e) => minicard_shell::mlog!("{why}：落盘失败 {e}"),
+    }
+}
+
+/// 「这一拍要不要真落盘」：`FLUSH_DEDUPE` 内重复的 `Flush` 直接吞掉。
+///
+/// 壳是按「绘制进程的每个顶层窗都发一条」来保证不丢的（10 张卡 + Dock + 面板 = 12 个窗），
+/// 于是关机时这里会收到 12 条相同的请求。落盘本身幂等，但没必要做 12 遍：
+/// 关机预算只有几秒，一遍 `poll_inbox + save` 就够（约几毫秒）。
+fn flush_due() -> bool {
+    const FLUSH_DEDUPE: Duration = Duration::from_secs(2);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut g = LAST.lock().unwrap();
+    if g.is_some_and(|t| t.elapsed() < FLUSH_DEDUPE) {
+        return false;
+    }
+    *g = Some(Instant::now());
+    true
+}
 
 /// 最近一帧画出来的 Dock 几何（含 Tokens）：点击命中必须走这一份（与绘制同源）
 static DOCK_SNAP: Mutex<Option<(minicard_cards::dock::Tokens, minicard_cards::dock::Geo)>> =
@@ -2347,6 +2407,8 @@ pub fn run(
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
+                    // 退出前统一落盘（P0 报告 §6.2）：ESC / 壳关进程 / 会话结束都走这里。
+                    flush_now(&mut cfg, "收到 WM_QUIT");
                     clean_exit();
                 }
                 let _ = TranslateMessage(&msg);
@@ -2354,6 +2416,7 @@ pub fn run(
             }
             if let Some(limit) = exit_after {
                 if t_start.elapsed().as_millis() as u64 >= limit {
+                    flush_now(&mut cfg, "台架 --exit-after 到点");
                     clean_exit();
                 }
             }
@@ -2362,6 +2425,17 @@ pub fn run(
             let mut dock_need_rebuild = false;
             for ev in events {
                 match ev {
+                    // 关机/退出：先落盘，`Exit` 排在 `Flush` 后面（入队顺序就是约定）。
+                    // 关机时也把当前几何写一次 —— 拖到一半的卡不会丢在内存里。
+                    UiEvent::Flush(why) => {
+                        if flush_due() {
+                            flush_now(&mut cfg, why);
+                        }
+                    }
+                    UiEvent::Exit => {
+                        flush_now(&mut cfg, "落盘后退出");
+                        clean_exit();
+                    }
                     UiEvent::DisplayChanged => {
                         // 屏/DPI 变了：按当前窗口 DPI 重采样 + 重切玻璃 + 夹回工作区
                         handle_display_changed(&mut wins, dock_win.as_mut(), &cfg, blur);
@@ -5235,6 +5309,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     y,
                 });
             }
+            LRESULT(0)
+        }
+        // ── 关机 / 退出（P0 报告 §6.2）────────────────────────────────────────
+        // 会话结束前系统给每个顶层窗发 WM_QUERYENDSESSION，预算约 5 秒。这里只入队：
+        // wndproc 拿不到 `cfg`（它是 `run()` 的局部量），主循环当拍（≤100ms）就写，
+        // 远在预算之内。返回 TRUE = 同意结束会话（不要阻塞在这个消息里）。
+        WM_QUERYENDSESSION => {
+            let _ = EVENTS.lock().unwrap().push(UiEvent::Flush("系统要结束会话"));
+            LRESULT(1)
+        }
+        // 会话真的结束了：先把落盘再排一遍（幂等），然后立刻退出，别等强杀
+        WM_ENDSESSION if wp.0 != 0 => {
+            let _ = EVENTS.lock().unwrap().push(UiEvent::Flush("会话已结束"));
+            let _ = EVENTS.lock().unwrap().push(UiEvent::Exit);
+            LRESULT(0)
+        }
+        // 壳退出前发的「落盘并退出」：壳最多等 `FLUSH_EXIT_WAIT_MS`，超时才 kill
+        m if m == flush_exit_msg() => {
+            let _ = EVENTS.lock().unwrap().push(UiEvent::Flush("壳请求落盘"));
+            let _ = EVENTS.lock().unwrap().push(UiEvent::Exit);
+            LRESULT(0)
+        }
+        // 关机握手的**第一步**：只落盘、不退出 —— 会话结束可能被别的应用取消，
+        // 取消了我们还得接着画，所以「落盘」和「退出」是两条消息（见 core 里的常量注释）。
+        m if m == flush_msg() => {
+            let _ = EVENTS.lock().unwrap().push(UiEvent::Flush("系统要结束会话"));
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

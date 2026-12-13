@@ -92,7 +92,7 @@ mod weather;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use config::{CardKind, Config, ZOrder};
 use tauri::{AppHandle, Emitter, Manager};
@@ -799,11 +799,112 @@ fn ensure_native_cards(app: &AppHandle, cfg: &Config) {
     }
 }
 
-fn stop_native_cards() {
-    if let Some(mut c) = NATIVE_CHILD.lock().unwrap().take() {
-        let _ = c.kill();
-        let _ = c.wait();
+/// `RegisterWindowMessageW` 的懒注册（名字全系统唯一，注册两次拿到同一个号）。
+///
+/// 名字取共享内核里的常量：两边写成不同的字符串时消息会**静默失配** ——
+/// 未注册的名字谁发谁就地注册，发出去没人接，也不报错。
+fn reg_msg(name: &str) -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+    let w: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+    unsafe { RegisterWindowMessageW(w.as_ptr()) }
+}
+
+/// 只落盘（关机握手第一步）——被别的应用取消关机时还要接着跑，所以不退出。
+fn flush_msg() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| reg_msg(minicard_core::FLUSH_MSG_NAME))
+}
+
+/// 落盘并退出（退出顺序的最后一步）。
+fn flush_exit_msg() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| reg_msg(minicard_core::FLUSH_EXIT_MSG_NAME))
+}
+
+/// 把 `msg` 投给绘制进程的**每一个**顶层窗，返回发出去的条数。
+///
+/// 顶层窗有卡片窗 / Dock 窗 / 通知面板，任何几个接住都一样（处理幂等：
+/// Flush 重复排队没副作用，Exit 第一个就把进程收掉）。发零个 = 它还没建窗，
+/// 调用方按「没响应」处理（照旧强杀）。
+fn post_to_render(pid: u32, msg: u32) -> usize {
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostMessageW,
+    };
+    struct Ctx {
+        pid: u32,
+        msg: u32,
+        n: usize,
     }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp as *mut Ctx);
+        let mut wpid = 0u32;
+        if GetWindowThreadProcessId(hwnd, &mut wpid) != 0
+            && wpid == ctx.pid
+            && PostMessageW(hwnd, ctx.msg, 0, 0) != 0
+        {
+            ctx.n += 1;
+        }
+        1
+    }
+    let mut ctx = Ctx { pid, msg, n: 0 };
+    unsafe {
+        EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
+    }
+    ctx.n
+}
+
+/// 只通知、不等待（关机钩子里用：WM_QUERYENDSESSION 必须快速返回）。
+pub(crate) fn flush_native_cards() {
+    let pid = NATIVE_CHILD.lock().unwrap().as_ref().map(|c| c.id());
+    let Some(pid) = pid else { return };
+    let n = post_to_render(pid, flush_msg());
+    spawn_log(&format!("通知绘制进程落盘（不退出，pid {pid} / {n} 个窗）"));
+}
+
+/// 收掉绘制进程：**先让它在自己的线程里落盘、自己退出**，超时才强杀。
+///
+/// P0 报告 §6.2（计划 §4.2-5）：以前这里直接 `kill()` —— 进程在初始化时就死了，
+/// `cfg` 里「拖动中 / 刚改完还没写回」的那点状态就丢了，而且没有任何握手能确认
+/// 「它写完了」。现在的顺序是：
+///   ① PostMessage(落盘并退出) ② 等它自己退（≤`FLUSH_EXIT_WAIT_MS`）
+///   ③ 真挂住才 kill —— kill 只是兜底，正常路径不会走到。
+pub(crate) fn stop_native_cards() {
+    let Some(mut c) = NATIVE_CHILD.lock().unwrap().take() else {
+        return;
+    };
+    let pid = c.id();
+    let n = post_to_render(pid, flush_exit_msg());
+    let t0 = std::time::Instant::now();
+    loop {
+        match c.try_wait() {
+            Ok(Some(st)) => {
+                spawn_log(&format!(
+                    "绘制进程自行退出：{} ms，code={:?}（落盘消息 {n} 个窗）",
+                    t0.elapsed().as_millis(),
+                    st.code()
+                ));
+                return;
+            }
+            Ok(None) => {
+                if t0.elapsed().as_millis() as u64 >= minicard_core::FLUSH_EXIT_WAIT_MS {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                spawn_log(&format!("try_wait 失败（{e}），强杀"));
+                break;
+            }
+        }
+    }
+    spawn_log(&format!(
+        "绘制进程 {pid} 没响应落盘请求（{} ms / {n} 个窗），强杀",
+        t0.elapsed().as_millis()
+    ));
+    let _ = c.kill();
+    let _ = c.wait();
 }
 
 /// config ↔ 卡片窗口双向同步：enabled 的保证存在，禁用/删掉的关掉。

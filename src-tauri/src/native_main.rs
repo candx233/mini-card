@@ -1235,10 +1235,19 @@ impl NativeMain {
         }
     }
 
+    /// 稳态用：拖动/移动时 250ms 最多写一次（否则每个 WM_MOVE 都在做磁盘 IO）
     fn save_bounds(&mut self) {
         if self.last_bounds_save.elapsed().as_millis() < 250 {
             return;
         }
+        self.save_bounds_now();
+    }
+
+    /// 立刻写（关机 / 退出）：**绕过 250ms 节流**。
+    ///
+    /// 关机钩子里必须拿到「此刻」的几何：走节流版会被上一拍挡掉，
+    /// 用户看到的就是「上次来关机的窗口位置」。
+    fn save_bounds_now(&mut self) {
         self.last_bounds_save = Instant::now();
         let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
         unsafe {
@@ -2271,6 +2280,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        // ── 关机 / 重启（计划 §4.2-6）─────────────────────────────────────────
+        // 系统的预算是 5 秒量级、超时直接强杀，所以这里**同步**把壳自己的段写完：
+        // 设置页里改过但还没落盘的值 + 主窗几何（绕过节流），再让绘制进程落盘退出。
+        // 两个进程各写各的段（P0 的所有权），互不踩。
+        WM_QUERYENDSESSION => {
+            if !p.is_null() {
+                (*p).close_edit(true);
+                (*p).save_state();
+                (*p).save_bounds_now();
+            }
+            crate::flush_native_cards();
+            LRESULT(1) // TRUE = 同意结束会话
+        }
+        // 会话真结束了：等绘制进程落完盘并自己退（超时才强杀），然后放行。
+        WM_ENDSESSION if wp.0 != 0 => {
+            crate::stop_native_cards();
+            LRESULT(0)
+        }
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), 2);
             if !p.is_null() {
@@ -2322,7 +2349,5 @@ mod tests {
         assert_eq!(edit_rect_px(r, 144.0), (150, 75, 238, 43));
     }
 }
-
-
 
 
