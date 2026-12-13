@@ -388,7 +388,7 @@ impl PreviewData {
         self.all_cards.iter().find(|c| &c.kind == kind)
     }
 
-    /// 仅用于 ui-spike / 视觉回归：九种卡 + 一组可信的示例快照。
+    /// 仅用于视觉回归台架：九种卡 + 一组可信的示例快照。
     /// 正式主界面永远走 `build()` 的真实数据，不读这个。
     pub fn demo() -> Self {
         use minicard_core::data::{DiskInfo, GpuInfo, NetInfo};

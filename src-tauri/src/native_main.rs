@@ -1,6 +1,6 @@
 //! 正式主窗：Tauri 进程内的 native DComp 主界面。
 //!
-//! 与 `native/ui-spike` 的区别：这里不带 P0 样张，只跑 `minicard-mainui` 五页；
+//! 与本地 UI 台架（`ui-spike`，不入库）的区别：这里不带 P0 样张，只跑 `minicard-mainui` 五页；
 //! 窗口生命周期/位置落盘/托盘唤回/Tauri 退出都走产品路径。
 //!
 //! 0.1.6 起主界面**只有原生一条路**：运行时不再创建任何 WebView 窗口。
@@ -2312,7 +2312,6 @@ mod tests {
         assert_eq!(edit_rect_px(r, 144.0), (150, 75, 238, 43));
     }
 }
-
 
 
 

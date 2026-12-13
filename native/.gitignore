@@ -3,4 +3,3 @@ assets/*.ttf
 assets/fonts/*.ttf
 **/Cargo.lock
 !minicard-bin/Cargo.lock
-!m0-spike/Cargo.lock

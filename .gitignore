@@ -46,3 +46,12 @@ docs/verify/**/*.png
 # 2026-12-12 起契约文档（SPEC/EVIDENCE/DEFECTS）也撤出，源码注释里的
 # `.engineering/...` 证据指向的是本地台账。
 /.engineering/
+
+# 第三方参考仓库与一次性调研台架：只留本地，仓库只收项目源码。
+# _ref/  参考项目克隆（自带 .git，误提交会变成嵌套仓库）
+# native/*-spike、native/text-probe 是调查取证用的台架，不属于产品构建
+/_ref/
+/native/m0-spike/
+/native/text-probe/
+/native/ui-spike/
+/native/wuc-spike/
