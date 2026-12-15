@@ -15,7 +15,6 @@ mod icon;
 mod menu;
 mod winevent;
 mod live;
-mod liquid_demo;
 mod probe;
 
 use std::path::PathBuf;
@@ -573,10 +572,6 @@ fn main() -> Result<()> {
 
     let t0 = Instant::now();
     minicard_shell::log::init(&std::env::temp_dir().join("minicard-native.log"));
-    // 液态玻璃 demo（独立窗口，不碰产品路径）：minicard-bin --liquid-demo [auto]
-    if std::env::args().any(|a| a == "--liquid-demo") {
-        return liquid_demo::run();
-    }
     let mut args = Args::parse();
     // 文字栅格：DWrite 排版 + 五段式（coverage/blend/quant），无可切换的 FT 回退。
     // 日历探针没显式给尺寸时按卡片固定尺寸 240×180 建窗（Args 的全局默认 240×120 是给
