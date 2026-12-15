@@ -822,24 +822,29 @@ fn snap_to_ppd(y: f32, ppd: f32) -> f32 {
     (y * ppd).round() / ppd
 }
 
-/// 今日块的左边界 = 当天数字**真栅格墨迹的重心** x − 半个块宽（量不到时 `None`）。
+/// 按**设备像素步长**量化「把墨迹重心从 `base_cx` 移到 `target_cx`」的横向位移。
 ///
-/// 为什么不能用列心：`align=2` 居的是 advance 盒，1× 下笔位还被 `snap_origin` 吸到整像素，
-/// 墨迹落在哪里由「盒宽 − advance」的小数和字形左/右侧承决定 —— 2026-12-11 实测
-/// 「11」墨迹外框中心 151.00、墨重心 151.66、列心 150.86：块按列心摆，眼睛看到的就是
-/// 「框偏左」（右边紧）。这里用 `TextEngine::ink_center`（覆盖率一阶矩）取真重心。
-fn chip_left_for_today(
+/// 真栅格画字的笔位会被 `snap_origin` 吸到整设备像素，所以分数 dx 直接喂给
+/// `ink_center` 经常被 round 吞掉；但只要 dx 是整设备像素步长，每个字形的
+/// 栅格掩码不变、只是整体平移，量到的重心也严格平移同一量。
+fn centroid_dx_to_target(base_cx: f32, target_cx: f32, ppd: f32) -> f32 {
+    let ppd = ppd.max(0.01);
+    let step = 1.0 / ppd;
+    ((target_cx - base_cx) / step).round() * step
+}
+
+/// 在候选横向位移 `dx` 下量当天数字的**真栅格墨迹重心** x（`None` = 量不到）。
+fn today_centroid_x(
     g: &Gfx,
     te: &TextEngine,
+    spec: &TextSpec,
     pl: &Placed,
-    t: &Tokens,
+    dx: f32,
 ) -> Option<f32> {
-    let spec = pl.text()?;
     let dy = (pl.rect.h - spec.line_h) / 2.0;
-    let dx = -te.ink_center_bias(spec, pl.rect.w);
     let x = pl.rect.x + dx + g.text_dx;
     let y = snap_text_y(g, pl.rect.y + dy) + g.text_dy;
-    let (cx, _) = te.ink_center(
+    te.ink_center(
         g,
         spec,
         x,
@@ -847,8 +852,35 @@ fn chip_left_for_today(
         pl.rect.w,
         spec.line_h + 6.0,
         TextMode::Clip,
-    )?;
-    Some(cx - t.chip_w / 2.0)
+    )
+    .map(|(cx, _)| cx)
+}
+
+/// 今日文字与色块共用的横向落点：`(文字 dx, 最终墨迹重心 x)`。
+///
+/// 统一口径：两边都只认真栅格墨迹重心，不再混用 `GetOverhangMetrics` 外框。
+/// 先量未微移（`dx=0`，即 `align=2` 的 advance 居中）时的真重心，按设备像素
+/// 步长选 `dx` 把重心送到列心附近（残差 ≤ 半个设备像素），再量最终重心；
+/// 文字按这个 `dx` 画、色块中心按这个最终重心摆（`paint_tree` 里只算一次共用）。
+///
+/// 为什么不能用列心：`align=2` 居的是 advance 盒，1× 下笔位还被 `snap_origin` 吸到整像素，
+/// 墨迹落在哪里由「盒宽 − advance」的小数和字形左/右侧承决定 —— 2026-12-11 实测
+/// 「11」墨迹外框中心 151.00、墨重心 151.66、列心 150.86：块按列心摆，眼睛看到的就是
+/// 「框偏左」（右边紧）。外框只用来做粗居中会留下这半个像素级残差，所以文字位移
+/// 也改走同一条真栅格重心通路（`TextEngine::ink_center`，覆盖率一阶矩）。
+fn today_text_placement(g: &Gfx, te: &TextEngine, pl: &Placed) -> Option<(f32, f32)> {
+    let spec = pl.text()?;
+    let base_cx = today_centroid_x(g, te, spec, pl, 0.0)?;
+    let target_cx = pl.rect.x + g.text_dx + pl.rect.w / 2.0;
+    // 与 dw.rs 画字时的有效 ppd 同口径（含超采样与动画缩放）。
+    let ppd = ((g.dpi / 96.0) * g.scale * g.text_scale()).max(0.01);
+    let dx = centroid_dx_to_target(base_cx, target_cx, ppd);
+    let cx = if dx == 0.0 {
+        base_cx
+    } else {
+        today_centroid_x(g, te, spec, pl, dx)?
+    };
+    Some((dx, cx))
 }
 
 /// 鼠标是否落在某个矩形里（卡片内坐标）
@@ -918,6 +950,23 @@ fn paint_tree(
         return Ok(());
     }
 
+    // 今日格横向落点只算一次：文字 dx 与色块中心共用同一组 (dx, cx)，
+    // 不在两处各量一遍、更不能一处用重心一处用外框。
+    let today_placement = if !skip_self && (9600..9700).contains(&pl.id) {
+        let idx = (pl.id - 9600) as usize;
+        if c.cells
+            .get(idx)
+            .map(|cell| cell.today && !cell.other)
+            .unwrap_or(false)
+        {
+            today_text_placement(g, te, pl)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // 日期格：today 先垫强调色圆角块，再画数字（数字走下面的通用文字分支）
     if !skip_self && (9600..9700).contains(&pl.id) {
         let idx = (pl.id - 9600) as usize;
@@ -926,12 +975,14 @@ fn paint_tree(
                 // 块 = chip_w×chip_h，纵向就是节点盒子（节点高已经设成 chip_h）。
                 // 块顶吸附到文字栅格：与块内数字同一相位，否则 1× 下数字在某些行被吸低 1px
                 // （见 `snap_text_y`；2026-12-11 用户「小数字没有在框的正中间」）。
-                // 横向**不再按列心摆**，而是让块心咬住当天数字**真栅格的墨迹中心**
-                // （见 `chip_left_for_today`）：1× 笔位吸整后墨迹常偏离列心 0.1~0.5px，
-                // 按列心摆就变成「看着偏左」（2026-12-11 用户第二次反馈）。
+                // 横向与文字**统一按真栅格墨迹重心**（见 `today_text_placement`）：
+                // 文字位移先把重心送到列心附近，块心再咬住最终重心。1× 笔位吸整后
+                // 墨迹常偏离列心 0.1~0.5px，只按列心摆块、或文字再叠外框 bias，
+                // 都会变成「看着偏左」（2026-12-11 用户第二次反馈那一类问题）。
                 let r = pl.rect;
                 let top = snap_text_y(g, r.y);
-                let left = chip_left_for_today(g, te, pl, t)
+                let left = today_placement
+                    .map(|(_, cx)| cx - t.chip_w / 2.0)
                     .unwrap_or_else(|| r.x + (r.w - t.chip_w) / 2.0);
                 set_color(g, pal.accent)?;
                 fill_round(
@@ -973,9 +1024,10 @@ fn paint_tree(
             color
         };
         // 今日数字要在 chip_h 高的块里居中（普通格是 16.25 的行盒，直接画即可）。
-        // 横向：`align=2` 居的是 advance 盒，墨迹并不居中 —— 「10」的 ink 比盒中心偏右
-        // ~0.5px（「31」偏左 ~0.9px，取自 IDWriteTextLayout overhang），方块里就会
-        // 「一边松一边紧」。这里补一次 ink 视觉居中（2026-11-10 用户「右边快贴上了」）。
+        // 横向与色块统一：`align=2` 只居 advance 盒；这里改用真栅格墨迹重心定位
+        // （`today_text_placement` 按设备像素步长选 dx，把重心送到列心附近），
+        // 色块中心取同一趟测量。**不要**再叠 GetOverhangMetrics 外框 bias——那是
+        // 第二套口径，会让文字外框与块内重心互相打架（旧代码的残留偏差源头）。
         // 曾经这里又加了一次 `(w - tw)/2` —— 双重居中，把「31」推到蓝块外 ~5px，别再犯。
         let dy = if is_today {
             (pl.rect.h - spec.line_h) / 2.0
@@ -983,7 +1035,9 @@ fn paint_tree(
             0.0
         };
         let dx = if is_today {
-            -te.ink_center_bias(spec, pl.rect.w)
+            today_placement
+                .map(|(dx, _)| dx)
+                .unwrap_or(0.0)
         } else {
             0.0
         };
@@ -1076,6 +1130,26 @@ mod tests {
         let ink_top = top + dy + 3.0; // 行盒内墨迹顶（实测 3.0，1× 栅格化后取整）
         assert!((ink_top - top - (t.chip_h - ink_h) / 2.0).abs() <= 0.01);
         assert!((top + t.chip_h - (ink_top + ink_h) - (t.chip_h - ink_h) / 2.0).abs() <= 0.01);
+    }
+
+    /// 文字与色块统一按真栅格重心的位移：必须量化到设备像素步长，
+    /// 否则分数 dx 会被 `snap_origin` round 吞掉、等于没移。例：「11」未微移
+    /// 重心 151.66、列心 150.86（2026-12-11 实测），1× 下应移整整 −1px，
+    /// 最终重心 150.66，离列心剩 0.20px（半步以内）。
+    #[test]
+    fn 重心位移按设备像素量化() {
+        assert_eq!(centroid_dx_to_target(151.66, 150.86, 1.0), -1.0, "1× 步长 1px");
+        assert!(
+            (centroid_dx_to_target(151.66, 150.86, 1.25) + 0.8).abs() < 1e-6,
+            "125% 步长 0.8px，恰好一步到位"
+        );
+        assert_eq!(centroid_dx_to_target(151.66, 150.86, 2.0), -1.0, "2× 步长 0.5px，两步");
+        assert_eq!(centroid_dx_to_target(150.86, 150.86, 1.0), 0.0, "已在列心不动");
+        assert_eq!(
+            centroid_dx_to_target(151.05, 150.86, 1.0),
+            0.0,
+            "差 0.19px 不值得跳一整步（残差留给量测、色块跟最终重心）"
+        );
     }
 
     #[test]
