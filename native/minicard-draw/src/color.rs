@@ -1,6 +1,10 @@
-//! 颜色：CSS `oklch()` → sRGB，以及卡片调色板（fg / 墨纱 / 描边 / 拖拽影 / 条）。
+//! 颜色：CSS `oklch()` → sRGB，以及卡片调色板（fg / 白纱 / 描边 / 拖拽影 / 条）。
 //!
-//! 0.1.7 D2 起产品路径只有一套调色板：**白墨 + 深色墨纱**（配 WUC 自适应背板）。
+//! 0.1.7 D2 起产品路径只有一套调色板：**白墨 + 白纱浅玻璃**（配 WUC 限亮背板）。
+//! 背板由 GammaTransfer 压顶（每通道 ≤0.42），白纱再把卡面浅化——在深色壁纸上
+//! 是磨砂浅玻璃、在亮壁纸上是中灰玻璃。代价：纱越厚（α 越大）白字最坏对比度
+//! 越低（玻璃=100 时对纯白 underlay 约 2.65:1），这是用户取舍的观感优先口径，
+//! 单测按「纱 α=0 时曲线保 ≥4.5」钉住下限、另钉玻璃=100 的最坏地板。
 //! 背板最坏亮度是纯白 underlay 经 GammaTransfer(A=0.42) 后的 Y≈0.147
 //! （`minicard_shell::composition::ADAPTIVE_WORST_BG_Y`，D0 台架实测），
 //! 本模块单测按这个最坏底逐 token 验对比度；`with_theme(false)` 仅剩探针
@@ -63,9 +67,9 @@ pub fn color_luminance(c: D2D1_COLOR_F) -> f32 {
 pub struct Palette {
     pub debug_alpha: bool,
     pub fg: D2D1_COLOR_F,
-    /// 墨纱：纯黑低透明度（`glass_alpha` 映射），只压暗背板、绝不抬亮背景。
-    /// 旧版是白色纱（fg 低 alpha），自适应背板下会破坏 A=0.42 的亮度上界，
-    /// 故 D2 起纱色与墨色解耦、恒为黑。
+    /// 白纱：纯白低透明度（`glass_alpha` 映射），把限亮背板浅化成磨砂玻璃。
+    /// 注意它会抬高最坏底亮度、压低白字对比度（α=0.30 时纯白 underlay 下
+    /// fg 约 2.65:1）——观感取舍见模块头注，曲线保底在纱 α=0。
     pub veil: D2D1_COLOR_F,
     pub border: D2D1_COLOR_F,
     /// Dock 拖拽图标的落地阴影色（2026-11-13 起文字不再用阴影，这里只剩这一处）
@@ -108,7 +112,7 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// glass: 0..100（config 的 glass_alpha）→ 墨纱 alpha 0..0.30（黑纱）；
+    /// glass: 0..100（config 的 glass_alpha）→ 白纱 alpha 0..0.30；
     /// blur 走固定 token。次级 token（muted/warn/fill）在最坏亮底
     /// （Y≈0.147、纱 α=0）下于单测里逐个验过，取值见下方各行注释。
     pub fn new(glass: f32, debug_alpha: bool) -> Self {
@@ -117,9 +121,9 @@ impl Palette {
         Self {
             debug_alpha,
             fg,
-            // 墨纱恒黑：叠在自适应背板上只会再降亮度，不破坏上界；
-            // 旧版白纱（fg 的低 alpha 版）已废弃。
-            veil: D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: veil_a },
+            // 白纱：把限亮背板浅化（深壁纸上呈磨砂浅玻璃）。初版 D2 用黑纱把卡面
+            // 压得近黑，用户反馈深色不好看，2026-12-15 翻白纱（浅玻璃+白字）。
+            veil: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: veil_a },
             border: oklch(1.0, 0.0, 0.0, 0.10),
             shadow: D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 },
             track: D2D1_COLOR_F { a: 0.25, ..fg },
@@ -257,8 +261,9 @@ mod tests {
     /// 最坏亮底（纯白 underlay 经 A=0.42 曲线后 sRGB 107、Y≈0.147，纱 α=0）
     /// 之上的逐 token 对比度。半透明 token 先按 source-over 合成到该底上再算。
     /// 目标口径（`docs/luminance-adaptive-plan.md` §4.2 / D2）：
-    /// fg/fill ≥4.5（正文级），muted ≥4.2（纱一旦 ≥0.09 即 ≥4.5），
+    /// fg/fill ≥4.5（正文级，纱 α=0 时由曲线保证），muted ≥4.2，
     /// warn/accent_mix/danger ≥图形级（饱和色在中灰底上的物理上限，典型暗底另验）。
+    /// 白纱 α>0 时白字对比度下降是已声明取舍（见模块头注与下方地板断言）。
     #[test]
     fn 最坏亮底逐token对比度达标() {
         let worst_y = minicard_shell::composition::ADAPTIVE_WORST_BG_Y;
@@ -281,15 +286,27 @@ mod tests {
         assert!(vs(color_luminance(p.fg)) >= 4.5, "fg {} ", vs(color_luminance(p.fg)));
         assert!(vs(over(p.fill, worst_srgb)) >= 4.5, "fill {}", vs(over(p.fill, worst_srgb)));
         assert!(vs(color_luminance(p.muted)) >= 4.2, "muted {}", vs(color_luminance(p.muted)));
-        // 默认纱（玻璃 30 → 黑纱 α=0.09）压在最坏底上后，muted 应达正文级
+        // 白纱把最坏底浅化（玻璃 30 → α=0.09 白纱盖在 107 灰上）：muted 还剩约 3.5。
+        // 这是用户取舍的观感优先口径（浅玻璃+白字）：保证只在纱 α=0 由曲线承担，
+        // 纱越厚对比度越低；玻璃=100（α=0.30）时 fg 对纯白 underlay 约 2.65:1，
+        // 下方钉住这条地板防止日后无声地再滑下去。
         let veiled_bg = [
-            worst_srgb[0] * (1.0 - 0.09),
-            worst_srgb[1] * (1.0 - 0.09),
-            worst_srgb[2] * (1.0 - 0.09),
+            worst_srgb[0] * (1.0 - 0.09) + 0.09,
+            worst_srgb[1] * (1.0 - 0.09) + 0.09,
+            worst_srgb[2] * (1.0 - 0.09) + 0.09,
         ];
         assert!(
-            contrast_ratio(color_luminance(p.muted), relative_luminance(veiled_bg)) >= 4.5,
-            "默认纱下 muted 应 ≥4.5"
+            contrast_ratio(color_luminance(p.muted), relative_luminance(veiled_bg)) >= 3.4,
+            "默认白纱下 muted 约 3.5（观感取舍地板）"
+        );
+        let frosted_bg = [
+            worst_srgb[0] * (1.0 - 0.30) + 0.30,
+            worst_srgb[1] * (1.0 - 0.30) + 0.30,
+            worst_srgb[2] * (1.0 - 0.30) + 0.30,
+        ];
+        assert!(
+            contrast_ratio(color_luminance(p.fg), relative_luminance(frosted_bg)) >= 2.5,
+            "玻璃=100 白纱全开时 fg 最坏应 ≥2.5（用户取舍地板）"
         );
         assert!(vs(color_luminance(p.warn)) >= 2.9, "warn {}", vs(color_luminance(p.warn)));
         // danger 在典型暗底（黑）上是正文级告警；见字段注释的口径
@@ -306,9 +323,9 @@ mod tests {
     }
 
     #[test]
-    fn veil_恒黑且只加深() {
+    fn veil_恒白且只浅化() {
         let p = Palette::new(30.0, false);
-        assert_eq!((p.veil.r, p.veil.g, p.veil.b), (0.0, 0.0, 0.0), "墨纱必须纯黑");
+        assert_eq!((p.veil.r, p.veil.g, p.veil.b), (1.0, 1.0, 1.0), "白纱必须纯白");
         assert!(p.veil.a > 0.08 && p.veil.a < 0.10, "玻璃30 → α0.09，实际 {}", p.veil.a);
         assert_eq!(Palette::new(0.0, false).veil.a, 0.0);
     }

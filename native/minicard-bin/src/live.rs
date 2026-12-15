@@ -3183,7 +3183,7 @@ pub fn run(
                             dw.last_sig = 0;
                         }
                         minicard_shell::mlog!(
-                            "config 热载：强调色 rgb{:?}（固定深色自适应调色板）",
+                            "config 热载：强调色 rgb{:?}（白字浅玻璃自适应调色板）",
                             nc.settings.accent
                         );
                     }
@@ -5779,7 +5779,7 @@ pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Optio
     let pal =
         Palette::new(cfg.settings.glass_alpha as f32, false).with_accent(cfg.settings.accent);
     minicard_shell::mlog!(
-        "live：强调色 rgb{:?} / 玻璃 {}/100 / 模糊 {}px（自适应固定深色）",
+        "live：强调色 rgb{:?} / 玻璃 {}/100 / 模糊 {}px（白字浅玻璃自适应）",
         cfg.settings.accent, cfg.settings.glass_alpha, cfg.settings.glass_blur
     );
     run(cfg, te, pal, blur, topmost, exit_after)

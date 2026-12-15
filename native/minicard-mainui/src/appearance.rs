@@ -1,5 +1,5 @@
 //! 外观页（P1 第四屏）：玻璃/强调色。0.1.7 D3 起无「卡片明暗」选择——
-//! 卡片恒深色白墨 + 自适应压暗背板，老 theme 配置自动归一 Dark。
+//! 卡片恒白字 + 限亮背板 + 白纱浅玻璃，老 theme 配置自动归一 Dark。
 
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
@@ -153,7 +153,7 @@ pub fn paint_content(
     text(
         g,
         te,
-        "墨纱厚度",
+        "白纱厚度",
         theme::FS_LABEL,
         theme::LH_LABEL,
         400,
@@ -188,7 +188,7 @@ pub fn paint_content(
     text(
         g,
         te,
-        "数值越大卡片越深",
+        "数值越大卡片越白",
         theme::FS_HINT,
         theme::LH_HINT,
         400,

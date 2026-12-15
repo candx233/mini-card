@@ -49,7 +49,7 @@ fn d(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     }
 }
 
-/// 与桌面卡同源的调色板：玻璃厚度（墨纱）+ 强调色，恒深色白墨（D2/D3）。
+/// 与桌面卡同源的调色板：玻璃厚度（白纱）+ 强调色，恒白字（D2/D3）。
 fn palette(glass: f32, accent: (u8, u8, u8)) -> Palette {
     Palette::new(glass, false).with_accent([accent.0, accent.1, accent.2])
 }
@@ -96,8 +96,8 @@ pub fn paint_card(
     // 卡片逻辑尺寸：桌面卡的 Tokens 就是按这个尺寸算的，预览只叠一个缩放。
     let lw = w / scale;
     let lh = h / scale;
-    // 预览区已经是透明洞（露出 WUC 背板），卡面只画自己的墨纱/描边/内容。
-    // 不再额外压一层固定深色 tint：那会让「墨纱厚度」滑到 0 时卡面仍然发黑，
+    // 预览区已经是透明洞（露出 WUC 背板），卡面只画自己的白纱/描边/内容。
+    // 不再额外压一层固定深色 tint：那会让「白纱厚度」滑到 0 时卡面仍然发黑，
     // 和桌面卡的材质（背板 + `Palette.veil`）对不上（用户 2026-12-05 反馈）。
     g.push_clip_round(d(x, y, w, h), radius)?;
     g.set_anim_transform((0.0, 0.0), scale, 0.0, (x, y));
