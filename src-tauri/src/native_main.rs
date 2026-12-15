@@ -1,6 +1,6 @@
 //! 正式主窗：Tauri 进程内的 native DComp 主界面。
 //!
-//! 与本地 UI 台架（`ui-spike`，不入库）的区别：这里不带 P0 样张，只跑 `minicard-mainui` 五页；
+//! 与本地 UI 台架（`ui-spike`，不入库）的区别：这里不带 P0 样张，只跑 `minicard-mainui` 四页；
 //! 窗口生命周期/位置落盘/托盘唤回/Tauri 退出都走产品路径。
 //!
 //! 0.1.6 起主界面**只有原生一条路**：运行时不再创建任何 WebView 窗口。
@@ -9,14 +9,15 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use minicard_core::config::{CardInstance, CardKind, Config};
+use minicard_core::config::{enqueue, CardInstance, CardKind, Config, Op, managed_index};
 use minicard_core::data::{DataSnapshot, SharedSnap};
 use minicard_core::media::MusicSnap;
 use minicard_core::weather::WeatherSnap;
 use minicard_draw::image::Image;
 use minicard_draw::text::TextEngine;
 use minicard_mainui::{
-    appearance, desk, dock, library, settings, Layout, MainState, Page, PreviewData,
+    add_panel, appearance, desk, dock, settings, CardPending, Layout, MainState, Page,
+    PreviewData, NAV_ITEMS,
 };
 use minicard_mainui::desk::Anim;
 use minicard_shell::gfx::Gfx;
@@ -87,6 +88,72 @@ fn default_refresh(kind: &CardKind) -> u64 {
     }
 }
 
+/// 添加面板一行点击的决策（纯函数）：按盘上真值算出**绝对目标态**与要投的意图，
+/// 返回 `(目标启用态, 意图)`。
+///
+/// - 已有启用记录 → `card.enable{enabled:false}`（按 id 精确定位，重复卡种也只关第一张启用的）；
+/// - 只有禁用记录 → `card.enable{enabled:true}` 把它重新启用（位置/待办原样保留，不新建）；
+/// - 完全没有记录 → `card.add` 新建一张（壳生成 id，冲突/重放由绘制侧按 id 幂等吸收）。
+///
+/// 不再是旧卡片库的「读盘取反」：目标态在这里一次算定，投递后由 pending 拦住重复点击，
+/// 绘制进程再忙/重启按 seq 顺序吃意图，最终一致且不会多建卡或点反状态。
+fn plan_card_action(cfg: &Config, kind: &CardKind, now_ms: u64) -> (bool, Op) {
+    let enabled_rec = cfg.cards.iter().find(|c| &c.kind == kind && c.enabled);
+    let any_rec = cfg.cards.iter().find(|c| &c.kind == kind);
+    match (enabled_rec, any_rec) {
+        (Some(rec), _) => (
+            false,
+            Op::CardEnable {
+                id: Some(rec.id.clone()),
+                kind: Some(kind.clone()),
+                enabled: false,
+            },
+        ),
+        (None, Some(rec)) => (
+            true,
+            Op::CardEnable {
+                id: Some(rec.id.clone()),
+                kind: Some(kind.clone()),
+                enabled: true,
+            },
+        ),
+        (None, None) => {
+            let n = cfg.cards.len() as f32;
+            let slug = format!("{kind:?}").to_lowercase();
+            let card = CardInstance {
+                id: format!("{slug}-{now_ms}"),
+                kind: kind.clone(),
+                enabled: true,
+                size: kind.default_size(),
+                pos: [80.0 + n * 26.0, 80.0 + n * 26.0],
+                refresh_ms: default_refresh(kind),
+                pinned: false,
+                show_gpu: true,
+                warn90: true,
+                todo: Vec::new(),
+            };
+            (true, Op::CardAdd { card, insert: None })
+        }
+    }
+}
+
+/// 卡片集合指纹（id + 启用态 + 几何）：添加面板打开期间用它察觉「绘制进程已把意图
+/// 落盘/外部改了卡片」，变化就重读配置刷新面板与底页。只在面板打开/有 pending
+/// 时每秒算一次（1s 数据拍里），不做常态轮询。
+fn cards_fingerprint(cards: &[CardInstance]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in cards {
+        c.id.hash(&mut h);
+        c.enabled.hash(&mut h);
+        c.size[0].to_bits().hash(&mut h);
+        c.size[1].to_bits().hash(&mut h);
+        c.pos[0].to_bits().hash(&mut h);
+        c.pos[1].to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static HWND_MAIN: AtomicIsize = AtomicIsize::new(0);
 static T0: OnceLock<Instant> = OnceLock::new();
@@ -124,6 +191,9 @@ pub fn start(app: &AppHandle) -> bool {
             Ok(hwnd) => {
                 HWND_MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
                 log(&format!("主窗已建 hwnd={hwnd:?}"));
+                // F0 台架钩子（仅 debug）：MC_UPDATE_AUTO_INSTALL=1 时主窗建好后自动触发一次更新安装。
+                #[cfg(debug_assertions)]
+                maybe_auto_update_install();
                 true
             }
             Err(e) => {
@@ -175,7 +245,7 @@ pub fn show_page(page: Page) {
             let _ = PostMessageW(
                 Some(HWND(h as *mut core::ffi::c_void)),
                 WM_APP_PAGE,
-                WPARAM(page as usize),
+                WPARAM(page.nav_index()),
                 LPARAM(0),
             );
         }
@@ -279,15 +349,51 @@ fn begin_update_install() {
     };
     tauri::async_runtime::spawn(async move {
         let res = crate::update_install(app).await;
-        if let Err(e) = res {
-            let mut u = UPDATE.lock().unwrap();
-            let x = u.get_or_insert_with(UpdateUi::default);
-            x.checking = false;
-            x.error = e;
-            x.phase = "更新失败".into();
-            post_update();
+        match res {
+            Ok(()) => {
+                // F0 台架钩子（仅 debug）：成功路径与 update_install 内的 quit() 竞速，
+                // 结果文件可能来不及写 —— 台架脚本以外部信号（进程/reqlog/sha）为准，此处只作辅助。
+                #[cfg(debug_assertions)]
+                update_result_write("OK");
+            }
+            Err(e) => {
+                #[cfg(debug_assertions)]
+                update_result_write(&e);
+                let mut u = UPDATE.lock().unwrap();
+                let x = u.get_or_insert_with(UpdateUi::default);
+                x.checking = false;
+                x.error = e;
+                x.phase = "更新失败".into();
+                post_update();
+            }
         }
     });
+}
+
+/// F0 更新台架结果文件（仅 debug）：`MC_UPDATE_RESULT_FILE=<path>` 时把触发/最终结果写该文件：
+/// 自动触发写 `STARTED`，安装 Err 写错误原文，Ok 写 `OK`（与退出竞速，可能来不及）。
+/// release 构建里本函数与全部调用点被 `#[cfg(debug_assertions)]` 整段剔除，环境变量被完全忽略。
+#[cfg(debug_assertions)]
+fn update_result_write(text: &str) {
+    if let Ok(p) = std::env::var("MC_UPDATE_RESULT_FILE") {
+        let _ = std::fs::write(&p, format!("{text}\n"));
+    }
+}
+
+/// F0 更新台架钩子（仅 debug）：`MC_UPDATE_AUTO_INSTALL=1` 时主窗建好后只自动触发一次
+/// `begin_update_install()`（等价设置页更新按钮），之后不再重复。普通用户路径不可见。
+#[cfg(debug_assertions)]
+fn maybe_auto_update_install() {
+    static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if std::env::var("MC_UPDATE_AUTO_INSTALL").as_deref() != Ok("1") {
+        return;
+    }
+    if FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    update_result_write("STARTED");
+    log("F0 钩子：MC_UPDATE_AUTO_INSTALL=1 → 自动触发一次 begin_update_install()");
+    begin_update_install();
 }
 
 fn install_update_listeners(app: &AppHandle) {
@@ -549,12 +655,11 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     log("文字栅格：DWrite 排版 + CT 3x1→A8 + gasp 分档 + Skia 8 桶 gamma（五段式）");
     let state = MainState::from_config(&cfg);
     let mut state = state;
-    // 视觉回归钩子：固定首屏页（`MC_MAINUI_PAGE=appearance|settings|lib|dock|desk`）。
+    // 视觉回归钩子：固定首屏页（`MC_MAINUI_PAGE=appearance|settings|dock|desk`）。
     // 只影响首帧，不写 config；默认行为不变。
     if let Ok(p) = std::env::var("MC_MAINUI_PAGE") {
         state.page = match p.to_ascii_lowercase().as_str() {
             "desk" => Page::Desk,
-            "lib" => Page::Lib,
             "dock" => Page::Dock,
             "appearance" => Page::Appearance,
             "settings" => Page::Settings,
@@ -710,8 +815,10 @@ impl NativeMain {
         Ok(())
     }
 
-    /// 切页（带动画）；同页重复点击不重播。导航、卡片库「添加」、托盘切页都走这里。
+    /// 切页（带动画）；同页重复点击不重播。导航、托盘切页都走这里。
+    /// 切页顺带关掉添加面板（待确认意图不跟着关，确认轮询独立于面板存活）。
     fn go_page(&mut self, page: Page) {
+        self.state.add_open = false;
         if self.state.page == page {
             return;
         }
@@ -969,6 +1076,9 @@ impl NativeMain {
     }
 
     fn data_tick(&mut self, hwnd: HWND) {
+        // 添加面板确认轮询先于可见性判断：关着面板去托盘也别把忙态挂死，
+        // 下次打开主窗看到的是盘上真值（有 pending/开着面板时才读盘，空转不读）。
+        self.poll_card_pending();
         let visible = unsafe { !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() };
         if !visible {
             return;
@@ -1057,65 +1167,115 @@ impl NativeMain {
         }
     }
 
-    /// 卡片库的「添加 / 移除」：**只切是否显示在桌面，不删 config 记录**。
+    /// 打开添加面板（桌面页右侧灰胶囊是唯一入口，右上角按钮已删）：
+    /// 当前页上弹模态；打开时清掉底页 hover/pressed，免得关掉面板后旧悬停
+    /// 补间还挂在底页控件上（命中拦截本身由面板的高 z 遮罩保证）。
+    fn open_add_panel(&mut self) {
+        self.state.add_open = true;
+        self.hover = None;
+        self.pressed = None;
+        self.state.hover = None;
+        self.state.pressed = None;
+    }
+
+    /// 添加面板行按钮：把该卡种**设为期望状态**（不删 config 记录；缺记录才建卡）。
     ///
-    /// 2026-12-10 用户反馈：关掉的卡（enabled=false）在卡片库里仍显示「移除」，
-    /// 而且点「添加」也不该把同一张卡再塞一份。现在语义与桌面卡片页的
-    /// 「显示在桌面」开关一致；位置、尺寸、待办内容都保留，重新添加即原样回来。
-    fn toggle_kind(&mut self, kind: &CardKind) {
-        let mut cfg = Config::load();
-        // 先找已启用的同类型卡（移除它）；否则找任意一条（重新启用）；都没有才新建。
-        let existing = cfg
-            .cards
-            .iter()
-            .position(|c| &c.kind == kind && c.enabled)
-            .or_else(|| cfg.cards.iter().position(|c| &c.kind == kind));
-        match existing {
-            Some(i) => {
-                cfg.cards[i].enabled = !cfg.cards[i].enabled;
+    /// 点击时按盘上真值用 [`plan_card_action`] 算定目标态并投一条绝对值意图
+    /// （`card.enable`/`card.add`），然后记 pending：确认前该行置忙、重复点击直接
+    /// 忽略，所以连点/双击不会重复建卡、也不会读盘取反点回原状态。确认（绘制进程
+    /// 消费或失败）由 [`Self::poll_card_pending`] 在 1s 数据拍里收口并刷新。
+    fn set_card_kind_desired(&mut self, kind: &CardKind) {
+        let Some(idx) = managed_index(kind) else {
+            return;
+        };
+        if self.state.pending_at(idx).is_some() {
+            log(&format!("add-panel: {:?} 已在确认中，忽略重复点击", kind));
+            return;
+        }
+        let fresh = Config::load();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let (target, op) = plan_card_action(&fresh, kind, now_ms);
+        match enqueue(op) {
+            Ok(seq) => {
+                self.state.card_pending[idx] = Some(CardPending {
+                    target_enabled: target,
+                    seq,
+                    since: Instant::now(),
+                });
                 log(&format!(
-                    "card {:?} enabled={} (card library)",
-                    kind, cfg.cards[i].enabled
+                    "add-panel: {:?} → enabled={target}（意图 seq={seq}，等绘制确认）",
+                    kind
                 ));
-            }
-            None => {
-                let n = cfg.cards.len() as f32;
-                let slug = format!("{kind:?}").to_lowercase();
-                let id = format!(
-                    "{slug}-{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0)
-                );
-                let c = CardInstance {
-                    id,
-                    kind: kind.clone(),
-                    enabled: true,
-                    size: kind.default_size(),
-                    pos: [80.0 + n * 26.0, 80.0 + n * 26.0],
-                    refresh_ms: default_refresh(kind),
-                    pinned: false,
-                    show_gpu: true,
-                    warn90: true,
-                    todo: Vec::new(),
-                };
-                cfg.cards.push(c);
-                log(&format!("card {:?} added (card library)", kind));
-            }
-        }
-        match cfg.save() {
-            Ok(()) => {
+                // 绘制进程若已退出/还没起来，借 sync_cards 拉起：它启动后会吃 inbox，
+                // 迟到的意图按同 id 幂等生效，不用在壳这边重投（pending 也不提前解除）。
                 if let Some(app) = APP.get() {
-                    crate::sync_cards(app, &cfg);
+                    crate::sync_cards(app, &self.config);
                 }
-                self.config = cfg;
-                self.rebuild_preview();
-                self.baseline = self.state.clone();
-                let _ = self.paint();
             }
-            Err(e) => log(&format!("toggle_kind ERR {e}")),
+            Err(e) => log(&format!("add-panel set {:?} ERR {e}", kind)),
         }
+    }
+
+    /// 添加面板 pending 确认轮询（1s 数据拍调用；面板关着但有 pending 时也跑）。
+    ///
+    /// 确认口径（按序）：意图进了 `inbox/failed/` = 失败；绘制进程的消费游标
+    /// （`runtime.toml` 的 render seq）越过本条 seq = 成功；挂满 30s = 超时兜底。
+    /// 任一成立（或期间卡片集合指纹变了，如迟到意图在面板关着时被新拉起的绘制进程
+    /// 吃掉）就重读配置、重建预览并收口所有已确认的 pending——面板与底页卡数
+    /// 都以盘上真值为准，迟到生效也不会被壳当成没发生。
+    fn poll_card_pending(&mut self) {
+        if !self.state.add_open && !self.state.has_pending() {
+            return;
+        }
+        let fresh = Config::load();
+        let mut pending = self.state.card_pending;
+        let mut changed = false;
+        for slot in pending.iter_mut() {
+            let Some(p) = *slot else { continue };
+            if minicard_core::config::intent_failed(p.seq) {
+                log(&format!(
+                    "add-panel: 意图 seq={} 已失败（inbox/failed），按盘上真值刷新",
+                    p.seq
+                ));
+                *slot = None;
+                changed = true;
+            } else if fresh.render_applied_seq >= p.seq {
+                *slot = None;
+                changed = true;
+            } else if p.since.elapsed() > Duration::from_secs(30) {
+                log(&format!(
+                    "add-panel: 意图 seq={} 超过 30s 未确认，按盘上真值刷新",
+                    p.seq
+                ));
+                *slot = None;
+                changed = true;
+            }
+        }
+        if cards_fingerprint(&fresh.cards) != cards_fingerprint(&self.config.cards) {
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        let keep_open = self.state.add_open;
+        self.config = fresh;
+        self.rebuild_preview();
+        self.state.add_open = keep_open;
+        self.state.card_pending = pending;
+        // 只把选中卡相关字段同步进 baseline（与 select_card 同口径）：这次刷新源于
+        // 「别人改了卡片集合」，不能把用户在外观/设置页还没落盘的差量一并冲掉。
+        self.baseline.selected_card = self.state.selected_card;
+        self.baseline.selected_id = self.state.selected_id.clone();
+        self.baseline.cards_on_desk = self.state.cards_on_desk;
+        self.baseline.show_on_desk = self.state.show_on_desk;
+        self.baseline.pin = self.state.pin;
+        self.baseline.rate_secs = self.state.rate_secs;
+        self.baseline.x = self.state.x;
+        self.baseline.y = self.state.y;
+        let _ = self.paint();
     }
 
     fn set_z_order(&mut self, mode: u8) {
@@ -1452,11 +1612,6 @@ impl NativeMain {
             }
             let text = String::from_utf16_lossy(&buf[..n as usize]);
             match e.target {
-                library::ID_SEARCH => {
-                    if !text.is_empty() {
-                        self.state.search_query = text;
-                    }
-                }
                 settings::ID_CITY_INPUT => {
                     if !text.is_empty() {
                         self.state.city_input = text.clone();
@@ -1646,17 +1801,13 @@ impl NativeMain {
     fn handle_hit(&mut self, id: u32) {
         let l = Layout::new(self.gfx.w, self.gfx.h);
         match id {
-            x if (desk::ID_NAV0..=desk::ID_NAV0 + 4).contains(&x) => {
-                let page = match x - desk::ID_NAV0 {
-                    0 => Page::Desk,
-                    1 => Page::Lib,
-                    2 => Page::Dock,
-                    3 => Page::Appearance,
-                    _ => Page::Settings,
-                };
-                self.go_page(page);
-                if page == Page::Settings {
-                    self.clamp_settings_scroll();
+            x if (desk::ID_NAV0..desk::ID_NAV0 + NAV_ITEMS.len() as u32).contains(&x) => {
+                // 页序唯一来源是 mainui 的 NAV_ITEMS：删中间页后这里不会再错位。
+                if let Some(page) = Page::from_nav_index((x - desk::ID_NAV0) as usize) {
+                    self.go_page(page);
+                    if page == Page::Settings {
+                        self.clamp_settings_scroll();
+                    }
                 }
             }
             desk::ID_TB_MIN => unsafe {
@@ -1678,9 +1829,22 @@ impl NativeMain {
                 let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
-            x if (desk::ID_CHIP0..=desk::ID_CHIP0 + 8).contains(&x) => {
-                self.select_card((x - desk::ID_CHIP0) as usize);
-                return;
+            // 胶囊序 = PreviewData::desk_chips()（九种受管卡全量 + 可能的通知卡尾巴，
+            // 共至多 10 颗）：亮的 → 选中编辑；灰的（未启用/无记录）→ 开添加面板启动它。
+            // 面板没删库前禁用卡毫无入口，现在灰胶囊常驻就是删库后的启动入口。
+            x if (desk::ID_CHIP0..desk::ID_CHIP0 + 10).contains(&x) => {
+                let idx = (x - desk::ID_CHIP0) as usize;
+                let chips = self.preview.desk_chips();
+                match chips.get(idx) {
+                    Some(c) if c.enabled => {
+                        if let Some(pos) = c.select_pos {
+                            self.select_card(pos);
+                        }
+                        return;
+                    }
+                    Some(_) => self.open_add_panel(),
+                    None => return,
+                }
             }
             desk::ID_SHOW => self.state.show_on_desk = !self.state.show_on_desk,
             desk::ID_PIN => self.state.pin = !self.state.pin,
@@ -1732,31 +1896,21 @@ impl NativeMain {
             x if (desk::ID_RATE0..desk::ID_RATE0 + desk::RATE_SECS.len() as u32).contains(&x) => {
                 self.state.rate_secs = desk::RATE_SECS[(x - desk::ID_RATE0) as usize];
             }
-            desk::ID_ADD => self.go_page(Page::Lib),
-            library::ID_SEARCH => {
-                let initial = self.state.search_query.clone();
-                let x = l.search_x();
-                let rect = D2D_RECT_F {
-                    left: x,
-                    top: 39.9,
-                    right: x + 190.0,
-                    bottom: 71.9,
-                };
-                self.open_edit(library::ID_SEARCH, &initial, rect);
-                return;
+            // 面板遮罩（底页空白处 / 右上角 ✕）：点外关闭。pending 不跟着清——
+            // 关面板只是不看了，确认轮询照常在数据拍里收口。
+            add_panel::ID_PANEL_BACKDROP => {
+                self.state.add_open = false;
+                self.hover = None;
+                self.pressed = None;
+                self.state.hover = None;
+                self.state.pressed = None;
             }
-            // 整块 tile 与「添加/移除」同义（0.1.6 P1-3）：以前只打一行日志，
-            // 手型光标 + 点击无反应。点按钮或点卡片同一动作：切换「显示在桌面」。
-            x if (library::ID_TILE0..=library::ID_TILE0 + 8).contains(&x) => {
-                if let Some(kind) = library::kind_at((x - library::ID_TILE0) as usize) {
-                    self.toggle_kind(&kind);
-                    return;
-                }
-            }
-            x if (library::ID_REMOVE0..=library::ID_REMOVE0 + 8).contains(&x) => {
-                if let Some(kind) = library::kind_at((x - library::ID_REMOVE0) as usize) {
-                    self.toggle_kind(&kind);
-                    return;
+            // 面板本体空白：只吸收点击，不穿透到底页、也不误关面板。
+            add_panel::ID_PANEL_BODY => return,
+            // 行按钮：幂等设态（pending 中按钮不发命中、这里再拦一层，双保险防连点）。
+            x if (add_panel::ID_ADD0..add_panel::ID_ADD0 + 9).contains(&x) => {
+                if let Some(kind) = add_panel::kind_at((x - add_panel::ID_ADD0) as usize) {
+                    self.set_card_kind_desired(&kind);
                 }
             }
             dock::ID_DOCK_ADD => {
@@ -1936,7 +2090,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lp.0 as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-            // 五页当前按 992×670 设计；低于这个尺寸不重排，直接不给缩，
+            // 四页当前按 992×670 设计；低于这个尺寸不重排，直接不给缩，
             // 免得把右侧开关/滑杆裁到窗外。860×600 的紧凑档留给 S1。
             mmi.ptMinTrackSize.x = (992.0 * dpi / 96.0).round() as i32;
             mmi.ptMinTrackSize.y = (670.0 * dpi / 96.0).round() as i32;
@@ -2093,6 +2247,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             if !p.is_null() {
                 let nm = &mut *p;
+                // 添加面板是模态：滚轮不许穿透到底页（卡堆翻页/设置滚动都不走）。
+                if nm.state.add_open {
+                    return LRESULT(0);
+                }
                 let delta = ((wp.0 >> 16) as i16) as f32;
                 if nm.state.page == Page::Settings {
                     let max = settings_scroll_max(nm.gfx.h);
@@ -2171,15 +2329,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let nm = &*p;
                 let id = nm.hover;
                 let hand = id.is_some_and(|v| {
-                    (desk::ID_NAV0..=desk::ID_NAV0 + 4).contains(&v)
+                    (desk::ID_NAV0..desk::ID_NAV0 + NAV_ITEMS.len() as u32).contains(&v)
                         || (desk::ID_TB_MIN..=desk::ID_TB_CLOSE).contains(&v)
-                        || (library::ID_TILE0..=library::ID_TILE0 + 8).contains(&v)
-                        || (library::ID_REMOVE0..=library::ID_REMOVE0 + 8).contains(&v)
+                        || (add_panel::ID_ADD0..add_panel::ID_ADD0 + 9).contains(&v)
                         || v == dock::ID_ENABLE
                         || v == appearance::ID_THEME_LIGHT
                 });
                 let cursor =
-                    if id == Some(library::ID_SEARCH) || id == Some(settings::ID_CITY_INPUT) {
+                    if id == Some(settings::ID_CITY_INPUT) {
                         LoadCursorW(None, IDC_IBEAM)
                     } else if hand {
                         LoadCursorW(None, IDC_HAND)
@@ -2195,6 +2352,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_KEYDOWN => {
             if !p.is_null() {
                 let nm = &mut *p;
+                // 添加面板 Esc 关闭优先于一切（热键录制只在设置页、与面板互斥，顺序不冲突）。
+                if nm.state.add_open && wp.0 as u32 == VK_ESCAPE.0 as u32 {
+                    nm.state.add_open = false;
+                    nm.hover = None;
+                    nm.state.hover = None;
+                    let _ = nm.paint();
+                    return LRESULT(0);
+                }
                 if nm.state.hotkey_recording {
                     if wp.0 as u32 == VK_ESCAPE.0 as u32 {
                         // ESC 取消录制：状态不变（旧键仍有效），别再吞后续按键。
@@ -2232,18 +2397,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_PAGE => {
             if !p.is_null() {
-                let page = match wp.0 {
-                    0 => Page::Desk,
-                    1 => Page::Lib,
-                    2 => Page::Dock,
-                    3 => Page::Appearance,
-                    _ => Page::Settings,
-                };
-                (*p).go_page(page);
-                if page == Page::Settings || page == Page::Dock {
-                    (*p).clamp_settings_scroll();
+                // 编号空间 = mainui 的 NAV_ITEMS 下标（show_page 发的是 nav_index）；
+                // 越界编号忽略，不再把未知编号默认成设置页。
+                if let Some(page) = Page::from_nav_index(wp.0 as usize) {
+                    (*p).go_page(page);
+                    if page == Page::Settings || page == Page::Dock {
+                        (*p).clamp_settings_scroll();
+                    }
+                    let _ = (*p).paint();
                 }
-                let _ = (*p).paint();
             }
             LRESULT(0)
         }
@@ -2253,6 +2415,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let old = nm.state.page;
                 let scroll = nm.state.settings_scroll;
                 let dock_scroll = nm.state.dock_scroll;
+                // 添加面板开着 + 有待确认意图时整表重建，不能把模态与忙态冲掉：
+                // 刷新后由 poll_card_pending 继续按游标收口（它读的就是这份状态）。
+                let add_open = nm.state.add_open;
+                let card_pending = nm.state.card_pending;
                 let sel_id = nm.preview.selected_card().map(|c| c.id.clone());
                 // P0：先把绘制进程投进来的意图（改 settings/window 的那几条）吃掉再读盘。
                 // 壳极少收到意图，但通道要完整：不然「绘制进程改了设置」会一直躺在 inbox 里。
@@ -2270,6 +2436,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 nm.state.page = old;
                 nm.state.settings_scroll = scroll;
                 nm.state.dock_scroll = dock_scroll;
+                nm.state.add_open = add_open;
+                nm.state.card_pending = card_pending;
                 nm.clamp_settings_scroll();
                 nm.rebuild_preview();
                 if let Some(id) = sel_id {
@@ -2390,5 +2558,113 @@ mod tests {
         assert_eq!(edit_rect_px(r, 96.0), (100, 50, 158, 28));
         // 150%：左上和宽高一起乘 1.5。
         assert_eq!(edit_rect_px(r, 144.0), (150, 75, 238, 43));
+    }
+
+    fn card(id: &str, kind: CardKind, enabled: bool) -> CardInstance {
+        CardInstance {
+            id: id.into(),
+            kind,
+            enabled,
+            size: kind.default_size(),
+            pos: [10.0, 20.0],
+            refresh_ms: 1000,
+            pinned: false,
+            show_gpu: true,
+            warn90: true,
+            todo: Vec::new(),
+        }
+    }
+
+    /// 添加面板行决策（绝对目标态，不读盘取反）：有启用记录→关它（按 id）；
+    /// 只有禁用记录→重新启用它（不新建）；完全没有→card.add 建卡。
+    #[test]
+    fn plan_card_action_sets_absolute_target() {
+        let mut cfg = Config::default();
+        cfg.cards = vec![
+            card("perf-1", CardKind::Performance, true),
+            card("weather-1", CardKind::Weather, false),
+        ];
+        // 已启用 → 目标隐藏，且精确到那条记录的 id（不误关别的卡）
+        let (target, op) = plan_card_action(&cfg, &CardKind::Performance, 42);
+        assert!(!target);
+        assert_eq!(
+            op,
+            Op::CardEnable {
+                id: Some("perf-1".into()),
+                kind: Some(CardKind::Performance),
+                enabled: false,
+            }
+        );
+        // 只有禁用记录 → 目标显示，重新启用原记录（位置/内容保留，不新建第二张）
+        let (target, op) = plan_card_action(&cfg, &CardKind::Weather, 42);
+        assert!(target);
+        assert_eq!(
+            op,
+            Op::CardEnable {
+                id: Some("weather-1".into()),
+                kind: Some(CardKind::Weather),
+                enabled: true,
+            }
+        );
+        // 完全没有记录 → card.add：id 由壳生成、默认启用、尺寸取卡种定死值
+        let (target, op) = plan_card_action(&cfg, &CardKind::Todo, 42);
+        assert!(target);
+        match op {
+            Op::CardAdd { card, insert } => {
+                assert_eq!(card.id, "todo-42");
+                assert_eq!(card.kind, CardKind::Todo);
+                assert!(card.enabled);
+                assert_eq!(card.size, CardKind::Todo.default_size());
+                assert_eq!(card.refresh_ms, default_refresh(&CardKind::Todo));
+                assert_eq!(insert, None);
+            }
+            other => panic!("没有记录时必须走 card.add，实际 {other:?}"),
+        }
+        // 磁盘卡的默认刷新档是 5 秒（建卡也不能落成 1 秒档）
+        let (_, op) = plan_card_action(&cfg, &CardKind::Disks, 7);
+        match op {
+            Op::CardAdd { card, .. } => assert_eq!(card.refresh_ms, 5000),
+            other => panic!("磁盘无记录应走 card.add，实际 {other:?}"),
+        }
+    }
+
+    /// 同卡种有多条启用记录（历史脏数据）时只关第一条启用的：与旧语义一致，
+    /// 面板确认后仍显示已启用、用户可再点一次关下一条，不会一次把状态猜错。
+    #[test]
+    fn plan_card_action_only_targets_first_enabled_duplicate() {
+        let mut cfg = Config::default();
+        cfg.cards = vec![
+            card("clock-off", CardKind::Clock, false),
+            card("clock-1", CardKind::Clock, true),
+            card("clock-2", CardKind::Clock, true),
+        ];
+        let (target, op) = plan_card_action(&cfg, &CardKind::Clock, 1);
+        assert!(!target, "只要有任一启用记录，行语义就是「移除」");
+        assert_eq!(
+            op,
+            Op::CardEnable {
+                id: Some("clock-1".into()),
+                kind: Some(CardKind::Clock),
+                enabled: false,
+            }
+        );
+    }
+
+    /// 指纹只对卡片集合变化敏感：同集合恒等，翻启用态/挪位置必须变
+    /// （poll_card_pending 靠它察觉绘制进程已落盘）。
+    #[test]
+    fn cards_fingerprint_tracks_membership_and_enabled() {
+        let a = vec![card("perf-1", CardKind::Performance, true)];
+        assert_eq!(cards_fingerprint(&a), cards_fingerprint(&a));
+        let b = vec![card("perf-1", CardKind::Performance, false)];
+        assert_ne!(cards_fingerprint(&a), cards_fingerprint(&b));
+        let mut c = a.clone();
+        c[0].pos = [99.0, 20.0];
+        assert_ne!(cards_fingerprint(&a), cards_fingerprint(&c));
+        assert_ne!(
+            cards_fingerprint(&a),
+            cards_fingerprint(&[]),
+            "空集合不能和非空集合撞指纹"
+        );
     }
 }

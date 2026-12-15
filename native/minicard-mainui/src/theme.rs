@@ -47,7 +47,6 @@ pub const DARK_LINE: Rgb = (82, 96, 112);
 //   Hint         14 / 20 / 400  MUTED2  行说明
 //   Meta         12 / 18 / 400  MUTED   次要信息
 //   Caption      12 / 18 / 400  MUTED2  密集小字
-//   TileTitle    14 / 20 / 400  FG      卡片库 tile 标题
 //
 // 例外只有跨模块的：卡片规则见 docs/typography-system.md §6（时钟 72/600 为唯一字重例外）；Dock 图标字号不在本规则内。
 pub const FS_PAGE_TITLE: f32 = 24.0;
@@ -62,10 +61,6 @@ pub const FS_HINT: f32 = 14.0;
 pub const LH_HINT: f32 = 20.0;
 pub const FS_META: f32 = 12.0;
 pub const LH_META: f32 = 18.0;
-pub const FS_TINY: f32 = 12.0;
-pub const LH_TINY: f32 = 18.0;
-pub const FS_TILE_TITLE: f32 = 14.0;
-pub const LH_TILE_TITLE: f32 = 20.0;
 pub const FS_BUTTON: f32 = 14.0;
 pub const LH_BUTTON: f32 = 20.0;
 pub const FS_VERSION: f32 = 12.0;
@@ -75,7 +70,6 @@ pub const LH_VERSION: f32 = 18.0;
 // ── 圆角 / 间距 ──────────────────────────────────────────────────────────────
 pub const R_CARD: f32 = 14.0;
 pub const R_PANEL: f32 = 14.0;
-pub const R_TILE: f32 = 12.0;
 pub const R_BTN: f32 = 8.0;
 pub const R_CHIP: f32 = 99.0;
 pub const GAP_XS: f32 = 4.0;

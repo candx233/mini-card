@@ -1,4 +1,4 @@
-//! 24×24 线图标：品牌 logo、rail 五页、窗口三键、按钮小图标。
+//! 24×24 线图标：品牌 logo、rail 四页、窗口三键、按钮小图标。
 //!
 //! ## 形状口径
 //! `web/index.html` 里 `viewBox="0 0 24 24"` 的 SVG 是权威形状，本文件能照抄的照抄；
@@ -24,10 +24,10 @@
 //! `stroke-linecap/linejoin: round`），与现有 rail 图标一致。
 //!
 //! ## 形状一览
-//! - rail：`Desk` 显示器 + 底座、`Library` 2×2 四方块、`Dock` 底部条 + 三点、
+//! - rail：`Desk` 显示器 + 底座、`Dock` 底部条 + 三点、
 //!   `Appearance` 圆 + 右半实心、`Settings` 齿轮 + 中心圆；
 //! - 标题栏：`Minimize` 横线、`Maximize` 方框、`Restore` 双错位方框、`Close` 叉；
-//! - 按钮：`Plus` 十字、`Search` 放大镜、`ArrowUp`/`ArrowDown` 箭头、`More` 三点、
+//! - 按钮：`Plus` 十字、`ArrowUp`/`ArrowDown` 箭头、`More` 三点、
 //!   `Trash` 垃圾桶、`Check` 勾、`ChevronLeft`/`ChevronRight` 尖括号、`Diamond` 菱形、
 //!   `Music` 双音符、`Bell` 铃铛、`Folder` 文件夹、`Link` 链环、`App` 应用块；
 //! - 品牌：`Logo` 圆角方块 + 右下角内嵌实心圆角小方块。
@@ -50,8 +50,6 @@ pub enum Icon {
     Logo,
     /// 桌面卡片：显示器圆角框 + 中间竖杆 + 底座横线。
     Desk,
-    /// 卡片库：2×2 四个圆角小方块。
-    Library,
     /// Dock：底部圆角长条 + 条内三个实心圆点。
     Dock,
     /// 外观：圆 + 右半圆实心（明暗对比）。
@@ -70,8 +68,6 @@ pub enum Icon {
     Plus,
     /// 菱形：四角在上下左右的闭合多边形。
     Diamond,
-    /// 搜索：圆（镜片）+ 右下斜柄。
-    Search,
     /// 上箭头：竖杆 + 向上尖。
     ArrowUp,
     /// 下箭头：竖杆 + 向下尖。
@@ -100,10 +96,9 @@ pub enum Icon {
 
 impl Icon {
     /// 全部图标（顺序固定；测试与图集遍历用）。
-    pub const ALL: [Icon; 25] = [
+    pub const ALL: [Icon; 23] = [
         Icon::Logo,
         Icon::Desk,
-        Icon::Library,
         Icon::Dock,
         Icon::Appearance,
         Icon::Settings,
@@ -113,7 +108,6 @@ impl Icon {
         Icon::Close,
         Icon::Plus,
         Icon::Diamond,
-        Icon::Search,
         Icon::ArrowUp,
         Icon::ArrowDown,
         Icon::More,
@@ -184,13 +178,6 @@ fn glyph(icon: Icon) -> Glyph {
             .stroke(rrect(3.0, 4.0, 18.0, 13.0, 2.0))
             .stroke(line("M8 21h8 M12 17v4")),
 
-        // 四个 <rect x/y=3|13.5 w/h=7.5 rx=1.6/>
-        Icon::Library => Glyph::new()
-            .stroke(rrect(3.0, 3.0, 7.5, 7.5, 1.6))
-            .stroke(rrect(13.5, 3.0, 7.5, 7.5, 1.6))
-            .stroke(rrect(3.0, 13.5, 7.5, 7.5, 1.6))
-            .stroke(rrect(13.5, 13.5, 7.5, 7.5, 1.6)),
-
         // <rect x=3 y=13 w=18 h=7 rx=2.2/> + 三个 <circle r=1.05/>（实心）
         Icon::Dock => Glyph::new()
             .stroke(rrect(3.0, 13.0, 18.0, 7.0, 2.2))
@@ -238,11 +225,6 @@ fn glyph(icon: Icon) -> Glyph {
         Icon::Diamond => Glyph::new().stroke(
             Path::polyline(&[(12.0, 3.5), (20.5, 12.0), (12.0, 20.5), (3.5, 12.0)]).close(),
         ),
-
-        // 镜片 <circle cx=11 cy=11 r=6.5/> + 45° 斜柄（起点正好落在圆周上）
-        Icon::Search => Glyph::new()
-            .stroke(circle(11.0, 11.0, 6.5))
-            .stroke(Path::polyline(&[(15.7, 15.7), (20.0, 20.0)])),
 
         // <path d="M12 19V6"/> + <path d="M6 12l6-6 6 6"/>
         Icon::ArrowUp => Glyph::new().stroke(line("M12 19V6 M6 12l6 -6 6 6")),
@@ -541,7 +523,7 @@ mod tests {
     /// 枚举全覆盖 + 无重复，防止 ALL 漏项（页面按 ALL 遍历出图标集）。
     #[test]
     fn 枚举覆盖全部图标且无重复() {
-        assert_eq!(Icon::ALL.len(), 25);
+        assert_eq!(Icon::ALL.len(), 23);
         for (i, a) in Icon::ALL.iter().enumerate() {
             for b in &Icon::ALL[i + 1..] {
                 assert_ne!(a, b, "Icon::ALL 有重复项：{a:?}");

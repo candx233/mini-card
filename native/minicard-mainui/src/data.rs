@@ -1,8 +1,8 @@
 //! 预览数据（真实快照 → 卡片绘制入参）。
 //!
 //! 主界面不直接读文件/系统；外壳每秒把 `DataSnapshot` / 天气 / 媒体快照喂进来，
-//! 这里统一映射成卡片 crate 能吃的类型。这样 desk 大卡与 library 小卡共用同一份数据，
-//! 不会一边 32% 一边 61% 的假数。
+//! 这里统一映射成卡片 crate 能吃的类型。这样桌面页大卡与添加面板的状态判定
+//! 共用同一份数据，不会一边显示启用、一边显示没启用。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,7 +14,7 @@ use minicard_cards::music::Music;
 use minicard_cards::pomo::{Pomo, PomoMode};
 use minicard_cards::todo::Item;
 use minicard_cards::weather::{Day, Weather};
-use minicard_core::config::{CardInstance, CardKind, Config, Dock};
+use minicard_core::config::{CardInstance, CardKind, Config, Dock, MANAGED_CARD_KINDS};
 use minicard_core::data::DataSnapshot;
 use minicard_core::media::MusicSnap;
 use minicard_core::weather::WeatherSnap;
@@ -132,6 +132,16 @@ pub fn kind_desc(k: &CardKind) -> &'static str {
     }
 }
 
+/// 桌面页一颗胶囊的静态信息（见 [`PreviewData::desk_chips`]）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeskChip {
+    pub kind: CardKind,
+    /// 在桌面启用中（亮态）；否则灰态（点击开添加面板）。
+    pub enabled: bool,
+    /// 启用时在 `PreviewData::cards`（启用列表）里的下标，点选编辑的目标；灰态为 `None`。
+    pub select_pos: Option<usize>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Metric {
     pub label: String,
@@ -142,7 +152,7 @@ pub struct Metric {
 pub struct PreviewData {
     /// 桌面上启用的卡（deck 芯片 / 大卡预览用）
     pub cards: Vec<CardView>,
-    /// 全部卡（卡片库状态用）
+    /// 全部卡（添加面板的行状态用，含已禁用但记录还在的卡）
     pub all_cards: Vec<CardView>,
     pub selected: usize,
     /// Dock 页预览的**唯一数据源**：直接用 config 的 `Dock`（与桌面 Dock 同一套语义与命中），
@@ -364,6 +374,36 @@ impl PreviewData {
         self.cards.get(self.selected.min(self.cards.len().saturating_sub(1)))
     }
 
+    /// 桌面页右侧胶囊的组成（绘制与壳的点击分发共用这一份，禁止两边各排一遍）：
+    /// 九种受管卡**全量常驻**——启用的亮、未启用/无记录的灰。删卡片库后禁用卡
+    /// 不能在桌面页「隐身」：用户必须一眼看到全部卡和各自启停态，灰胶囊就是入口。
+    /// `Notify` 不在受管九种里，仅当它启用时在末尾加一颗（保住旧 deck 可选中它）。
+    pub fn desk_chips(&self) -> Vec<DeskChip> {
+        let mut v: Vec<DeskChip> = MANAGED_CARD_KINDS
+            .iter()
+            .map(|kind| {
+                let pos = self.cards.iter().position(|c| &c.kind == kind);
+                DeskChip {
+                    kind: *kind,
+                    enabled: pos.is_some(),
+                    select_pos: pos,
+                }
+            })
+            .collect();
+        if let Some(pos) = self
+            .cards
+            .iter()
+            .position(|c| c.kind == CardKind::Notify)
+        {
+            v.push(DeskChip {
+                kind: CardKind::Notify,
+                enabled: true,
+                select_pos: Some(pos),
+            });
+        }
+        v
+    }
+
     pub fn select(&mut self, idx: usize) {
         if self.cards.is_empty() {
             self.selected = 0;
@@ -382,8 +422,8 @@ impl PreviewData {
 
     /// 任意状态（含仅存在于 config、当前没显示在桌面）的第一张同类型卡。
     ///
-    /// 卡片库预览要用它：一张卡被「移除」（enabled=false）后仍然保留 config 里的
-    /// 位置/待办等内容，预览应继续用真实数据，而不是退回 `synthetic()` 的假数据。
+    /// 添加面板要用它：一张卡被「移除」（enabled=false）后 config 记录、位置与
+    /// 待办内容都还在，重新「添加」是把这条记录重新启用，而不是新建一张。
     pub fn first_of_kind(&self, kind: &CardKind) -> Option<&CardView> {
         self.all_cards.iter().find(|c| &c.kind == kind)
     }
@@ -736,18 +776,67 @@ mod tests {    use super::*;
 
     #[test]
     fn kinds_have_descriptions() {
-        for k in [
-            CardKind::Performance,
-            CardKind::Disks,
-            CardKind::Clock,
-            CardKind::Weather,
-            CardKind::NetRate,
-            CardKind::Pomodoro,
-            CardKind::Music,
-            CardKind::Calendar,
-            CardKind::Todo,
-        ] {
-            assert!(!kind_desc(&k).is_empty());
+        // 添加面板的九行全走这份描述（一句话说明），以白名单为唯一名单来源
+        for k in minicard_core::config::MANAGED_CARD_KINDS {
+            assert!(!kind_desc(&k).is_empty(), "{k:?} 缺一句描述");
         }
+    }
+
+    fn instance(id: &str, kind: CardKind, enabled: bool) -> CardInstance {
+        CardInstance {
+            id: id.into(),
+            kind,
+            enabled,
+            size: kind.default_size(),
+            pos: [0.0, 0.0],
+            refresh_ms: 1000,
+            pinned: false,
+            show_gpu: true,
+            warn90: true,
+            todo: Vec::new(),
+        }
+    }
+
+    /// 桌面页胶囊全量常驻（删库后禁用卡不许隐身）：九种受管卡恒在、顺序即白名单序；
+    /// 启用的亮态带正确的 select_pos（启用列表下标），未启用的灰态 pos=None；
+    /// Notify 只在启用时尾随一颗，禁用记录在场也不加。
+    #[test]
+    fn desk_chips_list_all_nine_kinds_with_states() {
+        let build = |cards: Vec<CardInstance>| {
+            let mut cfg = Config::default();
+            cfg.cards = cards;
+            PreviewData::build(
+                &cfg,
+                &DataSnapshot::default(),
+                None,
+                None,
+                None,
+                "test",
+                Instant::now(),
+            )
+        };
+        // 一张都没启用：九颗全灰，没有一颗能被选中
+        let p = build(vec![instance("w-1", CardKind::Weather, false)]);
+        let chips = p.desk_chips();
+        assert_eq!(chips.len(), 9, "一张未启时九颗全在");
+        for (chip, kind) in chips.iter().zip(MANAGED_CARD_KINDS.iter()) {
+            assert_eq!(chip.kind, *kind, "胶囊序必须等于白名单序");
+            assert!(!chip.enabled && chip.select_pos.is_none(), "{kind:?} 应是灰态");
+        }
+        // Weather+性能启用、通知启用：select_pos 指向启用列表内的真实下标，Notify 尾随
+        let p = build(vec![
+            instance("perf-1", CardKind::Performance, true),
+            instance("n-1", CardKind::Notify, true),
+            instance("w-1", CardKind::Weather, true),
+        ]);
+        let chips = p.desk_chips();
+        assert_eq!(chips.len(), 10, "通知启用时尾随一颗");
+        let by_kind = |k: CardKind| chips.iter().find(|c| c.kind == k).unwrap();
+        // 启用列表顺序 = cfg 顺序过滤：perf=0, notify=1, weather=2
+        assert_eq!(by_kind(CardKind::Performance).select_pos, Some(0));
+        assert_eq!(by_kind(CardKind::Weather).select_pos, Some(2));
+        assert_eq!(chips[9].kind, CardKind::Notify);
+        assert_eq!(chips[9].select_pos, Some(1));
+        assert!(!by_kind(CardKind::Todo).enabled, "没启用的卡是灰态不是隐身");
     }
 }

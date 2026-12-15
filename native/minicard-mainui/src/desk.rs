@@ -19,11 +19,10 @@ use crate::data::PreviewData;
 use crate::icons::{self, Icon};
 use crate::layout::Layout;
 use crate::preview;
-use crate::state::{MainState, Page};
+use crate::state::{MainState, Page, NAV_ITEMS};
 use crate::theme;
 
 // ─── 稳定 id（P1 的 hit 先用常量；以后由页面注册表发号）───
-pub const ID_ADD: u32 = 1;
 pub const ID_NAV0: u32 = 10;
 pub const ID_CHIP0: u32 = 20;
 pub const ID_CARD: u32 = 30;
@@ -488,12 +487,19 @@ fn chip(
     h: f32,
     label: &str,
     on: bool,
+    // 这张卡是否已启用：未启用的胶囊走灰态（删库后它就是启动入口，必须一眼可辨）
+    enabled: bool,
     accent: Rgb,
 ) -> Result<()> {
     let pressed = st.pressed == Some(id);
     let hv = crate::anim::hover(id, st.hover == Some(id));
     let tint = (0.16 * hv).max(if pressed { 0.30 } else { 0.0 });
-    fill(g, x, y, w, h, h * 0.5, mix(PANEL, accent, tint))?;
+    let bg = if enabled {
+        mix(PANEL, accent, tint)
+    } else {
+        mix(theme::PANEL_SOFT, accent, 0.08 * tint)
+    };
+    fill(g, x, y, w, h, h * 0.5, bg)?;
     stroke(
         g,
         x,
@@ -503,6 +509,8 @@ fn chip(
         h * 0.5,
         if on {
             accent
+        } else if !enabled {
+            mix(LINE_SOFT, theme::accent_line(accent), hv.max(if pressed { 1.0 } else { 0.0 }))
         } else {
             mix(LINE, theme::accent_line(accent), hv.max(if pressed { 1.0 } else { 0.0 }))
         },
@@ -518,7 +526,15 @@ fn chip(
     let gap = 6.0;
     let group = dot + gap + tw;
     let sx = chip_group_x(x, w, group);
-    fill(g, sx, y + h * 0.5 - dot * 0.5, dot, dot, dot * 0.5, accent)?;
+    fill(
+        g,
+        sx,
+        y + h * 0.5 - dot * 0.5,
+        dot,
+        dot,
+        dot * 0.5,
+        if enabled { accent } else { (178, 185, 196) },
+    )?;
     text(
         g,
         te,
@@ -530,7 +546,13 @@ fn chip(
         y + (h - theme::LH_BODY) * 0.5,
         tw + 1.0,
         theme::LH_BODY,
-        if on { theme::accent_ink(accent) } else { MUTED },
+        if on {
+            theme::accent_ink(accent)
+        } else if enabled {
+            MUTED
+        } else {
+            MUTED2
+        },
     )?;
     Ok(())
 }
@@ -564,11 +586,12 @@ pub fn paint_body(
     let nav_y0 = 68.0;
     let nav_step = 45.0;
     let sel = st.page.nav_index();
-    let pill_y = nav_y0 + anim.nav.clamp(0.0, 4.0) * nav_step;
+    let pill_y =
+        nav_y0 + anim.nav.clamp(0.0, (NAV_ITEMS.len() - 1) as f32) * nav_step;
     theme::shadow(g, d(11.5, pill_y, 40.0, 40.0), 10.0, 1.0, 0.5, 0.05)?;
     fill(g, 11.5, pill_y, 40.0, 40.0, 10.0, PANEL)?;
     stroke(g, 11.5, pill_y, 40.0, 40.0, 10.0, LINE, 1.0)?;
-    for i in 0..5usize {
+    for (i, item) in NAV_ITEMS.iter().enumerate() {
         let y = nav_y0 + i as f32 * nav_step;
         let nav_id = ID_NAV0 + i as u32;
         if i != sel {
@@ -588,14 +611,7 @@ pub fn paint_body(
         } else {
             MUTED2
         };
-        let icon = [
-            Icon::Desk,
-            Icon::Library,
-            Icon::Dock,
-            Icon::Appearance,
-            Icon::Settings,
-        ][i];
-        icons::draw(g, icon, 21.5, y + 10.0, 20.0, color, 1.6)?;
+        icons::draw(g, item.icon, 21.5, y + 10.0, 20.0, color, 1.6)?;
         hits.push(Hit {
             id: ID_NAV0 + i as u32,
             rect: r(11.5, y, 40.0, 40.0),
@@ -683,11 +699,6 @@ pub fn paint_body(
     let l = Layout::new(w, h);
     let page_p = anim.page.clamp(0.0, 1.0);
     let page_dy = 6.0 * (1.0 - page_p);
-    if st.page == Page::Lib {
-        return page_layer(g, page_p, page_dy, || {
-            crate::library::paint_content(g, te, st, data, &l, hits)
-        });
-    }
     if st.page == Page::Dock {
         let viewport = r(64.0, 30.0, w - 64.0, h - 30.0);
         let sdisp = crate::anim::tween(crate::anim::SCROLL_NS, st.dock_scroll, 0.18);
@@ -766,36 +777,7 @@ pub fn paint_body(
             r
         });
     }
-    if st.page != Page::Desk {
-        text(
-            g,
-            te,
-            "此页 P1 施工中",
-            theme::FS_PAGE_TITLE,
-            theme::LH_PAGE_TITLE,
-            400,
-            l.x,
-            120.0,
-            400.0,
-            theme::LH_PAGE_TITLE,
-            FG,
-        )?;
-        text(
-            g,
-            te,
-            "Dock / 外观 / 设置 页还没装；先看桌面卡片与卡片库。",
-            theme::FS_HINT,
-            theme::LH_HINT,
-            400,
-            l.x,
-            156.0,
-            600.0,
-            20.0,
-            MUTED2,
-        )?;
-        return Ok(());
-    }
-
+    // 到这里只剩桌面页：Dock / 外观 / 设置 都在上面早返回了（四页表保证没有第五页）。
     page_layer(g, page_p, page_dy, || {
     // 标题 / 副标题
     text(
@@ -829,44 +811,7 @@ pub fn paint_body(
         theme::MUTED,
     )?;
 
-    // 添加卡片（hover 提亮、按下压暗）
-    let add_x = l.add_btn_x();
-    let add_h = crate::anim::hover(ID_ADD, st.hover == Some(ID_ADD));
-    let add_bg = mix(theme::primary_bg(accent), (255, 255, 255), 0.10 * add_h);
-    let add_bg = if st.pressed == Some(ID_ADD) {
-        mix(add_bg, FG, 0.18)
-    } else {
-        add_bg
-    };
-    fill(g, add_x, 38.9, 109.0, 34.0, 8.0, add_bg)?;
-    icons::draw(
-        g,
-        Icon::Plus,
-        add_x + 12.0,
-        48.9,
-        14.0,
-        (255, 255, 255),
-        1.6,
-    )?;
-    text(
-        g,
-        te,
-        "添加卡片",
-        theme::FS_BUTTON,
-        theme::LH_BUTTON,
-        400,
-        add_x + 32.0,
-        46.0,
-        72.0,
-        theme::LH_BUTTON,
-        (255, 255, 255),
-    )?;
-    hits.push(Hit {
-        id: ID_ADD,
-        rect: r(add_x, 38.9, 109.0, 34.0),
-        clip: None,
-        z: 90,
-    });
+    // （右上角不再放「添加卡片」按钮：启动入口统一走右侧灰胶囊，点它开添加面板。）
 
     // deck stage：**透明洞 + 窗口 WUC 背板** —— 舞台里看到的是当前桌面（实时合成），
     // 不再铺静态壁纸切片。背板模糊 σ 由外壳按外观页 `glass_blur` 同步到合成器；
@@ -961,7 +906,7 @@ pub fn paint_body(
         text(
             g,
             te,
-            "点右上角「添加卡片」去卡片库挑一张",
+            "点上方灰色的胶囊挑一张",
             theme::FS_HINT,
             theme::LH_HINT,
             400,
@@ -1113,7 +1058,7 @@ pub fn paint_body(
     text(
         g,
         te,
-        "桌面上的卡片  点一张，或在左边直接上下滚",
+        "全部卡片都在这儿 · 亮的选中编辑，灰的点开添加",
         theme::FS_HINT,
         theme::LH_HINT,
         400,
@@ -1124,9 +1069,10 @@ pub fn paint_body(
         MUTED2,
     )?;
 
-    // 右侧：chips（两行，按真实启用卡；超过 9 张只显示前 9）
+    // 右侧：chips（两行全量：九种受管卡每张一颗常驻，启用的亮、未启用的灰；
+    // 通知卡启用时尾随最后一颗。见 PreviewData::desk_chips 单一名单源。）
     // 两行都用同一个 88 宽、95 步长（见 CHIP_W / CHIP_STEP）；第二行不再拉宽。
-    let chips: Vec<&crate::data::CardView> = data.cards.iter().take(9).collect();
+    let chips = data.desk_chips();
     let first_n = chips.len().min(5);
     for i in 0..first_n {
         let x = chip_start + i as f32 * CHIP_STEP;
@@ -1140,8 +1086,9 @@ pub fn paint_body(
             130.0,
             CHIP_W,
             30.0,
-            &c.title,
-            i == data.selected,
+            c.kind.display_name(),
+            c.select_pos == Some(data.selected),
+            c.enabled,
             accent,
         )?;
         hits.push(Hit {
@@ -1164,8 +1111,9 @@ pub fn paint_body(
             166.0,
             CHIP_W,
             30.0,
-            &c.title,
-            i == data.selected,
+            c.kind.display_name(),
+            c.select_pos == Some(data.selected),
+            c.enabled,
             accent,
         )?;
         hits.push(Hit {
@@ -1175,21 +1123,7 @@ pub fn paint_body(
             z: 30 + j as u32,
         });
     }
-    if chips.is_empty() {
-        text(
-            g,
-            te,
-            "还没有启用卡片 · 去卡片库添加",
-            theme::FS_HINT,
-            theme::LH_HINT,
-            400,
-            rx,
-            134.0,
-            rw,
-            theme::LH_HINT,
-            theme::MUTED2,
-        )?;
-    }
+    // 胶囊恒有九颗（见 desk_chips），不再有「一张都没启用」的空态分支。
 
     // 右侧主卡：显示/固定/刷新间隔/尺寸（一张卡，行间分隔，和 0.1.5 一致）
     // 面板与行界按 0.1.5 的实测几何：208..429.5，行界 263.5 / 317.5 / 372.5。
@@ -1474,6 +1408,12 @@ pub fn paint_body(
         clip: None,
         z: 93,
     });
+
+    // 「添加卡片」模态面板画最上面：遮罩与全窗拦截命中在面板模块里发（z 高于本页一切），
+    // 面板打开时底页的开关/滑条/芯片都点不到（外壳侧同时拦滚轮与 Esc）。
+    if st.add_open {
+        crate::add_panel::paint_panel(g, te, st, data, hits)?;
+    }
 
     Ok(())
     })

@@ -83,7 +83,7 @@ pub fn paint_content(
     l: &Layout,
     hits: &mut HitTable,
 ) -> Result<()> {
-    // 外观页不再有玻璃样本；保留参数是为了五页统一签名。
+    // 外观页不再有玻璃样本；保留参数是为了四页统一签名。
     let _ = data;
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
     let px = l.panel_x();

@@ -118,6 +118,9 @@ pub struct Gfx {
     /// 连续帧序列目录 + 剩余帧数（动效取证用）
     pub dump_seq: Option<std::path::PathBuf>,
     pub dump_seq_left: std::cell::Cell<u32>,
+    /// 序列帧独立递增序号（从 0 命名 f000/f001…）：与 `dump_seq_left` 解耦，
+    /// 避免旧命名 `400-left` 在 N≠400 时从 f370 之类怪号起（F0 台架取证）。
+    pub dump_seq_idx: std::cell::Cell<u32>,
     /// 文字原点偏移（亚像素，px）——用来复验「我的字形原点是否比浏览器偏」。
     /// 2026-12-11 卡片全部接 v4 文字管线后，只剩日历卡 A/B 取证会用（默认 0）。
     pub text_dx: f32,
@@ -287,6 +290,7 @@ impl Gfx {
                 dump: None,
                 dump_seq: None,
                 dump_seq_left: std::cell::Cell::new(0),
+                dump_seq_idx: std::cell::Cell::new(0),
             text_dx: 0.0,
             text_dy: 0.0,
                 t_end_raw: std::cell::Cell::new(0.0),
@@ -440,10 +444,12 @@ impl Gfx {
             if let Some(dir) = &self.dump_seq {
                 let left = self.dump_seq_left.get();
                 if left > 0 {
-                    let p = dir.join(format!("f{:03}.bgra", 400 - left));
+                    let idx = self.dump_seq_idx.get();
+                    let p = dir.join(format!("f{:03}.bgra", idx));
                     if let Err(e) = self.write_frame(&p) {
                         crate::mlog!("序列读回失败: {e:?}");
                     }
+                    self.dump_seq_idx.set(idx + 1);
                     self.dump_seq_left.set(left - 1);
                 }
             }
@@ -554,7 +560,7 @@ impl Gfx {
 
     /// 在**已画好的内容上挖一个圆角透明的洞**（`D2D1_PRIMITIVE_BLEND_COPY`）。
     ///
-    /// 主界面预览要用：预览区（卡堆舞台 / 卡片库 tile 预览条 / Dock 舞台 / 外观样本）
+    /// 主界面预览要用：预览区（卡堆舞台 / Dock 舞台 / 外观样本）
     /// 不再往 D2D 里画壁纸，而是把这块清成 alpha=0，让下面 WUC 合成根的背板
     /// （窗口背后的**当前**桌面 + 同一档高斯模糊）透上来。洞的 alpha 必须是 0，
     /// 所以不能用 source-over 填透明色（那样什么也不做），必须 COPY 连 alpha 一起覆盖。

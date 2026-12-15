@@ -12,13 +12,13 @@ use std::time::Duration;
 
 pub mod anim;
 pub mod appearance;
+pub mod add_panel;
 pub mod data;
 pub mod desk;
 pub mod dock;
 pub mod icons;
 pub mod imgcache;
 pub mod layout;
-pub mod library;
 pub mod preview;
 pub mod settings;
 pub mod state;
@@ -26,7 +26,7 @@ pub mod theme;
 
 pub use data::PreviewData;
 pub use layout::Layout;
-pub use state::{MainState, Page};
+pub use state::{CardPending, MainState, NavItem, Page, NAV_ITEMS};
 
 /// 异步任务回 UI 线程的消息（正式版会扩展成滚动/更新/progress 等）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +39,7 @@ pub enum UiMsg {
 pub trait Host {
     fn config_card_count(&self) -> usize;
     fn app_version(&self) -> String;
-    /// 真实 config → 五页状态；外壳实现后，主界面不再用 `MainState::default()`。
+    /// 真实 config → 四页状态；外壳实现后，主界面不再用 `MainState::default()`。
     /// 默认 `None`，方便旧 probe / 单测逐个补。
     fn main_state(&self) -> Option<MainState> {
         None

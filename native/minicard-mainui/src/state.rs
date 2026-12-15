@@ -4,26 +4,73 @@
 
 use minicard_core::config::{Config, Theme, ZOrder};
 
+use crate::icons::Icon;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
     Desk,
-    Lib,
     Dock,
     Appearance,
     Settings,
 }
 
+/// rail 的单一四页表（0.1.7 B1）：枚举顺序 = rail 自上而下的图标顺序。
+/// `desk` 画 rail、`native_main` 路由点击/托盘切页都只认这一张表，
+/// 不再各写一份页序数组（删中间页时禁止 `page as usize` 残留错位）。
+#[derive(Clone, Copy, Debug)]
+pub struct NavItem {
+    pub page: Page,
+    pub icon: Icon,
+    pub title: &'static str,
+}
+
+pub const NAV_ITEMS: [NavItem; 4] = [
+    NavItem {
+        page: Page::Desk,
+        icon: Icon::Desk,
+        title: "桌面卡片",
+    },
+    NavItem {
+        page: Page::Dock,
+        icon: Icon::Dock,
+        title: "Dock",
+    },
+    NavItem {
+        page: Page::Appearance,
+        icon: Icon::Appearance,
+        title: "外观",
+    },
+    NavItem {
+        page: Page::Settings,
+        icon: Icon::Settings,
+        title: "设置",
+    },
+];
+
 impl Page {
     pub fn nav_index(self) -> usize {
-        match self {
-            Page::Desk => 0,
-            Page::Lib => 1,
-            Page::Dock => 2,
-            Page::Appearance => 3,
-            Page::Settings => 4,
-        }
+        NAV_ITEMS
+            .iter()
+            .position(|n| n.page == self)
+            .unwrap_or(0)
     }
+
+    pub fn from_nav_index(idx: usize) -> Option<Page> {
+        NAV_ITEMS.get(idx).map(|n| n.page)
+    }
+}
+
+/// 添加面板某一行的待确认意图（壳侧状态，叶子只是给绘制层看忙态）：
+/// 壳投出 `card.add`/`card.enable` 后按卡种行号记下目标态与意图 seq，
+/// 绘制进程消费（渲染游标越过 seq）或该意图进 `inbox/failed/` 后由壳清除。
+/// 确认前对应行按钮保持目标态并置忙、忽略重复点击，所以快速双击/三击
+/// 不会重复建卡或把状态点反。`since` 只用于超时兜底（落盘真值仍是最终裁决）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardPending {
+    pub target_enabled: bool,
+    pub seq: u64,
+    pub since: std::time::Instant,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,8 +111,13 @@ pub struct MainState {
     pub hotkey_recording: bool,
     pub update_auto: bool,
     pub city: String,
-    pub search_query: String,
     pub city_input: String,
+    /// 桌面页「添加卡片」模态面板是否打开（UI 临时态，不落盘）。
+    pub add_open: bool,
+    /// 添加面板九行各自的待确认意图，按 `MANAGED_CARD_KINDS` 顺序对齐。
+    /// 与 `add_open` 一样是 UI 临时态：不落盘、不进 `persisted_diff`，
+    /// 但壳的 `WM_APP_REFRESH` 重建状态时必须躲着它，不能把忙态冲掉。
+    pub card_pending: [Option<CardPending>; 9],
     pub hover: Option<u32>,
     /// 鼠标按下中的控件 id（只影响绘制反馈，不落盘）。
     pub pressed: Option<u32>,
@@ -83,7 +135,17 @@ pub struct MainState {
 }
 
 impl MainState {
-    /// 把 `config.toml` 映射成五页要用的状态。
+    /// 某行（[`minicard_core::config::MANAGED_CARD_KINDS`] 下标）的待确认意图。
+    pub fn pending_at(&self, idx: usize) -> Option<CardPending> {
+        self.card_pending.get(idx).copied().flatten()
+    }
+
+    /// 是否还有任何行在等绘制进程确认（壳据此决定要不要每秒查一次游标）。
+    pub fn has_pending(&self) -> bool {
+        self.card_pending.iter().any(|p| p.is_some())
+    }
+
+    /// 把 `config.toml` 映射成四页要用的状态。
     ///
     /// 注意：这里只做**读**；页面上的改动目前还没写回 config（P1 后续接 Host 命令）。
     pub fn from_config(cfg: &Config) -> Self {
@@ -137,7 +199,7 @@ impl MainState {
         s
     }
 
-    /// 页面改动 → `Config`。只写五页真正持有的字段，不碰其余配置。
+    /// 页面改动 → `Config`。只写四页真正持有的字段，不碰其余配置。
     pub fn apply_to_config(&self, cfg: &mut Config) {
         cfg.settings.accent = self.accent;
         cfg.settings.glass_alpha = self.glass_thickness.min(255) as u8;
@@ -368,8 +430,9 @@ impl Default for MainState {
             hotkey_recording: false,
             update_auto: true,
             city: "绍兴".into(),
-            search_query: String::new(),
             city_input: "绍兴".into(),
+            add_open: false,
+            card_pending: [None; 9],
             hover: None,
             pressed: None,
             settings_scroll: 0.0,
@@ -476,13 +539,35 @@ mod tests {
         let cfg = Config::default();
         let base = MainState::from_config(&cfg);
         let mut ui = base.clone();
-        ui.page = Page::Lib;
+        ui.page = Page::Dock;
         ui.hover = Some(7);
         ui.pressed = Some(7);
         ui.settings_scroll = 40.0;
-        ui.search_query = "perf".into();
+        ui.add_open = true;
+        ui.card_pending[0] = Some(CardPending {
+            target_enabled: true,
+            seq: 7,
+            since: std::time::Instant::now(),
+        });
         ui.update_checking = true;
         assert!(!ui.persisted_diff(&base));
+    }
+
+    /// 四页表是唯一页序来源：每个 Page 恰好出现一次，`nav_index`/`from_nav_index`
+    /// 与表位置互逆，图标互不重复（rail 删页后不许再靠 `page as usize` 猜序号）。
+    #[test]
+    fn nav_table_is_the_single_four_page_source() {
+        assert_eq!(NAV_ITEMS.len(), 4);
+        for (i, item) in NAV_ITEMS.iter().enumerate() {
+            assert_eq!(item.page.nav_index(), i, "{:?} 的 nav_index 应等于表位置", item.page);
+            assert_eq!(Page::from_nav_index(i), Some(item.page));
+            assert!(!item.title.is_empty());
+            for other in NAV_ITEMS.iter().skip(i + 1) {
+                assert_ne!(item.page, other.page, "页不能在表里重复");
+                assert_ne!(item.icon, other.icon, "rail 图标不能重复");
+            }
+        }
+        assert_eq!(Page::from_nav_index(4), None, "四页表外没有第五页");
     }
 
     #[test]

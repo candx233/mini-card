@@ -1818,7 +1818,7 @@ fn remap_cfg_idx(wins: &mut [CardWin], cfg: &Config) {
 
 /// config 热载：让卡窗集合与 `cfg.cards` 里「启用且需要独立窗」的卡对齐。
 ///
-/// 只增删差集、按 `id` 对齐：桌面卡片页的「显示在桌面」开关或卡片库的「添加/移除」
+/// 只增删差集、按 `id` 对齐：桌面卡片页的「显示在桌面」开关或添加面板的「添加/移除」
 /// 改的是同一条 config，绘制进程下一拍就补/撤对应窗口。
 ///
 /// **不能退化成重启进程**：2026-12-10 用户反馈点一下开关「所有卡消失一下」——旧实现
@@ -3284,7 +3284,7 @@ pub fn run(
                     };
                     cfg = nc;
                     // 卡片增删：按 id 对齐窗口集合，只补/撤差集（不重启进程 → 不闪）。
-                    // 桌面卡片页「显示在桌面」、卡片库「添加/移除」都走这条。
+                    // 桌面卡片页「显示在桌面」、添加面板「添加/移除」都走这条。
                     reconcile_card_windows(
                         &mut wins,
                         &cfg,
@@ -5489,7 +5489,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DESTROY => {
-            // 卡窗现在会被 config 热载**动态销毁**（切换「显示在桌面」/ 卡片库增删）。
+            // 卡窗现在会被 config 热载**动态销毁**（切换「显示在桌面」/ 添加面板增删）。
             // 以前这里无条件 PostQuitMessage：销毁任意一张卡都会让整个绘制进程退出，
             // 表现为「所有卡消失」。进程退出统一走 clean_exit()/ESC。
             crate::guide::hide();

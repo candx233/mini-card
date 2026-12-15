@@ -9,7 +9,8 @@
 use std::path::PathBuf;
 
 pub use crate::store::{
-    ensure_migrated, enqueue, poll_inbox, role, set_role, stamp, with_role, Op, Role, Section,
+    ensure_migrated, enqueue, intent_failed, poll_inbox, role, set_role, stamp, with_role, Op,
+    Role, Section,
 };
 
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,26 @@ impl CardKind {
     pub fn migrated_size(&self, _w: f32, _h: f32) -> [f32; 2] {
         self.default_size()
     }
+}
+
+/// 桌面页「添加卡片」面板管理的固定九种卡（0.1.7 B2）：顺序即面板行序，**不含 `Notify`**
+/// （通知卡走 Dock 通知融合，不在面板单列）。面板、壳的幂等设态与测试都只认这一份白名单，
+/// 不再各维护一份九项表。Notify 的配置/绘制回归仍按十种卡单独算。
+pub const MANAGED_CARD_KINDS: [CardKind; 9] = [
+    CardKind::Performance,
+    CardKind::Disks,
+    CardKind::Clock,
+    CardKind::Weather,
+    CardKind::NetRate,
+    CardKind::Pomodoro,
+    CardKind::Music,
+    CardKind::Calendar,
+    CardKind::Todo,
+];
+
+/// 某卡种在 [`MANAGED_CARD_KINDS`] 里的行号；不在白名单（如 `Notify`）返回 `None`。
+pub fn managed_index(kind: &CardKind) -> Option<usize> {
+    MANAGED_CARD_KINDS.iter().position(|k| k == kind)
 }
 
 /// 尺寸不变量：任何尺寸（固定尺寸、迁移结果、吸附结果）的宽高都是基准方块 CELL 的整数倍 ——
@@ -982,6 +1003,29 @@ mod tests {
         let cfg: Config = toml::from_str("").unwrap();
         assert!(!cfg.settings.notify_card);
         assert!(!cfg.settings.notify_privacy_ack);
+    }
+
+    /// 添加面板白名单（0.1.7 B2）：固定九种、顺序即行序、不含 Notify、无重复；
+    /// `managed_index` 与表一一对应，Notify 与表外卡种都拿不到行号。
+    #[test]
+    fn managed_kinds_are_the_fixed_nine_without_notify() {
+        assert_eq!(MANAGED_CARD_KINDS.len(), 9);
+        assert!(
+            !MANAGED_CARD_KINDS.contains(&CardKind::Notify),
+            "Notify 走 Dock 通知融合，不能进添加面板"
+        );
+        for (i, k) in MANAGED_CARD_KINDS.iter().enumerate() {
+            assert_eq!(managed_index(k), Some(i), "{k:?} 行号对不上");
+            assert_eq!(
+                MANAGED_CARD_KINDS.iter().filter(|x| *x == k).count(),
+                1,
+                "{k:?} 在白名单里重复了"
+            );
+        }
+        assert_eq!(managed_index(&CardKind::Notify), None);
+        // 行序与 0.1.5 卡片库的固定顺序一致（迁移时不能悄悄换序）
+        assert_eq!(MANAGED_CARD_KINDS[0], CardKind::Performance);
+        assert_eq!(MANAGED_CARD_KINDS[8], CardKind::Todo);
     }
 
     /// 固定尺寸合法：每张卡的格数在 1..8、尺寸在整格上，且 size_cells 与 default_size 一致

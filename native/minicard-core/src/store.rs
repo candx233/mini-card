@@ -1036,13 +1036,13 @@ pub struct Intent {
 /// 意图的语义（`op` 字符串 ↔ 枚举，一一对应）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
-    /// `card.enable`：切卡片的启用状态（壳的主界面「显示在桌面」/卡片库）
+    /// `card.enable`：按绝对目标值设卡片的启用状态（壳的主界面「显示在桌面」/ 添加面板）
     CardEnable {
         id: Option<String>,
         kind: Option<CardKind>,
         enabled: bool,
     },
-    /// `card.add`：新建一张卡（卡片库「添加」）
+    /// `card.add`：新建一张卡（添加面板「添加」缺记录时用；同 id 重放只替换不重复建）
     CardAdd {
         card: CardInstance,
         insert: Option<usize>,
@@ -1790,6 +1790,24 @@ pub fn enqueue(op: Op) -> Result<u64, String> {
     let dir = store_dir();
     let _lock = CfgLock::acquire()?;
     enqueue_locked(&dir, &op, read_cursors(&dir).0)
+}
+
+/// 某条意图（按 `enqueue` 返回的 seq）是否已经**失败**（被消费方移进了 `inbox/failed/`）。
+///
+/// 壳的添加面板拿它做 pending 确认的另一半口径：消费成功看渲染游标是否越过 seq，
+/// 文件出现在 `failed/` 就是失败、要把按钮从忙态放回来并按盘上真值刷新。不读文件内容、
+/// 不拿锁，只按文件名前缀判断——失败目录里的意图不会再被任何人等。
+pub fn intent_failed(seq: u64) -> bool {
+    let prefix = format!("{seq:010}-");
+    let d = failed_dir(&store_dir());
+    let Ok(rd) = fs::read_dir(&d) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .map_or(false, |n| n.starts_with(&prefix) && n.ends_with(".json"))
+    })
 }
 
 /// 从盘上读两条游标，返回 (floor, render_seq)。
@@ -2743,6 +2761,90 @@ divider_before = true
             assert!(ids.iter().all(|i| !i.is_empty()), "补完不该再有空 id：{ids:?}");
             let mut uniq = std::collections::HashSet::new();
             assert!(ids.iter().all(|i| uniq.insert(i.clone())), "id 必须互不相同：{ids:?}");
+        });
+    }
+
+    /// 添加面板的 `card.add`（0.1.7 B2）：壳直接投意图（不经 load→改→save 差量），
+    /// 绘制进程消费后卡片真的落盘；同一条意图重放（同 id 再投一次）只替换、不重复建卡；
+    /// 随后 `card.enable{enabled:false}` 按 id 把它关掉。顺带钉住 `intent_failed` 的口径。
+    #[test]
+    fn card_add_intent_applies_once_and_replay_is_idempotent() {
+        in_dir("cardadd", |dir| {
+            ensure_migrated().unwrap();
+            let new_card = CardInstance {
+                id: "weather-adhoc-1".into(),
+                kind: CardKind::Weather,
+                enabled: true,
+                size: CardKind::Weather.default_size(),
+                pos: [80.0, 80.0],
+                refresh_ms: 60_000,
+                pinned: false,
+                show_gpu: true,
+                warn90: true,
+                todo: Vec::new(),
+            };
+            // 壳：缺记录 → 投 card.add；模拟「确认超时后重投」把同一条原样再投一次。
+            let (seq1, seq2) = with_role(Role::Shell, || {
+                let s1 = enqueue(Op::CardAdd {
+                    card: new_card.clone(),
+                    insert: None,
+                })
+                .unwrap();
+                let s2 = enqueue(Op::CardAdd {
+                    card: new_card.clone(),
+                    insert: None,
+                })
+                .unwrap();
+                (s1, s2)
+            });
+            assert!(seq2 > seq1, "两条意图 seq 必须递增：{seq1} → {seq2}");
+            assert!(!intent_failed(seq1), "还没消费不该算失败");
+            // 绘制：两条都吃掉，但同 id 只留一张（重放幂等，不建出两张天气卡）
+            with_role(Role::Render, || {
+                let mut cfg = Config::load();
+                assert_eq!(poll_inbox(&mut cfg).unwrap(), 2);
+                assert!(
+                    cfg.render_applied_seq >= seq2,
+                    "渲染游标必须越过两条意图：{} < {seq2}",
+                    cfg.render_applied_seq
+                );
+            });
+            let fin = load();
+            let matches: Vec<_> = fin
+                .cards
+                .iter()
+                .filter(|c| c.id == "weather-adhoc-1")
+                .collect();
+            assert_eq!(matches.len(), 1, "同 id 重放只能建一张卡：{matches:?}");
+            assert!(matches[0].enabled, "新卡应直接启用");
+            assert_eq!(matches[0].kind, CardKind::Weather);
+            // 壳再按 id 设绝对目标「隐藏」：只关这一张，不误关同类其它卡
+            let seq3 = with_role(Role::Shell, || {
+                enqueue(Op::CardEnable {
+                    id: Some("weather-adhoc-1".into()),
+                    kind: Some(CardKind::Weather),
+                    enabled: false,
+                })
+                .unwrap()
+            });
+            with_role(Role::Render, || {
+                let mut cfg = Config::load();
+                assert_eq!(poll_inbox(&mut cfg).unwrap(), 1);
+            });
+            let fin = load();
+            let card = fin
+                .cards
+                .iter()
+                .find(|c| c.id == "weather-adhoc-1")
+                .expect("关掉也只是 enabled=false，记录不能删");
+            assert!(!card.enabled, "card.enable=false 必须生效（seq {seq3}）");
+            assert!(!intent_failed(seq3), "已成功的意图不该出现在 failed 里");
+            // failed 口径：failed/ 里出现该 seq 前缀的 .json 就算失败
+            let failed = dir.join(INBOX_DIR).join("failed");
+            fs::create_dir_all(&failed).unwrap();
+            fs::write(failed.join(format!("{seq3:010}-card-enable.json")), "{}").unwrap();
+            assert!(intent_failed(seq3), "failed/ 里有前缀应判失败");
+            assert!(!intent_failed(seq1), "别的 seq 不该被误判（seq1={seq1}）");
         });
     }
 }

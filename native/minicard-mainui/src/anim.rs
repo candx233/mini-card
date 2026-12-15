@@ -12,7 +12,6 @@ use std::time::Instant;
 
 pub const HOVER_NS: u32 = 1_000_000;
 pub const SWITCH_NS: u32 = 2_000_000;
-pub const TILE_NS: u32 = 3_000_000;
 pub const SEG_X_NS: u32 = 4_000_000;
 pub const SEG_W_NS: u32 = 5_000_000;
 pub const MISC_NS: u32 = 6_000_000;
