@@ -1,12 +1,14 @@
-//! 外观页（P1 第四屏）：玻璃/强调色。0.1.7 D3 起无「卡片明暗」选择——
-//! 卡片恒白字 + 限亮背板 + 白纱浅玻璃，老 theme 配置自动归一 Dark。
+//! 外观页（P1 第四屏）：玻璃/深浅/强调色。0.1.7 D 段：限亮背板上只有
+//! 「卡片深浅」一档选择（白纱浅玻璃 / 黑纱深玻璃，白字不变），即 settings.theme。
 
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable};
 use windows::core::Result;
 
-use crate::desk::{fill, r, slider_thumb_top, stroke, text, SLIDER_TRACK_H};
+use crate::desk::{
+    fill, r, segmented, slider_thumb_top, stroke, text, SegItem, SLIDER_TRACK_H,
+};
 use crate::layout::Layout;
 use crate::state::MainState;
 use crate::theme;
@@ -14,6 +16,8 @@ use crate::theme;
 pub const ID_RESET_GLASS: u32 = 400;
 pub const ID_THICKNESS: u32 = 401;
 pub const ID_BLUR: u32 = 402;
+pub const ID_THEME_LIGHT: u32 = 410;
+pub const ID_THEME_DARK: u32 = 411;
 pub const ID_RESET_ACCENT: u32 = 420;
 pub const ID_SW0: u32 = 430;
 
@@ -261,11 +265,66 @@ pub fn paint_content(
         z: 80,
     });
 
-    // 卡片明暗块已删（D3）：强调色面板顺延上移 105.8 到明暗块原位（360 起），
-    // 与玻璃面板底（349.5）保持原间隔；最终间距节奏归 B3 排版轮统一收。
+    // 卡片深浅（D 段修订恢复选择）：面板 360..454，标题行下边线 408，段落居中。
+    // 两档都是白字，区别只有玻璃纱色（浅=白纱浅玻璃 / 深=黑纱深玻璃）。
+    panel(g, px, 360.0, dw, 94.0)?;
+    text(
+        g,
+        te,
+        "卡片深浅",
+        theme::FS_SECTION,
+        theme::LH_SECTION,
+        400,
+        inner,
+        373.0,
+        200.0,
+        theme::LH_SECTION,
+        FG,
+    )?;
+    fill(g, inner, 408.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    text(
+        g,
+        te,
+        "玻璃深浅",
+        theme::FS_LABEL,
+        theme::LH_LABEL,
+        400,
+        inner,
+        418.5,
+        200.0,
+        21.0,
+        FG,
+    )?;
+    let light_x = px + dw - 112.0;
+    segmented(
+        g,
+        te,
+        st,
+        accent,
+        theme::MUTED,
+        ID_THEME_LIGHT,
+        light_x,
+        415.5,
+        28.0,
+        &[
+            SegItem {
+                id: ID_THEME_LIGHT,
+                label: "浅色",
+                on: !st.theme_dark,
+                w: 51.0,
+            },
+            SegItem {
+                id: ID_THEME_DARK,
+                label: "深色",
+                on: st.theme_dark,
+                w: 51.0,
+            },
+        ],
+        hits,
+    )?;
 
-    // 强调色（原 0.1.5 面板 465.8..605.6，标题行下边线 524.5；恢复默认在标题行右端）
-    panel(g, px, 360.0, dw, 139.8)?;
+    // 强调色（面板 465.8..605.6，标题行下边线 524.5；恢复默认在标题行右端）
+    panel(g, px, 465.8, dw, 139.8)?;
     text(
         g,
         te,
@@ -274,7 +333,7 @@ pub fn paint_content(
         theme::LH_SECTION,
         400,
         inner,
-        377.2,
+        483.0,
         200.0,
         theme::LH_SECTION,
         FG,
@@ -287,7 +346,7 @@ pub fn paint_content(
         theme::LH_BUTTON,
         400,
         reset_x,
-        378.7,
+        484.5,
         76.0,
         theme::LH_BUTTON,
         crate::desk::mix(
@@ -298,23 +357,23 @@ pub fn paint_content(
     )?;
     hits.push(Hit {
         id: ID_RESET_ACCENT,
-        rect: r(reset_x, 372.7, 76.0, 34.0),
+        rect: r(reset_x, 478.5, 76.0, 34.0),
         clip: None,
         z: 90,
     });
-    fill(g, inner, 418.7, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, inner, 524.5, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
     for (i, c) in SWATCHES.iter().enumerate() {
         let x = inner + i as f32 * 38.0;
         let selected = *c == accent;
         if selected {
-            fill(g, x - 3.0, 429.7, 32.0, 32.0, 16.0, (255, 255, 255))?;
-            stroke(g, x - 3.0, 429.7, 32.0, 32.0, 16.0, accent, 2.0)?;
+            fill(g, x - 3.0, 535.5, 32.0, 32.0, 16.0, (255, 255, 255))?;
+            stroke(g, x - 3.0, 535.5, 32.0, 32.0, 16.0, accent, 2.0)?;
         }
-        fill(g, x, 432.7, 26.0, 26.0, 13.0, *c)?;
+        fill(g, x, 538.5, 26.0, 26.0, 13.0, *c)?;
         stroke(
             g,
             x,
-            432.7,
+            538.5,
             26.0,
             26.0,
             13.0,
@@ -323,7 +382,7 @@ pub fn paint_content(
         )?;
         hits.push(Hit {
             id: ID_SW0 + i as u32,
-            rect: r(x - 4.0, 428.7, 34.0, 34.0),
+            rect: r(x - 4.0, 534.5, 34.0, 34.0),
             clip: None,
             z: 90,
         });
@@ -336,7 +395,7 @@ pub fn paint_content(
         theme::LH_HINT,
         400,
         inner,
-        464.2,
+        570.0,
         500.0,
         theme::LH_HINT,
         MUTED2,

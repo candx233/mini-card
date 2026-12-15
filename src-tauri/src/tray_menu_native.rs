@@ -59,9 +59,10 @@ fn run_blocking(rect: Rect) -> Option<usize> {
     }
     let te = TextEngine::from_system("Microsoft YaHei").ok()?;
     let cfg = minicard_core::config::Config::load();
-    // 菜单恒深色白墨（0.1.7 D3）：不再读 settings.theme
-    let pal =
-        Palette::new(cfg.settings.glass_alpha as f32, false).with_accent(cfg.settings.accent);
+    // 菜单与卡片同口径：白墨 + 玻璃深浅按 settings.theme
+    let pal = Palette::new(cfg.settings.glass_alpha as f32, false)
+        .with_accent(cfg.settings.accent)
+        .with_glass_dark(cfg.settings.theme != minicard_core::config::Theme::Light);
     let items = menu_items();
     let icon = rect_phys(rect);
     // 先以「图标顶」为探针点取该屏 DPI / 工作区，再算真正的锚点。

@@ -49,9 +49,11 @@ fn d(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     }
 }
 
-/// 与桌面卡同源的调色板：玻璃厚度（白纱）+ 强调色，恒白字（D2/D3）。
-fn palette(glass: f32, accent: (u8, u8, u8)) -> Palette {
-    Palette::new(glass, false).with_accent([accent.0, accent.1, accent.2])
+/// 与桌面卡同源的调色板：玻璃厚度 + 强调色 + 玻璃深浅，白字不变（D2/D3）。
+fn palette(glass: f32, dark_glass: bool, accent: (u8, u8, u8)) -> Palette {
+    Palette::new(glass, false)
+        .with_accent([accent.0, accent.1, accent.2])
+        .with_glass_dark(dark_glass)
 }
 
 /// 卡片圆角：与桌面卡 `paint_body` 的 16 同源，按预览缩放。
@@ -89,6 +91,7 @@ pub fn paint_card(
     h: f32,
     scale: f32,
     glass: f32,
+    dark_glass: bool,
     accent: (u8, u8, u8),
 ) -> Result<()> {
     let scale = scale.max(0.01);
@@ -101,7 +104,7 @@ pub fn paint_card(
     // 和桌面卡的材质（背板 + `Palette.veil`）对不上（用户 2026-12-05 反馈）。
     g.push_clip_round(d(x, y, w, h), radius)?;
     g.set_anim_transform((0.0, 0.0), scale, 0.0, (x, y));
-    let pal = palette(glass, accent);
+    let pal = palette(glass, dark_glass, accent);
     let now = data.now;
     match kind {
         CardKind::Performance => {

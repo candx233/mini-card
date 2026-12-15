@@ -93,6 +93,8 @@ struct Args {
     rmode: u8,
     /// probe 用：按浅色主题出图（验浅色字色/描边；live 走 config 的 theme）
     theme_light: bool,
+    /// probe 用：玻璃深浅切到深玻璃（黑纱），与 config 的 theme=Dark 同口径
+    glass_dark: bool,
     live: bool,
     live_topmost: bool,
     text_dx: f32,
@@ -140,6 +142,7 @@ impl Args {
             contrast: 0.0,
             rmode: 0,
             theme_light: false,
+            glass_dark: false,
             live: false,
             live_topmost: false,
             text_dx: 0.0,
@@ -208,6 +211,7 @@ impl Args {
                 "--live-topmost" => a.live_topmost = true,
                 "--rmode" => a.rmode = next(&mut i).parse().unwrap_or(0),
                 "--theme-light" => a.theme_light = true,
+                "--glass-dark" => a.glass_dark = true,
                 "--embolden-off" => {
                     // 2026-12-11 卡片文字统一走 v4 管线后，笔画加粗实验（D2D 纯覆盖率补偿）
                     // 已删除；参数保留为**静默忽略**，避免旧脚本报「未知参数」。
@@ -852,7 +856,8 @@ fn main() -> Result<()> {
             gfx,
             te,
             pal: Palette::new(args.glass, args.debug_alpha)
-                .with_theme(!args.theme_light),
+                .with_theme(!args.theme_light)
+                .with_glass_dark(args.glass_dark),
             tokens,
             glass_bmp,
             glass_rect,

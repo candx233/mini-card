@@ -648,7 +648,9 @@ impl Default for Settings {
             glass_alpha: 30,
             glass_mode: "off".to_owned(),
             glass_blur: 30,
-            theme: Theme::Dark,
+            // 玻璃深浅选择（外观页「卡片深浅」）：Light=白纱浅玻璃 / Dark=黑纱深玻璃。
+            // 新装默认浅色（用户 2026-12-15 拍板），老配置保留其原值。
+            theme: Theme::Light,
             accent: [76, 154, 255],
             update_auto: true,
             notify_card: false,

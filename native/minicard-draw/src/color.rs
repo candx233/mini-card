@@ -1,6 +1,7 @@
 //! 颜色：CSS `oklch()` → sRGB，以及卡片调色板（fg / 白纱 / 描边 / 拖拽影 / 条）。
 //!
-//! 0.1.7 D2 起产品路径只有一套调色板：**白墨 + 白纱浅玻璃**（配 WUC 限亮背板）。
+//! 0.1.7 D2 起产品路径只有一套调色板：**白墨**（配 WUC 限亮背板），
+//! 玻璃深浅由外观页选择（`with_glass_dark`：默认白纱浅玻璃，可切黑纱深玻璃）。
 //! 背板由 GammaTransfer 压顶（每通道 ≤0.42），白纱再把卡面浅化——在深色壁纸上
 //! 是磨砂浅玻璃、在亮壁纸上是中灰玻璃。代价：纱越厚（α 越大）白字最坏对比度
 //! 越低（玻璃=100 时对纯白 underlay 约 2.65:1），这是用户取舍的观感优先口径，
@@ -148,6 +149,20 @@ impl Palette {
             bubble_bg: D2D1_COLOR_F { r: 0.09, g: 0.09, b: 0.11, a: 0.88 },
             bubble_fg: fg,
         }
+    }
+
+    /// 玻璃深浅（外观页「卡片深浅」选择，0.1.7 D 段修订）：只翻 veil 黑白，
+    /// 白墨与全部次级 token 不变。深=黑纱压暗（暗壁纸上近黑玻璃，曲线保底
+    /// 对比度全程成立）；浅=白纱浅化（磨砂浅玻璃，白字对比度随纱厚下降，
+    /// 口径见模块头注）。alpha 保留（来自 `glass_alpha`）。
+    pub fn with_glass_dark(mut self, dark: bool) -> Self {
+        let a = self.veil.a;
+        self.veil = if dark {
+            D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a }
+        } else {
+            D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a }
+        };
+        self
     }
 
     /// 浅色主题（主界面「深色字」）：照 card.html::__setTheme(false) 的四个 token
@@ -328,6 +343,19 @@ mod tests {
         assert_eq!((p.veil.r, p.veil.g, p.veil.b), (1.0, 1.0, 1.0), "白纱必须纯白");
         assert!(p.veil.a > 0.08 && p.veil.a < 0.10, "玻璃30 → α0.09，实际 {}", p.veil.a);
         assert_eq!(Palette::new(0.0, false).veil.a, 0.0);
+    }
+
+    #[test]
+    fn glass_dark_只翻veil黑白且保留alpha() {
+        let light = Palette::new(45.0, false);
+        let dark = Palette::new(45.0, false).with_glass_dark(true);
+        assert_eq!((dark.veil.r, dark.veil.g, dark.veil.b), (0.0, 0.0, 0.0));
+        assert_eq!(dark.veil.a, light.veil.a, "深浅切换不许改玻璃厚度");
+        // 白墨与次级 token 不随深浅变（两版都是白字）
+        assert_eq!(dark.fg.r, light.fg.r);
+        assert_eq!(dark.muted.r, light.muted.r);
+        let back = dark.with_glass_dark(false);
+        assert_eq!((back.veil.r, back.veil.g, back.veil.b), (1.0, 1.0, 1.0));
     }
 }
 

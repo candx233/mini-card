@@ -974,6 +974,7 @@ pub fn paint_body(
             ch,
             scale,
             st.glass_thickness as f32,
+            st.theme_dark,
             accent,
         )?;
         if dim {

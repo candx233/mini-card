@@ -960,14 +960,8 @@ pub fn run_version_migrations(cfg: &mut Config, role: Role) -> bool {
     if owns(role, Section::Dock) && heal_dock_item_ids(cfg) {
         changed = true;
     }
-    // 主题归一自愈（0.1.7 D3）：取消手动深浅后 `settings.theme` 仅作兼容字段，
-    // 恒为 Dark（旧二进制可读，Light/System 不再被写回）。无版本位、每次启动
-    // 都查：壳（settings 段所有者）负责落盘写回；绘制进程不拥有该段，只在内存
-    // 里按 Dark 画（该字段已无任何产品读者）。System 同样归一，不新增 Auto。
-    if owns(role, Section::Settings) && cfg.settings.theme != crate::config::Theme::Dark {
-        cfg.settings.theme = crate::config::Theme::Dark;
-        changed = true;
-    }
+    // settings.theme 是外观页「卡片深浅」的用户选择（Light=白纱浅玻璃 /
+    // Dark=黑纱深玻璃），迁移层不再改写它——D3 初版的归一自愈已随选择恢复撤销。
     changed
 }
 
@@ -2038,23 +2032,20 @@ mod tests {
         fs::write(dir.join(LEGACY_FILE), body).unwrap();
     }
 
-    /// D3 主题归一：拥有 settings 段的角色把 Light/System 写回 Dark；
-    /// 绘制角色不碰该段（内存里仍是旧值，但产品已无读者）；重复跑幂等。
+    /// theme 是用户选择（玻璃深浅），迁移层任何角色都不许改写它（D3 归一已撤销）。
     #[test]
-    fn theme_normalizes_to_dark_for_settings_owner_only() {
-        for old in [crate::config::Theme::Light, crate::config::Theme::System] {
-            let mut cfg = Config::default();
-            cfg.settings.theme = old;
-            let changed = run_version_migrations(&mut cfg, Role::Shell);
-            assert!(changed, "{old:?} 应触发写回");
-            assert_eq!(cfg.settings.theme, crate::config::Theme::Dark);
-            // 幂等：Dark 了之后再跑不再报变化
-            assert!(!run_version_migrations(&mut cfg, Role::Shell));
-
-            let mut cfg = Config::default();
-            cfg.settings.theme = old;
-            run_version_migrations(&mut cfg, Role::Render);
-            assert_eq!(cfg.settings.theme, old, "绘制角色不拥有 settings 段，不动它");
+    fn theme_is_user_choice_migrations_never_touch() {
+        for want in [
+            crate::config::Theme::Light,
+            crate::config::Theme::Dark,
+            crate::config::Theme::System,
+        ] {
+            for role in [Role::Shell, Role::Render, Role::Standalone] {
+                let mut cfg = Config::default();
+                cfg.settings.theme = want;
+                run_version_migrations(&mut cfg, role);
+                assert_eq!(cfg.settings.theme, want, "{role:?} 不许改写用户选择");
+            }
         }
     }
 
@@ -2155,9 +2146,7 @@ divider_before = true
             assert_eq!(cfg.settings.glass_alpha, 42);
             assert_eq!(cfg.settings.glass_mode, "acrylic");
             assert_eq!(cfg.settings.glass_blur, 66);
-            // theme 例外：0.1.7 D3 归一恒 Dark（旧 Light 在拆分迁移时被写回）
-            assert_eq!(old.settings.theme, crate::config::Theme::Light);
-            assert_eq!(cfg.settings.theme, crate::config::Theme::Dark);
+            assert_eq!(cfg.settings.theme, old.settings.theme, "theme 是用户选择，拆分迁移原样保留");
             assert_eq!(cfg.settings.accent, [1, 2, 3]);
             assert!(!cfg.settings.update_auto);
             assert!(cfg.settings.notify_card);

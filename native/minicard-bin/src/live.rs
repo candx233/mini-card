@@ -3172,19 +3172,25 @@ pub fn run(
                         nc.settings.card_gap.round() as i32,
                         std::sync::atomic::Ordering::Relaxed,
                     );
-                    // 强调色变了 → 立即重建调色板；玻璃厚度只更新目标值，按帧补间（见下方）。
-                    // 主题字段（settings.theme）自 0.1.7 D 段起恒归一 Dark，只作旧版兼容，不进调色板。
-                    let pal_changed = nc.settings.accent != cfg.settings.accent;
+                    // 强调色 / 玻璃深浅变了 → 立即重建调色板；玻璃厚度只更新目标值，按帧补间（见下方）。
+                    // settings.theme 即玻璃深浅选择（Light=白纱浅玻璃 / Dark=黑纱深玻璃）。
+                    let pal_changed = nc.settings.accent != cfg.settings.accent
+                        || nc.settings.theme != cfg.settings.theme;
                     if pal_changed {
-                        pal = Palette::new(glass_cur, false).with_accent(nc.settings.accent);
+                        pal = Palette::new(glass_cur, false)
+                            .with_accent(nc.settings.accent)
+                            .with_glass_dark(
+                                nc.settings.theme != minicard_core::config::Theme::Light,
+                            );
                         // 主界面改强调色/主题不再重启绘制进程：Dock 有自己 1s 的静置节拍，
                         // 这里显式作废签名，颜色当拍就跟上（卡片在下面统一 next_draw）。
                         if let Some(dw) = dock_win.as_mut() {
                             dw.last_sig = 0;
                         }
                         minicard_shell::mlog!(
-                            "config 热载：强调色 rgb{:?}（白字浅玻璃自适应调色板）",
-                            nc.settings.accent
+                            "config 热载：强调色 rgb{:?} / 玻璃深浅 {:?}",
+                            nc.settings.accent,
+                            nc.settings.theme
                         );
                     }
                     glass_target = nc.settings.glass_alpha as f32;
@@ -3337,7 +3343,9 @@ pub fn run(
                 blur = approach(blur, blur_target, dt, tau);
                 let blur_moved = blur != blur_prev;
                 if glass_tweening {
-                    pal = Palette::new(glass_cur, false).with_accent(cfg.settings.accent);
+                    pal = Palette::new(glass_cur, false)
+                        .with_accent(cfg.settings.accent)
+                        .with_glass_dark(cfg.settings.theme != minicard_core::config::Theme::Light);
                 }
                 // 合成器背板：σ 一改就是换一支 effect brush（实测 0.02ms），逐帧跟手没有成本。
                 // 白纱厚度补间要逐帧重画卡面（palette 变了，不推 next_draw 会等到 refresh 才生效）。
@@ -5775,12 +5783,16 @@ pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Optio
     // 系统字体集（雅黑）：自带系统回退、无缺字豆腐块（本地台账 .engineering/font-swap-ms-default）
     let te = Arc::new(TextEngine::from_system("Microsoft YaHei")?);
     // 强调色/压在强调色上的字色按 config（口径同 card.html:paintOnAccent）；
-    // 调色板恒深色白墨（settings.theme 已归一 Dark，不再参与）
-    let pal =
-        Palette::new(cfg.settings.glass_alpha as f32, false).with_accent(cfg.settings.accent);
+    // 白墨不变，玻璃深浅按 settings.theme（Light=白纱浅玻璃 / Dark=黑纱深玻璃）
+    let pal = Palette::new(cfg.settings.glass_alpha as f32, false)
+        .with_accent(cfg.settings.accent)
+        .with_glass_dark(cfg.settings.theme != minicard_core::config::Theme::Light);
     minicard_shell::mlog!(
-        "live：强调色 rgb{:?} / 玻璃 {}/100 / 模糊 {}px（白字浅玻璃自适应）",
-        cfg.settings.accent, cfg.settings.glass_alpha, cfg.settings.glass_blur
+        "live：强调色 rgb{:?} / 玻璃 {}/100 / 模糊 {}px / 玻璃深浅 {:?}（白字自适应）",
+        cfg.settings.accent,
+        cfg.settings.glass_alpha,
+        cfg.settings.glass_blur,
+        cfg.settings.theme
     );
     run(cfg, te, pal, blur, topmost, exit_after)
 }
