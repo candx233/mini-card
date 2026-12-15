@@ -363,6 +363,23 @@ static DOCK_PRESS: Mutex<Option<(usize, f32, f32)>> = Mutex::new(None);
 
 /// 铃铛正被按住（抬手/失焦即复位）：Dock 每帧据此把铃铛缩到 0.90，弹出时再弹回来
 static BELL_PRESS: AtomicBool = AtomicBool::new(false);
+/// 回收站状态需要立刻重查（清空线程返回后置位）：帧循环看到就重查项数并在空↔满翻转时换图标
+static RECYCLE_REFRESH: AtomicBool = AtomicBool::new(false);
+/// 回收站清空流程进行中（系统确认/进度对话框还没关）：防止右键菜单重复派活
+static RECYCLE_CLEARING: AtomicBool = AtomicBool::new(false);
+/// 内置回收站在 `dock.items` 里的下标（-1 = 没有）。它固定在应用行末尾：
+/// 按下它不算拖拽源；外部拖入 / 内部拖拽排序 / 主界面「添加应用」都插在它前面。
+static DOCK_RECYCLE_IDX: AtomicIsize = AtomicIsize::new(-1);
+
+/// 把最新的回收站下标记给 WndProc / DockDrop 用（建窗、重建窗时调）。
+fn dock_note_recycle_idx(items: &[minicard_core::config::DockItem]) {
+    let idx = items
+        .iter()
+        .position(|it| it.is_recycle_bin())
+        .map(|i| i as isize)
+        .unwrap_or(-1);
+    DOCK_RECYCLE_IDX.store(idx, Ordering::Relaxed);
+}
 
 /// 窗内坐标 → 命中图标（走最近一次绘制的几何，与画面同源）
 fn dock_hit_at(x: f32, y: f32) -> Option<usize> {
@@ -464,6 +481,11 @@ struct DockWin {
     /// 运行中指示点（每 2s 扫一次可见窗口）
     running: Vec<bool>,
     next_running: Instant,
+    /// 内置回收站是否非空（决定 Dock 上是满桶还是空桶图标；1s 只读查一次，
+    /// 清空线程结束后置脏立即查）。没有回收站条目时该字段无意义。
+    recycle_full: bool,
+    /// 下一次查询回收站状态的时刻
+    next_recycle: Instant,
     /// 每个条目的未读数 + 总未读（300ms 刷一次；变了就强制重绘）
     badges: Vec<usize>,
     unread: usize,
@@ -2243,18 +2265,10 @@ pub fn run(
                             dk.radius,
                         );
                     }
-                    // 图标：与外壳同一套缓存命名
+                    // 图标：与外壳同一套缓存命名；内置回收站取系统回收站图标（满桶/空桶随当前状态）
                     let mut icons: Vec<Option<ID2D1Bitmap1>> = Vec::new();
                     for it in &d.items {
-                        // 图标每帧都要缩放：先在 CPU 降到 96（> 最大视觉尺寸 84），
-                        // 之后逐帧走线性采样就够干净，也省掉每帧的高质量三次插值
-                        let bmp = dock_icon_path(it)
-                            .and_then(|p| minicard_draw::image::decode_file(&p).ok())
-                            .and_then(|img| {
-                                let small = minicard_draw::image::downscale(&img, 96);
-                                minicard_draw::image::bitmap(&gfx, &small).ok()
-                            });
-                        icons.push(bmp);
+                        icons.push(dock_item_bitmap(&gfx, it));
                     }
                     if matches!(d.z, minicard_core::config::ZOrder::Desktop) {
                         if let Err(e) = minicard_shell::desktop::insert_above_desktop(hwnd) {
@@ -2289,6 +2303,8 @@ pub fn run(
                         last_t: Instant::now(),
                         running: vec![false; d.items.len()],
                         next_running: Instant::now(),
+                        recycle_full: minicard_core::recycle::is_full(),
+                        next_recycle: Instant::now() + Duration::from_millis(1000),
                         badges: vec![0; d.items.len()],
                         unread: 0,
                         badges_at: Instant::now(),
@@ -2309,6 +2325,7 @@ pub fn run(
                         flash_ms: 1.2,
                     };
                     DOCK_HWND.store(dw.hwnd.0 as isize, Ordering::Relaxed);
+                    dock_note_recycle_idx(&d.items);
                     dock_set_hit(&dw.t, false);
                     dw.next_draw = Instant::now();
                     // 验收钩子：把 Dock 首帧读回成 BGRA（真机角标/铃铛取证，不依赖截图）
@@ -2529,7 +2546,11 @@ pub fn run(
                                     // 气泡先说「启动中…」，真正的结果由工作线程回填
                                     if let Some(dw) = dock_win.as_mut() {
                                         dw.flash = Some(Flash {
-                                            text: "启动中…".to_string(),
+                                            text: if item.is_recycle_bin() {
+                                                "正在打开…".to_string()
+                                            } else {
+                                                "启动中…".to_string()
+                                            },
                                             t0: Instant::now(),
                                             anchor: Some(i),
                                         });
@@ -2580,10 +2601,21 @@ pub fn run(
                     UiEvent::DockDrop { x } => {
                         let snap = DOCK_SNAP.lock().unwrap().clone();
                         if let Some((tk, geo)) = snap {
-                            let from = dock_win.as_ref().and_then(|dw| dw.drag_from);
+                            // 回收站固定在应用行末尾：既不能作为拖拽源，任何条目也都只能插在它前面
+                            let recycle_idx = cfg
+                                .dock
+                                .items
+                                .iter()
+                                .position(|it| it.is_recycle_bin())
+                                .unwrap_or(cfg.dock.items.len());
+                            let from = dock_win
+                                .as_ref()
+                                .and_then(|dw| dw.drag_from)
+                                .filter(|&f| f != recycle_idx);
                             if let Some(from) = from {
                                 // 插入位次：落在第 i 个槽中心右边 → 插到 i+1（去掉自己那一位）
                                 let mut insert = geo.cx.iter().filter(|&&c| c < x).count();
+                                insert = insert.min(recycle_idx);
                                 if insert > from {
                                     insert -= 1;
                                 }
@@ -2617,6 +2649,100 @@ pub fn run(
                                     let Some(item) = cfg.dock.items.get(i).cloned() else {
                                         continue;
                                     };
+                                    // 内置回收站（2026-12-15）：专门的右键菜单 —— 打开 / 清空。
+                                    // 没有「打开所在文件夹 / 从 Dock 移除 / 分隔线」：它不是磁盘文件、也不可被误删。
+                                    if item.is_recycle_bin() {
+                                        // None = 只读查询失败（状态未知）：菜单仍可点清空，交给系统弹确认框；
+                                        // Some(0) = 确认是空桶 → 菜单项禁用。
+                                        let count = minicard_core::recycle::query().map(|i| i.items);
+                                        let maybe_has_items = count != Some(0);
+                                        let clearing = RECYCLE_CLEARING.load(Ordering::Relaxed);
+                                        let clear_label = if clearing {
+                                            "正在清空回收站…".to_string()
+                                        } else {
+                                            match count {
+                                                Some(0) => "清空回收站（回收站是空的）".to_string(),
+                                                Some(n) => format!("清空回收站（{n} 项）"),
+                                                None => "清空回收站".to_string(),
+                                            }
+                                        };
+                                        let rows = vec![
+                                            crate::menu::Item {
+                                                label: "打开回收站".into(),
+                                                danger: false,
+                                                disabled: false,
+                                            },
+                                            crate::menu::Item {
+                                                label: clear_label,
+                                                danger: true,
+                                                disabled: clearing || count == Some(0),
+                                            },
+                                        ];
+                                        minicard_shell::mlog!(
+                                            "dock 右键：回收站（项数={count:?}，清空中={clearing}）菜单 2 项"
+                                        );
+                                        let anchor = dock_anchor(&tk, &geo, Some(i), x);
+                                        let pick = crate::menu::show(
+                                            anchor,
+                                            &rows,
+                                            &te,
+                                            &pal,
+                                            hwnd,
+                                            blur,
+                                        );
+                                        minicard_shell::mlog!("dock 右键选择（回收站）：{pick:?}");
+                                        match pick {
+                                            Some(0) => {
+                                                // 左键走 ShellExecute("shell:RecycleBinFolder")；右键第一项同一路径
+                                                if let Err(e) = minicard_core::recycle::open() {
+                                                    minicard_shell::mlog!("打开回收站失败：{e}");
+                                                }
+                                            }
+                                            Some(1) => {
+                                                // 清空 = 系统自带确认框 + 进度 UI（flags=0）。会阻塞到对话框关闭，
+                                                // 必须放工作线程，不能占住 Dock/卡片共用的消息循环。
+                                                if maybe_has_items
+                                                    && !clearing
+                                                    && !RECYCLE_CLEARING.swap(true, Ordering::Relaxed)
+                                                {
+                                                    let owner = hwnd;
+                                                    std::thread::spawn(move || {
+                                                        let hwnd = if owner != 0 {
+                                                            Some(HWND(owner as *mut std::ffi::c_void))
+                                                        } else {
+                                                            None
+                                                        };
+                                                        minicard_shell::mlog!(
+                                                            "回收站：等待用户在系统确认框中确认清空…"
+                                                        );
+                                                        let r = minicard_core::recycle::empty(hwnd);
+                                                        match r {
+                                                            Ok(minicard_core::recycle::EmptyOutcome::Cleared) => {
+                                                                minicard_shell::mlog!("回收站：已清空")
+                                                            }
+                                                            Ok(minicard_core::recycle::EmptyOutcome::Cancelled) => {
+                                                                minicard_shell::mlog!(
+                                                                    "回收站：用户取消，未删除任何项目"
+                                                                )
+                                                            }
+                                                            Ok(minicard_core::recycle::EmptyOutcome::AlreadyEmpty) => {
+                                                                minicard_shell::mlog!(
+                                                                    "回收站：本来就是空的，未弹确认框"
+                                                                )
+                                                            }
+                                                            Err(e) => {
+                                                                minicard_shell::mlog!("回收站：清空失败 {e}")
+                                                            }
+                                                        }
+                                                        RECYCLE_CLEARING.store(false, Ordering::Relaxed);
+                                                        RECYCLE_REFRESH.store(true, Ordering::Relaxed);
+                                                    });
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        continue;
+                                    }
                                     let is_url = item.path.starts_with("http");
                                     let mut rows: Vec<crate::menu::Item> = vec![
                                         crate::menu::Item {
@@ -2863,8 +2989,16 @@ pub fn run(
                 CLICK_BUSY.store(false, Ordering::Relaxed);
                 CLICK_REPORT.store(true, Ordering::Relaxed);
                 if let Some(dw) = dock_win.as_mut() {
+                    let opened = cfg
+                        .dock
+                        .items
+                        .get(i)
+                        .is_some_and(|it| it.is_recycle_bin());
                     let (txt, ms) = match r.as_str() {
-                        "launched" => ("已启动".to_string(), 1.5),
+                        "launched" => (
+                            if opened { "已打开" } else { "已启动" }.to_string(),
+                            1.5,
+                        ),
                         "minimized" => ("已最小化".to_string(), 1.2),
                         "activated" => ("已切到前台".to_string(), 1.2),
                         other => (format!("打开失败：{other}"), 2.2),
@@ -3267,6 +3401,48 @@ pub fn run(
             let mut dock_frame_step = Duration::from_micros(16_667);
             if let Some(dw) = dock_win.as_mut() {
                 let dpi = dw.dpi;
+                // 回收站：空桶/满桶是两张不同的系统图标。1s 只读查一次项数（清空线程返回后置脏立即查），
+                // 状态真的翻转了才重新取缓存 PNG 并换位图——平时零开销、不动 swapchain（不闪 Dock）。
+                let recycle_dirty = RECYCLE_REFRESH.swap(false, Ordering::Relaxed);
+                if recycle_dirty || now >= dw.next_recycle {
+                    dw.next_recycle = now + Duration::from_millis(1000);
+                    if let Some(idx) = cfg.dock.items.iter().position(|it| it.is_recycle_bin()) {
+                        // 只读查询失败（None）时保持上一次已知状态，不把「查不到」误判成空桶
+                        if let Some(full) = minicard_core::recycle::query().map(|i| i.items > 0) {
+                        if full != dw.recycle_full {
+                            let DockWin {
+                                gfx,
+                                icons,
+                                recycle_full,
+                                last_sig,
+                                ..
+                            } = dw;
+                            *recycle_full = full;
+                            let bmp = gfx.as_ref().and_then(|g| {
+                                recycle_icon_path(full)
+                                    .and_then(|p| minicard_draw::image::decode_file(&p).ok())
+                                    .and_then(|img| {
+                                        let small = minicard_draw::image::downscale(&img, 96);
+                                        minicard_draw::image::bitmap(g, &small).ok()
+                                    })
+                            });
+                            if let Some(slot) = icons.get_mut(idx) {
+                                *slot = bmp;
+                                *last_sig = 0; // 强制重画这一帧
+                            }
+                            minicard_shell::mlog!(
+                                "dock 回收站：{} → 图标 {}",
+                                if full { "非空" } else { "已清空" },
+                                if icons.get(idx).and_then(|o| o.as_ref()).is_some() {
+                                    "已换"
+                                } else {
+                                    "缺失（退回色块）"
+                                }
+                            );
+                        }
+                        }
+                    }
+                }
                 // Dock 交互/放大动画：每个显示帧一步（200Hz → 5ms）；MC_DOCK_HZ 只留给台架覆盖
                 let dock_step = dock_step_of(&dw.timing);
                 dock_frame_step = dock_step;
@@ -3341,7 +3517,14 @@ pub fn run(
                         .dock
                         .items
                         .iter()
-                        .map(|it| crate::appwin::item_running(&crate::appwin::match_key(&it.path), &set))
+                        .map(|it| {
+                            // 内置回收站不是应用：不亮运行点（哪怕资源管理器正开着）
+                            !it.is_recycle_bin()
+                                && crate::appwin::item_running(
+                                    &crate::appwin::match_key(&it.path),
+                                    &set,
+                                )
+                        })
                         .collect();
                     if want != dw.running {
                         let n_on = want.iter().filter(|b| **b).count();
@@ -4901,9 +5084,24 @@ fn apply_z(hwnd: HWND, z: minicard_core::config::ZOrder) {
     }
 }
 
-/// Dock 图标缓存路径：与 `src-tauri/src/dock.rs::ensure_icon` 同一套命名
+/// 回收站（内置条目）的当前状态图标：走 `minicard_core::recycle` 取系统外壳按**当前桶状态**
+/// 画出的 256 档图标，缓存到 `%APPDATA%\mini-card\icons\recycle-{full,empty}.png`。
+/// `full` 必须等于调用这一刻的真实状态；取不到返回 None（退回首字母色块）。
+fn recycle_icon_path(full: bool) -> Option<std::path::PathBuf> {
+    let p = minicard_core::recycle::ensure_icon(full);
+    if p.is_none() {
+        minicard_shell::mlog!("回收站系统图标提取失败（full={full}）");
+    }
+    p
+}
+
+/// Dock 条目图标缓存路径：与 `src-tauri/src/dock.rs::ensure_icon` 同一套命名
 /// （FNV-1a over 小写、反斜杠、去尾斜杠的路径）。缓存没有就返回 None（落首字母色块）。
+/// 内置回收站不走普通路径：`shell:RecycleBinFolder` 不是磁盘文件，改取系统回收站图标。
 fn dock_icon_path(it: &minicard_core::config::DockItem) -> Option<std::path::PathBuf> {
+    if it.is_recycle_bin() {
+        return recycle_icon_path(minicard_core::recycle::is_full());
+    }
     if !it.icon.is_empty() {
         let p = std::path::PathBuf::from(&it.icon);
         if p.exists() {
@@ -4912,6 +5110,16 @@ fn dock_icon_path(it: &minicard_core::config::DockItem) -> Option<std::path::Pat
     }
     // 统一走 icon::ensure：缓存里是很小的旧 PNG（32 档）时会自动重提一次
     crate::icon::ensure(&it.path)
+}
+
+/// 一个 Dock 条目 → 可直接画的 D2D 位图（CPU 先降到 96：> 最大视觉尺寸 84，逐帧线性采样就够干净）。
+fn dock_item_bitmap(gfx: &Gfx, it: &minicard_core::config::DockItem) -> Option<ID2D1Bitmap1> {
+    dock_icon_path(it)
+        .and_then(|p| minicard_draw::image::decode_file(&p).ok())
+        .and_then(|img| {
+            let small = minicard_draw::image::downscale(&img, 96);
+            minicard_draw::image::bitmap(gfx, &small).ok()
+        })
 }
 
 /// 条目增减（右键「从 Dock 移除」/改分隔线）后重建 Dock 窗：
@@ -4965,17 +5173,15 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
         dw.gfx = Some(g);
     }
     // 玻璃：与建窗时同一口径（Gfx 刚重建完，这里只补一份玻璃位图）
-    // 图标重载（下标全变了）
+    // 图标重载（下标全变了）；内置回收站按当前空/满状态重取系统图标
     dw.icons.clear();
     for it in &d.items {
-        let bmp = dock_icon_path(it)
-            .and_then(|p| minicard_draw::image::decode_file(&p).ok())
-            .and_then(|img| {
-                let small = minicard_draw::image::downscale(&img, 96);
-                minicard_draw::image::bitmap(dw.gfx.as_ref().unwrap(), &small).ok()
-            });
+        let bmp = dw.gfx.as_ref().and_then(|g| dock_item_bitmap(g, it));
         dw.icons.push(bmp);
     }
+    dw.recycle_full = minicard_core::recycle::is_full();
+    dw.next_recycle = Instant::now() + Duration::from_millis(1000);
+    dock_note_recycle_idx(&d.items);
     dw.origin = (x, y);
     *DOCK_ORIGIN.lock().unwrap() = Some((x, y, dw.dpi));
     // Dock 可能换了屏/换了刷新率：交互动画节拍跟着重探（没变就静默）
@@ -5097,7 +5303,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let x = (pt.x - r.left) as f32 / s;
                 let y = (pt.y - r.top) as f32 / s;
                 let _ = SetCapture(hwnd);
-                *DOCK_PRESS.lock().unwrap() = dock_hit_at(x, y).map(|i| (i, x, y));
+                // 回收站固定在应用行末尾，不能拖走：按下它不算拖拽源（抬手仍按点击打开回收站）
+                let drag_src = dock_hit_at(x, y)
+                    .filter(|&i| i as isize != DOCK_RECYCLE_IDX.load(Ordering::Relaxed));
+                *DOCK_PRESS.lock().unwrap() = drag_src.map(|i| (i, x, y));
                 // 铃铛：按住时缩到 0.90（抬手再弹回）；它不是图标，不影响拖拽排序
                 let bell_hit = DOCK_SNAP
                     .lock()
@@ -5559,6 +5768,19 @@ pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Optio
             cfg = Config::load();
         }
         Err(e) => minicard_shell::mlog!("启动：遗留意图应用失败 {e}"),
+    }
+    // 内置回收站条目（2026-12-15）：Dock 常驻一个回收站，右键可直接清空。
+    // 旧 dock.toml 没有它 → 由 dock.toml 的唯一写者（绘制进程）在这里补上并落盘；幂等，已有就不动。
+    // 之后它就是普通条目（id/位置/字段都进差量意图），主界面预览、拖拽排序、宽度计算全部自动带上。
+    if cfg.dock.ensure_recycle_bin() {
+        match cfg.save() {
+            Ok(()) => minicard_shell::mlog!(
+                "dock：已补上常驻回收站条目（{} 项，id={}）",
+                cfg.dock.items.len(),
+                minicard_core::config::RECYCLE_BIN_ID
+            ),
+            Err(e) => minicard_shell::mlog!("dock：保存常驻回收站条目失败：{e}"),
+        }
     }
     let _ = font; // 2026-11-19 全栈换系统字体，font 路径参数保留兼容但不再使用
     // 系统字体集（雅黑）：自带系统回退、无缺字豆腐块（本地台账 .engineering/font-swap-ms-default）

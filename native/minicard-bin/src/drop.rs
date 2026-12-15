@@ -90,7 +90,14 @@ fn to_dip_x(pt: &POINTL, s: &Snap) -> f32 {
 fn insert_at(x: f32, dock: &Dock) -> usize {
     let t = minicard_cards::dock::Tokens::dock(dock);
     let g = t.geo(dock, None, 0.0);
-    g.cx.iter().filter(|&&c| c < x).count()
+    let idx = g.cx.iter().filter(|&&c| c < x).count();
+    // 内置回收站固定在应用行末尾：拖进来的新应用只能插在它前面（落在它右侧也算在它前面）
+    let limit = dock
+        .items
+        .iter()
+        .position(|it| it.is_recycle_bin())
+        .unwrap_or(dock.items.len());
+    idx.min(limit)
 }
 
 /// 指针是否真的落在玻璃条上。
@@ -167,7 +174,13 @@ fn ext_ok(p: &str) -> bool {
 /// 把路径插进 config（返回真的加了几项）
 pub fn add_paths(paths: &[String], insert: usize) -> usize {
     let mut cfg = Config::load();
-    let mut at = insert.min(cfg.dock.items.len());
+    let limit = cfg
+        .dock
+        .items
+        .iter()
+        .position(|it| it.is_recycle_bin())
+        .unwrap_or(cfg.dock.items.len());
+    let mut at = insert.min(limit);
     let mut added = 0;
     for p in paths {
         if !ext_ok(p) {
@@ -334,6 +347,21 @@ mod tests {
         assert_eq!(insert_at(g.cx[0] + 0.5, &d), 1);
         assert_eq!(insert_at(g.cx[3] - 0.5, &d), 3);
         assert_eq!(insert_at(t.w + 100.0, &d), 4);
+    }
+
+    /// 内置回收站固定在应用行末尾：拖进来的新应用落在它身上/右边也只会插在它前面。
+    #[test]
+    fn 新拖入只能插在回收站前面() {
+        let mut d = dock(3);
+        d.items.push(DockItem::recycle_bin());
+        let t = minicard_cards::dock::Tokens::dock(&d);
+        let g = t.geo(&d, None, 0.0);
+        assert_eq!(g.cx.len(), 4);
+        assert_eq!(insert_at(g.cx[1] + 0.5, &d), 2);
+        assert_eq!(insert_at(g.cx[2] + 0.5, &d), 3);
+        assert_eq!(insert_at(g.cx[3] - 0.5, &d), 3, "落在回收站左缘内侧仍插在它前面");
+        assert_eq!(insert_at(g.cx[3] + 20.0, &d), 3);
+        assert_eq!(insert_at(t.w + 100.0, &d), 3);
     }
 
     /// 只收可执行/快捷方式/文件夹

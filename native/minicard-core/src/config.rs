@@ -162,6 +162,35 @@ impl Default for DockItem {
     }
 }
 
+/// 回收站是 Dock 的**常驻内置条目**（2026-12-15）：用 shell 命名空间路径标识，不是磁盘文件。
+/// · 左键 / 主界面预览点击 → ShellExecute 打开回收站（`shell:` 路径由 `appwin::click` / `dock::launch` 直通）；
+/// · 右键菜单由 `minicard-bin` 特别处理（打开回收站 / 清空回收站），不走「从 Dock 移除」；
+/// · 图标由 `minicard_core::recycle` 从系统外壳取（空桶/满桶随回收站状态切换），不进普通图标缓存命名；
+/// · 渲染进程启动时 [`Dock::ensure_recycle_bin`] 自愈补回，旧 `dock.toml` 升级后自动带上。
+/// 只认路径不认显示名/id：用户改了显示名或历史条目 id 不同，仍按回收站处理。
+pub const RECYCLE_BIN_PATH: &str = "shell:RecycleBinFolder";
+/// 内置回收站条目的固定 id（非空、唯一，意图差量按它定位）。
+pub const RECYCLE_BIN_ID: &str = "recycle-bin";
+/// 内置回收站条目的默认显示名（悬停气泡 / 菜单 / 主界面预览都用它）。
+pub const RECYCLE_BIN_NAME: &str = "回收站";
+
+impl DockItem {
+    /// 是不是内置的回收站条目（只比路径，大小写/首尾空白不敏感）。
+    pub fn is_recycle_bin(&self) -> bool {
+        self.path.trim().eq_ignore_ascii_case(RECYCLE_BIN_PATH)
+    }
+
+    /// 内置回收站条目的规范形状：固定 id / 显示名 / shell 路径，无启动参数、无自定义图标、无分隔线。
+    pub fn recycle_bin() -> Self {
+        Self {
+            id: RECYCLE_BIN_ID.to_string(),
+            name: RECYCLE_BIN_NAME.to_string(),
+            path: RECYCLE_BIN_PATH.to_string(),
+            ..Default::default()
+        }
+    }
+}
+
 /// 番茄钟持久化状态（0.1.3）。
 ///
 /// `run` 态以 `end_unix_ms` 为准（绝对时刻，跨进程/跨重启都对得上）；`paused/set/done`
@@ -459,6 +488,17 @@ impl Dock {
             }
         }
         idx
+    }
+
+    /// 确保 Dock 带上常驻回收站条目（升级上来的旧 `dock.toml` 没有它）。返回是否新增了条目。
+    /// 追加在**末尾**（应用之后、通知铃铛之前）；幂等：已有同路径条目就不动，不重复追加。
+    /// 只做内存修改；渲染进程在 `live::start` 里补完立即 `save()` 落 `dock.toml`。
+    pub fn ensure_recycle_bin(&mut self) -> bool {
+        if self.items.iter().any(|it| it.is_recycle_bin()) {
+            return false;
+        }
+        self.items.push(DockItem::recycle_bin());
+        true
     }
 }
 
@@ -1434,5 +1474,51 @@ main_window = [520.0, 250.0, 992.0, 672.0]
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-15：内置回收站条目 —— 规范形状 / 幂等 / 追加在应用末尾 / 计入 Dock 几何。
+    #[test]
+    fn 回收站条目常驻且幂等() {
+        let mut d = Dock::default();
+        assert!(!d.items.iter().any(|it| it.is_recycle_bin()));
+        assert!(d.ensure_recycle_bin(), "空 Dock 应补上回收站");
+        assert_eq!(d.items.len(), 1);
+        let it = &d.items[0];
+        assert!(it.is_recycle_bin());
+        assert_eq!(it.id, RECYCLE_BIN_ID);
+        assert_eq!(it.name, RECYCLE_BIN_NAME);
+        assert_eq!(it.path, RECYCLE_BIN_PATH);
+        assert_eq!(DockItem::recycle_bin(), *it);
+        assert!(!d.ensure_recycle_bin(), "已有回收站时再补必须幂等");
+        assert_eq!(d.items.len(), 1);
+
+        // 已有同路径条目（大小写/空白不同、用户改过显示名或历史 id 不同）→ 不重复加、不覆盖
+        let mut d2 = Dock::default();
+        d2.items.push(DockItem {
+            id: "custom-id".into(),
+            name: "垃圾桶".into(),
+            path: "  SHELL:RecycleBinFolder  ".into(),
+            ..Default::default()
+        });
+        assert!(!d2.ensure_recycle_bin());
+        assert_eq!(d2.items.len(), 1);
+        assert_eq!(d2.items[0].name, "垃圾桶");
+
+        // 追加在已有应用之后（应用行末尾，铃铛之前）；宽度按普通条目 +60 计入
+        let mut d3 = Dock::default();
+        d3.notify = false;
+        d3.items = (0..16)
+            .map(|i| DockItem {
+                name: format!("应用{i}"),
+                path: format!("C:/x/{i}.exe"),
+                ..Default::default()
+            })
+            .collect();
+        let w0 = d3.bar_width();
+        assert!(d3.ensure_recycle_bin());
+        assert_eq!(d3.items.len(), 17);
+        assert!(d3.items[16].is_recycle_bin());
+        assert!((d3.bar_width() - w0 - 60.0).abs() < 0.01, "48 档：图标 48 + 间距 12");
+        assert!(!d3.items[..16].iter().any(|it| it.is_recycle_bin()));
     }
 }

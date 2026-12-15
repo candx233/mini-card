@@ -1201,6 +1201,10 @@ fn icon_cache_path(it: &minicard_core::config::DockItem) -> Option<std::path::Pa
             return Some(p);
         }
     }
+    // 内置回收站不是磁盘文件/网址：取系统回收站图标（空桶/满桶随当前状态），与 live 同源
+    if it.is_recycle_bin() {
+        return minicard_core::recycle::ensure_icon(minicard_core::recycle::is_full());
+    }
     if it.path.trim().is_empty() || it.path.starts_with("http") {
         return None;
     }
@@ -1521,4 +1525,3 @@ pub fn notify_motion_sheet(
     }
     out
 }
-

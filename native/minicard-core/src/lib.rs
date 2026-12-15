@@ -11,6 +11,7 @@
 //!   · `media`   —— SMTC 音乐会话；`Sampler::tick()` 只出 payload，广播由外壳做
 //!   · `notify`  —— 系统通知读取（0.1.3 通知卡）：500ms 轮询 + 启动快照去重 + 内存 ring buffer
 //!   · `notify_launch` —— 点通知时复刻 toast 自己的激活（protocol → ShellExecute(launch)）
+//!   · `recycle` —— Windows 回收站：只读查询 / 系统确认清空 / 打开 / 空满状态图标（Dock 常驻条目）
 //!   · `util`    —— base64 等小工具
 
 pub mod config;
@@ -18,6 +19,7 @@ pub mod data;
 pub mod media;
 pub mod notify;
 pub mod notify_launch;
+pub mod recycle;
 pub mod store;
 pub mod util;
 pub mod weather;

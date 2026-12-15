@@ -428,6 +428,8 @@ struct NativeMain {
     /// 上一帧同步给 WUC 合成器的背板 σ（DIP）；外观页滑条变了才重建 effect brush。
     backdrop_sigma: std::cell::Cell<f32>,
     last_data_hash: u64,
+    /// 上一次给 Dock 页预览加载回收站图标时的空/满状态（1s 数据拍里状态翻转换图标用）
+    dock_recycle_full: bool,
     hits: HitTable,
     hover: Option<u32>,
     pressed: Option<u32>,
@@ -597,6 +599,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         deck_wheel_at: None,
         deck_lock_until: None,
         last_glass_save: None,
+        dock_recycle_full: minicard_core::recycle::is_full(),
     });
     let ptr = Box::into_raw(me);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -780,6 +783,10 @@ impl NativeMain {
 
     /// 全量重建：config / 封面变了才走；1s tick 只更新动态字段。
     fn rebuild_preview(&mut self) {
+        // 内置回收站是 Dock 的常驻条目：通常绘制进程启动时已把它写进 dock.toml；
+        // 这里只在本进程内存里兜底补一次（不落盘），保证渲染进程还没写回时主界面预览也立即有它，
+        // 且预览下标 / `launch_dock(idx)` / `refresh_dock_running` 三者对同一条目。
+        self.config.dock.ensure_recycle_bin();
         let snap = Self::snapshot();
         let weather = Self::weather_snap();
         let music = crate::media::music_state();
@@ -808,6 +815,7 @@ impl NativeMain {
             })
             .collect();
         self.refresh_dock_running();
+        self.dock_recycle_full = minicard_core::recycle::is_full();
         self.state.cards_on_desk = self.preview.cards.len();
         self.sync_selected();
         self.last_data_hash = self.preview.dynamic_hash();
@@ -823,6 +831,35 @@ impl NativeMain {
             .iter()
             .map(|it| crate::dock::item_running(&crate::dock::match_key(&it.path), &set))
             .collect();
+    }
+
+    /// Dock 页预览里的回收站图标跟桌面 Dock 同口径：回收站空↔满翻转时重载那一格图标（1s 数据拍里查）。
+    fn refresh_dock_recycle_icon(&mut self) {
+        // 查询失败保持上一次已知状态
+        let Some(full) = minicard_core::recycle::query().map(|i| i.items > 0) else {
+            return;
+        };
+        if full == self.dock_recycle_full {
+            return;
+        }
+        self.dock_recycle_full = full;
+        let Some(i) = self
+            .config
+            .dock
+            .items
+            .iter()
+            .position(|it| it.is_recycle_bin())
+        else {
+            return;
+        };
+        let icon = crate::dock::ensure_icon(&self.config.dock.items[i]).and_then(|path| {
+            minicard_mainui::imgcache::load_file(&path)
+                .map(|img| Arc::new(minicard_draw::image::downscale(&img, 96)))
+        });
+        if let Some(slot) = self.preview.dock_icons.get_mut(i) {
+            *slot = icon;
+            self.last_data_hash = 0; // 强制 data_tick 末尾重画一帧（预览在 Dock 页才可见）
+        }
     }
 
     /// 把当前选中卡的字段搬到 MainState（右侧面板/命中写回都读它）。
@@ -952,6 +989,7 @@ impl NativeMain {
         self.preview.tick(&snap, weather.as_ref(), music.as_ref());
         // Dock 运行点跟桌面 Dock 同一套判定；1s 一次（枚举可见窗，代价与数据 tick 同量级）
         self.refresh_dock_running();
+        self.refresh_dock_recycle_icon();
         let h = self.preview.dynamic_hash();
         if h != self.last_data_hash {
             self.last_data_hash = h;
@@ -993,14 +1031,19 @@ impl NativeMain {
                 .unwrap_or(0)
         );
         let mut cfg = Config::load();
-        cfg.dock.items.push(minicard_core::config::DockItem {
+        let new_item = minicard_core::config::DockItem {
             id,
             name,
             path: path.to_string(),
             args: String::new(),
             icon: String::new(),
             divider_before: false,
-        });
+        };
+        // 内置回收站固定在应用行末尾：新应用插在它前面；没有回收站条目（旧配置首次写）就照旧追加
+        match cfg.dock.items.iter().position(|it| it.is_recycle_bin()) {
+            Some(i) => cfg.dock.items.insert(i, new_item),
+            None => cfg.dock.items.push(new_item),
+        }
         match cfg.save() {
             Ok(()) => {
                 if let Some(app) = APP.get() {
@@ -2349,5 +2392,3 @@ mod tests {
         assert_eq!(edit_rect_px(r, 144.0), (150, 75, 238, 43));
     }
 }
-
-

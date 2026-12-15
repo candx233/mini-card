@@ -74,6 +74,10 @@ pub fn ensure_icon(item: &DockItem) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    // 内置回收站（2026-12-15）：不是磁盘文件，图标由共享内核从系统外壳取（满桶/空桶随当前状态）
+    if item.is_recycle_bin() {
+        return minicard_core::recycle::ensure_icon(minicard_core::recycle::is_full());
+    }
     if is_url(&item.path) || item.path.trim().is_empty() {
         return None;
     }
@@ -264,6 +268,10 @@ fn save_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), S
 pub fn launch(item: &DockItem) -> Result<(), String> {
     if item.path.trim().is_empty() {
         return Err("路径为空".into());
+    }
+    // 内置回收站：用系统外壳打开（与桌面 Dock 左键 / 右键「打开回收站」同一条路）
+    if item.is_recycle_bin() {
+        return minicard_core::recycle::open();
     }
     let op = wide("open");
     let file = wide(&item.path);
@@ -534,7 +542,7 @@ pub fn lnk_target(path: &str) -> Option<String> {
 /// （`normalize_path` 是纯路径归一，不动 lnk —— 图标缓存名依赖它的稳定性）
 pub fn match_key(path: &str) -> String {
     let p = path.trim();
-    if p.is_empty() {
+    if p.is_empty() || p.eq_ignore_ascii_case(minicard_core::config::RECYCLE_BIN_PATH) {
         return String::new();
     }
     if is_url(p) {
