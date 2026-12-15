@@ -11,6 +11,11 @@
 //!   * 圆角几何裁剪无方角外溢；内容 sprite 盖在背板上，α=0 处透出背板；
 //!   * **没有 DispatcherQueue 时 `Compositor::new` 直接 E_ACCESSDENIED** → 本模块每线程先建 DQ。
 //!
+//! 0.1.7 D 段加了 `BackdropMode::Adaptive`：模糊后链尾挂一条有界色调曲线
+//! `C_out = A·C_in^p`（A=0.42、p=1.1，D0 台架冻结参数），背板每通道 ≤A，
+//! 纯白 underlay 下白墨对比度仍 ≥4.84:1。Gamma 建链失败 → ColorMatrix
+//! （5×4「行=输入通道」lay2 版）→ 普通模糊链，三级回落不黑窗。
+//!
 //! Win2D 之外没有现成的 effect description，这里手写了一个只描述 `CLSID_D2D1GaussianBlur`
 //! 的最小 COM 对象（`IGraphicsEffect` + `IGraphicsEffectSource` + 私有 `IGraphicsEffectD2D1Interop`）。
 
@@ -186,6 +191,310 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlur_Impl {
     }
 }
 
+// ───────────────────────────── 背板模式（D 段自适应） ─────────────────────────────
+
+fn prop_single(v: f32) -> Result<IPropertyValue> {
+    PropertyValue::CreateSingle(v).and_then(|x| x.cast())
+}
+
+fn prop_bool(v: bool) -> Result<IPropertyValue> {
+    PropertyValue::CreateBoolean(v).and_then(|x| x.cast())
+}
+
+fn prop_uint(v: u32) -> Result<IPropertyValue> {
+    PropertyValue::CreateUInt32(v).and_then(|x| x.cast())
+}
+
+fn put_prop(pv: Result<IPropertyValue>, value: *mut *mut c_void) -> HRESULT {
+    match pv {
+        Ok(pv) => {
+            unsafe { *value = Interface::into_raw(pv) };
+            HRESULT(0)
+        }
+        Err(e) => e.code(),
+    }
+}
+
+/// 背板效果链档位：产品窗口一律 `Adaptive`，`Standard` 只供探针/对照显式使用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropMode {
+    /// 只有高斯模糊（旧链，探针恒等/性能对照用）。
+    Standard,
+    /// 高斯模糊后加有界 GammaTransfer 曲线 `A·C^p`（D0 冻结参数，见下方常量）。
+    Adaptive,
+}
+
+impl BackdropMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            BackdropMode::Standard => "standard",
+            BackdropMode::Adaptive => "adaptive",
+        }
+    }
+}
+
+/// 自适应曲线振幅 A（D0 实测冻结）：纯白 underlay 输出 sRGB 107，
+/// 真实 fg token 对比度 4.84:1。**不得上调**（A=0.50 时只剩 3.63:1）。
+pub const ADAPTIVE_AMPLITUDE: f32 = 0.42;
+/// 自适应曲线指数 p：只雕中间调（纯色/纯白格与 p 无关），1.1 为 D0 推荐折中。
+pub const ADAPTIVE_EXPONENT: f32 = 1.1;
+/// 最坏背板（纯白 underlay、墨纱 α=0）经曲线后的 WCAG 相对亮度 Y≈0.147。
+/// D2 次级 token 提亮验收的统一最坏底（`docs/bench-d0-report.md` §3）。
+pub const ADAPTIVE_WORST_BG_Y: f32 = 0.147;
+
+/// ColorMatrix 兜底矩阵（lay2：**5 行×4 列、行=输入通道** R/G/B/A/常数，
+/// 列=输出 R/G/B/A，行主序）。这版在 D0 台架实测白→107 与理论吻合；
+/// 4×5「输出行」布局在 premultiplied 下工厂成功但画面恒等（静默假成功），禁用。
+fn adaptive_color_matrix() -> [f32; 20] {
+    let a = ADAPTIVE_AMPLITUDE;
+    [
+        a, 0.0, 0.0, 0.0, // R 输入 → R 输出
+        0.0, a, 0.0, 0.0, // G
+        0.0, 0.0, a, 0.0, // B
+        0.0, 0.0, 0.0, 1.0, // A（alpha 恒等）
+        0.0, 0.0, 0.0, 0.0, // 常数行（无偏移）
+    ]
+}
+
+/// GammaTransfer 描述节点（照 D0 台架 `effect.rs` 的官方常量口径）：
+/// 共 **17** 个属性（每通道 Amplitude/Exponent/Offset/Disable 交错排布，
+/// R 0–3、G 4–7、B 8–11、A 12–15，ClampOutput=16）；Disable/ClampOutput
+/// 的类型是 **BOOL** 不是 UINT32（UINT 装法工厂层 E_INVALIDARG，D0 已实测）。
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct GammaTransferNode {
+    name: HSTRING,
+    amp: [f32; 4],
+    exp: [f32; 4],
+    off: [f32; 4],
+    disable: [bool; 4],
+    clamp: bool,
+    source: Option<IGraphicsEffectSource>,
+}
+
+impl IGraphicsEffectSource_Impl for GammaTransferNode_Impl {}
+
+impl IGraphicsEffect_Impl for GammaTransferNode_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(self.name.clone())
+    }
+    fn SetName(&self, _name: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for GammaTransferNode_Impl {
+    unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
+        if id.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe { *id = windows::Win32::Graphics::Direct2D::CLSID_D2D1GammaTransfer };
+        HRESULT(0)
+    }
+
+    unsafe fn GetNamedPropertyMapping(
+        &self,
+        name: PCWSTR,
+        index: *mut u32,
+        mapping: *mut i32,
+    ) -> HRESULT {
+        if name.is_null() || index.is_null() || mapping.is_null() {
+            return E_INVALIDARG;
+        }
+        let n = unsafe { name.to_string() }.unwrap_or_default();
+        let idx = match n.as_str() {
+            "RedAmplitude" => 0,
+            "RedExponent" => 1,
+            "RedOffset" => 2,
+            "RedDisable" => 3,
+            "GreenAmplitude" => 4,
+            "GreenExponent" => 5,
+            "GreenOffset" => 6,
+            "GreenDisable" => 7,
+            "BlueAmplitude" => 8,
+            "BlueExponent" => 9,
+            "BlueOffset" => 10,
+            "BlueDisable" => 11,
+            "AlphaAmplitude" => 12,
+            "AlphaExponent" => 13,
+            "AlphaOffset" => 14,
+            "AlphaDisable" => 15,
+            "ClampOutput" => 16,
+            _ => return E_INVALIDARG,
+        };
+        unsafe {
+            *index = idx;
+            *mapping = MAPPING_DIRECT;
+        }
+        HRESULT(0)
+    }
+
+    unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe { *count = 17 };
+        HRESULT(0)
+    }
+
+    unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
+        if value.is_null() {
+            return E_INVALIDARG;
+        }
+        // 每通道基址 R=0 / G=4 / B=8 / A=12；+0 amp / +1 exp / +2 off / +3 disable
+        let pv = match index {
+            0 => prop_single(self.amp[0]),
+            1 => prop_single(self.exp[0]),
+            2 => prop_single(self.off[0]),
+            3 => prop_bool(self.disable[0]),
+            4 => prop_single(self.amp[1]),
+            5 => prop_single(self.exp[1]),
+            6 => prop_single(self.off[1]),
+            7 => prop_bool(self.disable[1]),
+            8 => prop_single(self.amp[2]),
+            9 => prop_single(self.exp[2]),
+            10 => prop_single(self.off[2]),
+            11 => prop_bool(self.disable[2]),
+            12 => prop_single(self.amp[3]),
+            13 => prop_single(self.exp[3]),
+            14 => prop_single(self.off[3]),
+            15 => prop_bool(self.disable[3]),
+            16 => prop_bool(self.clamp),
+            _ => return E_BOUNDS,
+        };
+        put_prop(pv, value)
+    }
+
+    unsafe fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT {
+        if source.is_null() {
+            return E_INVALIDARG;
+        }
+        if index != 0 {
+            return E_BOUNDS;
+        }
+        match &self.source {
+            Some(s) => {
+                unsafe { *source = Interface::into_raw(s.clone()) };
+                HRESULT(0)
+            }
+            None => {
+                unsafe { *source = std::ptr::null_mut() };
+                HRESULT(0)
+            }
+        }
+    }
+
+    unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe { *count = 1 };
+        HRESULT(0)
+    }
+}
+
+/// ColorMatrix 描述节点（兜底链）：0=ColorMatrix（`D2D1_MATRIX_5X4_F`，
+/// SingleArray float[20]）、1=AlphaMode（PREMULTIPLIED=1）、2=ClampOutput（BOOL）。
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct ColorMatrixNode {
+    name: HSTRING,
+    matrix: [f32; 20],
+    alpha_mode: u32,
+    clamp: bool,
+    source: Option<IGraphicsEffectSource>,
+}
+
+impl IGraphicsEffectSource_Impl for ColorMatrixNode_Impl {}
+
+impl IGraphicsEffect_Impl for ColorMatrixNode_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(self.name.clone())
+    }
+    fn SetName(&self, _name: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for ColorMatrixNode_Impl {
+    unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
+        if id.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe { *id = windows::Win32::Graphics::Direct2D::CLSID_D2D1ColorMatrix };
+        HRESULT(0)
+    }
+
+    unsafe fn GetNamedPropertyMapping(
+        &self,
+        name: PCWSTR,
+        index: *mut u32,
+        mapping: *mut i32,
+    ) -> HRESULT {
+        if name.is_null() || index.is_null() || mapping.is_null() {
+            return E_INVALIDARG;
+        }
+        let n = unsafe { name.to_string() }.unwrap_or_default();
+        let idx = match n.as_str() {
+            "ColorMatrix" => 0,
+            "AlphaMode" => 1,
+            "ClampOutput" => 2,
+            _ => return E_INVALIDARG,
+        };
+        unsafe {
+            *index = idx;
+            *mapping = MAPPING_DIRECT;
+        }
+        HRESULT(0)
+    }
+
+    unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe { *count = 3 };
+        HRESULT(0)
+    }
+
+    unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
+        if value.is_null() {
+            return E_INVALIDARG;
+        }
+        let pv = match index {
+            0 => PropertyValue::CreateSingleArray(&self.matrix).and_then(|x| x.cast()),
+            1 => prop_uint(self.alpha_mode),
+            2 => prop_bool(self.clamp),
+            _ => return E_BOUNDS,
+        };
+        put_prop(pv, value)
+    }
+
+    unsafe fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT {
+        if source.is_null() {
+            return E_INVALIDARG;
+        }
+        if index != 0 {
+            return E_BOUNDS;
+        }
+        match &self.source {
+            Some(s) => {
+                unsafe { *source = Interface::into_raw(s.clone()) };
+                HRESULT(0)
+            }
+            None => {
+                unsafe { *source = std::ptr::null_mut() };
+                HRESULT(0)
+            }
+        }
+    }
+
+    unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe { *count = 1 };
+        HRESULT(0)
+    }
+}
+
 // ───────────────────────────── 每线程合成器 ─────────────────────────────
 
 /// 每个线程一个 Compositor（+ 一个 DispatcherQueue，WUC 强制要求）。
@@ -201,8 +510,10 @@ struct ThreadCompose {
     /// 必须持有：丢了 DQ 就没了
     #[allow(dead_code)]
     dq: windows::System::DispatcherQueueController,
-    /// 当前 effect factory 的 σ（像素）→ 工厂；滑条/起雾动画改了要重建
-    factory: RefCell<Option<(f32, CompositionEffectFactory)>>,
+    /// 当前 effect factory：键 = (σ 像素, 背板模式)；滑条/起雾/模式改了要重建。
+    /// 模式进键是必须的 —— 同一 σ 下 Standard 与 Adaptive 是两支不同的图，
+    /// 只按 σ 缓存会让后建的窗口吃错链（D1 验收「重建保模式、无路径退回普通」的根）。
+    factory: RefCell<Option<(f32, BackdropMode, CompositionEffectFactory)>>,
 }
 
 thread_local! {
@@ -237,39 +548,112 @@ pub fn ensure_thread(dxgi: &IDXGIDevice) -> Result<()> {
     })
 }
 
-/// 拿当前 σ 对应的 effect factory（必要时重建）。要求线程合成器已就绪。
-fn factory_for(sigma_px: f32) -> Result<CompositionEffectFactory> {
+/// 按 (σ, 模式) 建一支 effect factory。Adaptive 的三级链：
+/// GammaTransfer → ColorMatrix(lay2) → Standard，每级失败都记日志后回落，
+/// 绝不黑窗（D0 已实测两级拒绝都在工厂层以 HRESULT 出现）。
+fn build_factory(
+    compositor: &Compositor,
+    sigma_px: f32,
+    mode: BackdropMode,
+) -> Result<CompositionEffectFactory> {
+    unsafe {
+        let param: IGraphicsEffectSource =
+            CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
+        let blur = GaussianBlur {
+            name: HSTRING::from("BackdropBlur"),
+            sigma: sigma_px,
+            border_mode: 1,  // D2D1_BORDER_MODE_HARD
+            optimization: 1, // D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED
+            source: Some(param),
+        };
+        let blur_eff: IGraphicsEffect = blur.into();
+        if mode == BackdropMode::Standard {
+            return compositor.CreateEffectFactory(&blur_eff);
+        }
+        // Adaptive 第一级：GammaTransfer（A=0.42 / p=1.1，alpha 恒等，ClampOutput=TRUE）
+        let gamma_top: Result<IGraphicsEffect> = (|| {
+            let src: IGraphicsEffectSource = blur_eff.clone().cast()?;
+            Ok(GammaTransferNode {
+                name: HSTRING::from("ToneCurve"),
+                amp: [ADAPTIVE_AMPLITUDE, ADAPTIVE_AMPLITUDE, ADAPTIVE_AMPLITUDE, 1.0],
+                exp: [ADAPTIVE_EXPONENT, ADAPTIVE_EXPONENT, ADAPTIVE_EXPONENT, 1.0],
+                off: [0.0, 0.0, 0.0, 0.0],
+                disable: [false; 4],
+                clamp: true,
+                source: Some(src),
+            }
+            .into())
+        })();
+        let gamma_factory = match gamma_top {
+            Ok(top) => match compositor.CreateEffectFactory(&top) {
+                Ok(f) => Ok(f),
+                Err(e) => {
+                    crate::mlog!("Adaptive GammaTransfer 工厂被拒（{e:?}），回落 ColorMatrix");
+                    Err(e)
+                }
+            },
+            Err(e) => {
+                crate::mlog!("Adaptive GammaTransfer 建链失败（{e:?}），回落 ColorMatrix");
+                Err(e)
+            }
+        };
+        if let Ok(f) = gamma_factory {
+            return Ok(f);
+        }
+        // Adaptive 第二级：ColorMatrix（lay2 布局，RGB 各乘 A、alpha 恒等）
+        let cm_top: Result<IGraphicsEffect> = (|| {
+            let src: IGraphicsEffectSource = blur_eff.clone().cast()?;
+            Ok(ColorMatrixNode {
+                name: HSTRING::from("ToneMatrix"),
+                matrix: adaptive_color_matrix(),
+                alpha_mode: 1, // D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED
+                clamp: true,
+                source: Some(src),
+            }
+            .into())
+        })();
+        let cm_factory = match cm_top {
+            Ok(top) => match compositor.CreateEffectFactory(&top) {
+                Ok(f) => Ok(f),
+                Err(e) => {
+                    crate::mlog!("Adaptive ColorMatrix 工厂被拒（{e:?}），回落普通模糊链");
+                    Err(e)
+                }
+            },
+            Err(e) => {
+                crate::mlog!("Adaptive ColorMatrix 建链失败（{e:?}），回落普通模糊链");
+                Err(e)
+            }
+        };
+        match cm_factory {
+            Ok(f) => Ok(f),
+            Err(_) => compositor.CreateEffectFactory(&blur_eff),
+        }
+    }
+}
+
+/// 拿当前 (σ, 模式) 对应的 effect factory（必要时重建）。要求线程合成器已就绪。
+fn factory_for(sigma_px: f32, mode: BackdropMode) -> Result<CompositionEffectFactory> {
     THREAD.with(|slot| {
         let slot = slot.borrow();
         let t = slot.as_ref().expect("WucRoot 存在 ⇒ 线程合成器存在");
+        let compositor = t.compositor.clone();
         let mut fac = t.factory.borrow_mut();
         let need = match fac.as_ref() {
-            Some((s, _)) => (*s - sigma_px).abs() > 0.01,
+            Some((s, m, _)) => (*s - sigma_px).abs() > 0.01 || *m != mode,
             None => true,
         };
         if need {
-            unsafe {
-                let param: IGraphicsEffectSource =
-                    CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
-                let desc = GaussianBlur {
-                    name: HSTRING::from("BackdropBlur"),
-                    sigma: sigma_px,
-                    border_mode: 1,  // D2D1_BORDER_MODE_HARD
-                    optimization: 1, // D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED
-                    source: Some(param),
-                };
-                let geff: IGraphicsEffect = desc.into();
-                let ef = t.compositor.CreateEffectFactory(&geff)?;
-                *fac = Some((sigma_px, ef));
-            }
+            let ef = build_factory(&compositor, sigma_px, mode)?;
+            *fac = Some((sigma_px, mode, ef));
         }
-        Ok(fac.as_ref().expect("刚建好").1.clone())
+        Ok(fac.as_ref().expect("刚建好").2.clone())
     })
 }
 
-/// 从当前 σ 的工厂造一支「背板模糊笔」。
-fn make_backdrop_brush(sigma_px: f32) -> Result<CompositionEffectBrush> {
-    let factory = factory_for(sigma_px)?;
+/// 从当前 (σ, 模式) 的工厂造一支「背板模糊笔」。
+fn make_backdrop_brush(sigma_px: f32, mode: BackdropMode) -> Result<CompositionEffectBrush> {
+    let factory = factory_for(sigma_px, mode)?;
     let compositor = THREAD.with(|slot| {
         let slot = slot.borrow();
         Ok::<_, windows::core::Error>(slot.as_ref().expect("线程合成器存在").compositor.clone())
@@ -308,6 +692,9 @@ pub struct WucRoot {
     geo: CompositionRoundedRectangleGeometry,
     brush: RefCell<CompositionEffectBrush>,
     sigma_px: RefCell<f32>,
+    /// 建窗时定死的背板模式：`set_sigma_dip` 重建 brush 时必须沿用它，
+    /// 否则「模糊重建后退回普通链」就会静默发生（D1 验收项）。
+    mode: BackdropMode,
     dpi: f32,
 }
 
@@ -324,6 +711,7 @@ impl WucRoot {
         dpi: f32,
         radius_dip: f32,
         backdrop_dip: Option<(f32, f32, f32, f32)>,
+        mode: BackdropMode,
     ) -> Result<Self> {
         ensure_thread(dxgi)?;
         let scale = dpi_scale(dpi);
@@ -352,7 +740,7 @@ impl WucRoot {
             bd_v.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })?;
             bd_v.SetOpacity(0.0)?; // 等调用方给背板矩形再显示
 
-            let ebrush = make_backdrop_brush(sigma_px)?;
+            let ebrush = make_backdrop_brush(sigma_px, mode)?;
             let ebrush2: CompositionBrush = ebrush.cast()?;
             bd.SetBrush(&ebrush2)?;
 
@@ -404,6 +792,7 @@ impl WucRoot {
                 geo: g,
                 brush: RefCell::new(ebrush),
                 sigma_px: RefCell::new(sigma_px),
+                mode,
                 dpi,
             };
             match backdrop_dip {
@@ -472,7 +861,12 @@ impl WucRoot {
         Ok(())
     }
 
-    /// 模糊 σ（DIP）变了：换一支新的 effect brush。
+    /// 本窗口建窗时的背板模式（重建保模式，见 `mode` 字段注释）。
+    pub fn mode(&self) -> BackdropMode {
+        self.mode
+    }
+
+    /// 模糊 σ（DIP）变了：换一支新的 effect brush（模式保持建窗时的 `mode`）。
     ///
     /// 实测一次 0.0–0.2ms（含 factory 重建），所以外观页滑条补间、通知面板
     /// 「起雾」动画都可以逐帧调它 —— 不需要可动画属性那套。
@@ -482,7 +876,7 @@ impl WucRoot {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
-        let ebrush = make_backdrop_brush(sigma_px)?;
+        let ebrush = make_backdrop_brush(sigma_px, self.mode)?;
         let ebrush2: CompositionBrush = ebrush.cast()?;
         self.backdrop.SetBrush(&ebrush2)?;
         *self.sigma_px.borrow_mut() = sigma_px;
@@ -510,5 +904,46 @@ impl WucRoot {
     /// DWM 随之放掉这棵视觉树；调用方随后会把整个 `Gfx` drop 干净。
     pub fn detach(&self) {
         let _ = self.target.borrow_mut().take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// lay2 语义（行=输入通道）：out_j = Σ_i in_i·M[i][j] + 常数行。
+    /// 拿它钉住兜底矩阵的布局 —— 4×5 版同样能建工厂却静默恒等，
+    /// 只有在纯函数层先把「白→A、红→(A,0,0)、alpha 恒等」钉死才防得住写错行序。
+    fn apply_cm(m: &[f32; 20], inp: [f32; 4]) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        for i in 0..5 {
+            let v = if i < 4 { inp[i] } else { 1.0 };
+            for j in 0..4 {
+                out[j] += v * m[i * 4 + j];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn color_matrix_lay2_白乘a且alpha恒等() {
+        let m = adaptive_color_matrix();
+        let a = ADAPTIVE_AMPLITUDE;
+        let white = apply_cm(&m, [1.0, 1.0, 1.0, 1.0]);
+        assert!((white[0] - a).abs() < 1e-6 && (white[1] - a).abs() < 1e-6);
+        assert!((white[2] - a).abs() < 1e-6 && (white[3] - 1.0).abs() < 1e-6, "{white:?}");
+        let red = apply_cm(&m, [1.0, 0.0, 0.0, 1.0]);
+        assert!((red[0] - a).abs() < 1e-6 && red[1] == 0.0 && red[2] == 0.0, "{red:?}");
+        let black = apply_cm(&m, [0.0, 0.0, 0.0, 1.0]);
+        assert!(black[0] == 0.0 && black[1] == 0.0 && black[2] == 0.0 && black[3] == 1.0);
+    }
+
+    #[test]
+    fn adaptive_参数冻结在d0结论上() {
+        // D0 台架实测：A=0.42 纯白最坏 CR(token)=4.84；A=0.50 只有 3.63。
+        // 这里钉住常量本体，防止后人「顺手调亮一点」时没有测试拦。
+        assert_eq!(ADAPTIVE_AMPLITUDE, 0.42);
+        assert_eq!(ADAPTIVE_EXPONENT, 1.1);
+        assert!((ADAPTIVE_WORST_BG_Y - 0.147).abs() < 0.002);
     }
 }

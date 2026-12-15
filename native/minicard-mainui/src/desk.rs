@@ -975,7 +975,6 @@ pub fn paint_body(
             scale,
             st.glass_thickness as f32,
             accent,
-            st.theme_dark,
         )?;
         if dim {
             g.pop_opacity();

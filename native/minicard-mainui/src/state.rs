@@ -97,7 +97,6 @@ pub struct MainState {
     pub dock_mag: u32,
     pub glass_thickness: u32,
     pub glass_blur: u32,
-    pub theme_dark: bool,
     pub autostart: bool,
     pub close_to_tray: bool,
     pub notify: bool,
@@ -180,7 +179,7 @@ impl MainState {
 
         s.glass_thickness = cfg.settings.glass_alpha as u32;
         s.glass_blur = cfg.settings.glass_blur as u32;
-        s.theme_dark = cfg.settings.theme == Theme::Dark;
+        // settings.theme 自 D3 起恒 Dark（兼容字段），主界面不再持有深浅状态
         s.autostart = cfg.settings.autostart;
         s.close_to_tray = cfg.settings.close_to_tray;
         s.notify = cfg.settings.notify_card;
@@ -204,11 +203,8 @@ impl MainState {
         cfg.settings.accent = self.accent;
         cfg.settings.glass_alpha = self.glass_thickness.min(255) as u8;
         cfg.settings.glass_blur = self.glass_blur.min(100) as u8;
-        cfg.settings.theme = if self.theme_dark {
-            Theme::Dark
-        } else {
-            Theme::Light
-        };
+        // 归一写回 Dark：旧 Light/System 配置经任意一次保存即完成迁移，旧版可读
+        cfg.settings.theme = Theme::Dark;
         cfg.settings.autostart = self.autostart;
         cfg.settings.close_to_tray = self.close_to_tray;
         cfg.settings.notify_card = self.notify;
@@ -262,13 +258,9 @@ impl MainState {
         if self.glass_blur != base.glass_blur {
             cfg.settings.glass_blur = self.glass_blur.min(100) as u8;
         }
-        if self.theme_dark != base.theme_dark {
-            cfg.settings.theme = if self.theme_dark {
-                Theme::Dark
-            } else {
-                Theme::Light
-            };
-        }
+        // theme 无 UI 状态、不进差分判定；但保存时恒写 Dark（旧配置的写回通道之一，
+        // 另一条是壳启动时的 store 自愈迁移）
+        cfg.settings.theme = Theme::Dark;
         if self.autostart != base.autostart {
             cfg.settings.autostart = self.autostart;
         }
@@ -368,7 +360,6 @@ impl MainState {
         self.accent != base.accent
             || self.glass_thickness != base.glass_thickness
             || self.glass_blur != base.glass_blur
-            || self.theme_dark != base.theme_dark
             || self.autostart != base.autostart
             || self.close_to_tray != base.close_to_tray
             || self.notify != base.notify
@@ -418,7 +409,6 @@ impl Default for MainState {
             dock_mag: 50,
             glass_thickness: 45,
             glass_blur: 5,
-            theme_dark: false,
             autostart: true,
             close_to_tray: true,
             notify: true,
@@ -458,7 +448,7 @@ mod tests {
     fn from_config_maps_real_fields() {
         let mut cfg = Config::default();
         cfg.settings.accent = [241, 151, 194];
-        cfg.settings.theme = Theme::Dark;
+        cfg.settings.theme = Theme::Light; // 主界面不读它，写回时应归一 Dark
         cfg.settings.glass_alpha = 45;
         cfg.settings.glass_blur = 5;
         cfg.settings.card_gap = 15.0;
@@ -474,8 +464,11 @@ mod tests {
         cfg.dock.z = ZOrder::Desktop;
         let s = MainState::from_config(&cfg);
         assert_eq!(s.accent, [241, 151, 194]);
-        assert!(s.theme_dark);
         assert_eq!((s.glass_thickness, s.glass_blur), (45, 5));
+        // D3：Light 输入不再进 UI 状态，保存即归一 Dark
+        let mut out = cfg.clone();
+        s.apply_to_config(&mut out);
+        assert_eq!(out.settings.theme, Theme::Dark);
         assert_eq!(s.gap, 15);
         assert!(s.dock_enabled && s.dock_pin && !s.dock_layer_top);
         assert_eq!((s.dock_size, s.dock_mag), (48, 50));
@@ -490,7 +483,6 @@ mod tests {
         s.accent = [63, 169, 122];
         s.glass_thickness = 30;
         s.glass_blur = 12;
-        s.theme_dark = true;
         s.autostart = true;
         s.notify_per_app = 3;
         s.dock_enabled = true;
@@ -498,6 +490,7 @@ mod tests {
         s.dock_size = 56;
         s.dock_mag = 70;
         s.z_desktop = false;
+        cfg.settings.theme = Theme::Light;
         s.apply_to_config(&mut cfg);
         assert_eq!(cfg.settings.accent, [63, 169, 122]);
         assert_eq!(cfg.settings.glass_alpha, 30);

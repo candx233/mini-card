@@ -1937,8 +1937,6 @@ impl NativeMain {
                 let _ = crate::dock::set_desktop_icons(self.state.dock_hide_icons);
             }
             dock::ID_NOTIFY => self.state.dock_notify = !self.state.dock_notify,
-            appearance::ID_THEME_LIGHT => self.state.theme_dark = false,
-            appearance::ID_THEME_DARK => self.state.theme_dark = true,
             x if (appearance::ID_SW0..=appearance::ID_SW0 + 8).contains(&x) => {
                 self.state.accent = appearance::swatch(x - appearance::ID_SW0);
             }
@@ -2333,7 +2331,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         || (desk::ID_TB_MIN..=desk::ID_TB_CLOSE).contains(&v)
                         || (add_panel::ID_ADD0..add_panel::ID_ADD0 + 9).contains(&v)
                         || v == dock::ID_ENABLE
-                        || v == appearance::ID_THEME_LIGHT
                 });
                 let cursor =
                     if id == Some(settings::ID_CITY_INPUT) {

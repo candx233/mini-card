@@ -10,6 +10,10 @@ use windows::core::{Interface, Result};
 use windows_numerics::Matrix3x2;
 
 use crate::composition::WucRoot;
+
+/// 背板模式门面别名：产品建窗默认 `Adaptive`（见 `new_scaled_with_backdrop`），
+/// 探针要对照普通链时显式传 `Standard` 给 `*_mode` 入口。
+pub use crate::composition::BackdropMode;
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -157,9 +161,24 @@ impl Gfx {
         radius_dip: f32,
         ss: u32,
     ) -> Result<Self> {
+        Self::new_scaled_mode(hwnd, w_px, h_px, dpi, radius_dip, ss, BackdropMode::Adaptive)
+    }
+
+    /// 同 `new_scaled`，但显式指定背板模式（探针/对照才用 `Standard`，
+    /// 产品窗口一律走默认 `Adaptive` 的 `new_scaled`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_scaled_mode(
+        hwnd: HWND,
+        w_px: u32,
+        h_px: u32,
+        dpi: f32,
+        radius_dip: f32,
+        ss: u32,
+        mode: BackdropMode,
+    ) -> Result<Self> {
         let w_dip = w_px as f32 * 96.0 / dpi;
         let h_dip = h_px as f32 * 96.0 / dpi;
-        Self::new_scaled_with_backdrop(
+        Self::new_scaled_with_backdrop_mode(
             hwnd,
             w_px,
             h_px,
@@ -167,10 +186,11 @@ impl Gfx {
             radius_dip,
             ss,
             Some((0.0, 0.0, w_dip, h_dip)),
+            mode,
         )
     }
 
-    /// `backdrop_dip = None`：先不显示背板（等调用方 `set_backdrop_dip` 给出矩形）。
+    /// 背板覆盖整窗、模式 `Adaptive`（产品默认入口，0.1.7 D1 起）。
     #[allow(clippy::too_many_arguments)]
     pub fn new_scaled_with_backdrop(
         hwnd: HWND,
@@ -180,6 +200,30 @@ impl Gfx {
         radius_dip: f32,
         ss: u32,
         backdrop_dip: Option<(f32, f32, f32, f32)>,
+    ) -> Result<Self> {
+        Self::new_scaled_with_backdrop_mode(
+            hwnd,
+            w_px,
+            h_px,
+            dpi,
+            radius_dip,
+            ss,
+            backdrop_dip,
+            BackdropMode::Adaptive,
+        )
+    }
+
+    /// `backdrop_dip = None`：先不显示背板（等调用方 `set_backdrop_dip` 给出矩形）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_scaled_with_backdrop_mode(
+        hwnd: HWND,
+        w_px: u32,
+        h_px: u32,
+        dpi: f32,
+        radius_dip: f32,
+        ss: u32,
+        backdrop_dip: Option<(f32, f32, f32, f32)>,
+        mode: BackdropMode,
     ) -> Result<Self> {
         let ss = ss.max(1).min(4);
         let (sw, sh) = (w_px * ss, h_px * ss);
@@ -253,8 +297,18 @@ impl Gfx {
             let target_image: ID2D1Image = target.cast()?;
             d2d.SetTarget(Some(&target_image));
 
-            let comp = WucRoot::new(hwnd, &swap, &dxgi_dev, w_px, h_px, dpi, radius_dip, backdrop_dip)
-                .inspect_err(|e| crate::mlog!("WUC 合成根创建失败: {e:?}"))?;
+            let comp = WucRoot::new(
+                hwnd,
+                &swap,
+                &dxgi_dev,
+                w_px,
+                h_px,
+                dpi,
+                radius_dip,
+                backdrop_dip,
+                mode,
+            )
+            .inspect_err(|e| crate::mlog!("WUC 合成根创建失败: {e:?}"))?;
 
             let brush = d2d.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, None)?;
             let first_layer = d2d.CreateLayer(None)?;
@@ -365,7 +419,13 @@ impl Gfx {
         }
     }
 
+    /// 本窗口的背板模式（建窗时定死；σ 重建沿用同一模式，见 `WucRoot::mode`）。
+    pub fn backdrop_mode(&self) -> BackdropMode {
+        self.comp.mode()
+    }
+
     /// 玻璃模糊 σ（DIP）变了（外观页滑条 / 面板起雾动画）：合成器侧重造 effect brush。
+    /// 只换 σ 不换模式 —— Adaptive 窗口重建后仍是 Adaptive。
     pub fn set_backdrop_sigma(&self, sigma_dip: f32) {
         if let Err(e) = self.comp.set_sigma_dip(sigma_dip) {
             crate::mlog!("set_backdrop_sigma 失败: {e:?}");

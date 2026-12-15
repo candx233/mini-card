@@ -1,4 +1,10 @@
-//! 颜色：CSS `oklch()` → sRGB，以及卡片调色板（fg / 白纱 / 描边 / 拖拽影 / 条）。
+//! 颜色：CSS `oklch()` → sRGB，以及卡片调色板（fg / 墨纱 / 描边 / 拖拽影 / 条）。
+//!
+//! 0.1.7 D2 起产品路径只有一套调色板：**白墨 + 深色墨纱**（配 WUC 自适应背板）。
+//! 背板最坏亮度是纯白 underlay 经 GammaTransfer(A=0.42) 后的 Y≈0.147
+//! （`minicard_shell::composition::ADAPTIVE_WORST_BG_Y`，D0 台架实测），
+//! 本模块单测按这个最坏底逐 token 验对比度；`with_theme(false)` 仅剩探针
+//! `--theme-light` 与旧测试在用（产品不再调用，见 D3）。
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
@@ -31,9 +37,35 @@ pub fn oklch(l: f32, c: f32, h_deg: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: enc(lin[0]), g: enc(lin[1]), b: enc(lin[2]), a }
 }
 
+/// WCAG 相对亮度：输入 sRGB 0..1（RGB 顺序），输出 0..1。
+pub fn relative_luminance(rgb: [f32; 3]) -> f32 {
+    let lin = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+/// 两个相对亮度的 WCAG 对比度（1..21）。
+pub fn contrast_ratio(y_a: f32, y_b: f32) -> f32 {
+    let (hi, lo) = if y_a >= y_b { (y_a, y_b) } else { (y_b, y_a) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn color_luminance(c: D2D1_COLOR_F) -> f32 {
+    relative_luminance([c.r, c.g, c.b])
+}
+
 pub struct Palette {
     pub debug_alpha: bool,
     pub fg: D2D1_COLOR_F,
+    /// 墨纱：纯黑低透明度（`glass_alpha` 映射），只压暗背板、绝不抬亮背景。
+    /// 旧版是白色纱（fg 低 alpha），自适应背板下会破坏 A=0.42 的亮度上界，
+    /// 故 D2 起纱色与墨色解耦、恒为黑。
     pub veil: D2D1_COLOR_F,
     pub border: D2D1_COLOR_F,
     /// Dock 拖拽图标的落地阴影色（2026-11-13 起文字不再用阴影，这里只剩这一处）
@@ -44,6 +76,11 @@ pub struct Palette {
     pub muted: D2D1_COLOR_F,
     /// `--warn`：告警（磁盘超阈值、天气异常）
     pub warn: D2D1_COLOR_F,
+    /// 危险/告警图形色（鲑红）：E 段 Dock 低电量/静音格用。对典型暗底
+    /// 对比度 ≥7（数值/百分比仍由 `fg` 承担可读性）；对最坏亮底（Y=0.147）
+    /// 约 2.2，只能作图形级提示 —— 这是饱和红色相对亮度的物理上限，
+    /// 不靠把红色洗成近白来换数字（D2 验收口径，见单测）。
+    pub danger: D2D1_COLOR_F,
     /// 进度条底轨的「淡」档（磁盘卡用 12%，性能卡用 25%）
     pub track12: D2D1_COLOR_F,
     /// 徽标底色 / 描边（CSS `color-mix(fg 7%/24%)`）
@@ -71,20 +108,29 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// glass: 0..100（config 的 glass_alpha）→ 白纱 alpha 0..0.30；blur 走固定 token。
+    /// glass: 0..100（config 的 glass_alpha）→ 墨纱 alpha 0..0.30（黑纱）；
+    /// blur 走固定 token。次级 token（muted/warn/fill）在最坏亮底
+    /// （Y≈0.147、纱 α=0）下于单测里逐个验过，取值见下方各行注释。
     pub fn new(glass: f32, debug_alpha: bool) -> Self {
         let fg = oklch(0.966, 0.005, 258.3, 1.0);
         let veil_a = (glass.clamp(0.0, 100.0) / 100.0 * 0.30).clamp(0.0, 0.30);
         Self {
             debug_alpha,
             fg,
-            veil: D2D1_COLOR_F { a: veil_a, ..fg },
+            // 墨纱恒黑：叠在自适应背板上只会再降亮度，不破坏上界；
+            // 旧版白纱（fg 的低 alpha 版）已废弃。
+            veil: D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: veil_a },
             border: oklch(1.0, 0.0, 0.0, 0.10),
             shadow: D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 },
             track: D2D1_COLOR_F { a: 0.25, ..fg },
-            fill: D2D1_COLOR_F { a: 0.90, ..fg },
-            muted: oklch(0.85, 0.02, 261.1, 1.0),
-            warn: oklch(0.740, 0.155, 60.0, 1.0),
+            // 0.95 而非 0.90：半透明填充合成到最坏底上仍能 ≥4.5:1（单测钉住）
+            fill: D2D1_COLOR_F { a: 0.95, ..fg },
+            // 0.85 → 0.92：最坏底纱 α=0 时 CR≈4.2，默认纱（玻璃 30 → α0.09）后 ≈4.9
+            muted: oklch(0.92, 0.02, 261.1, 1.0),
+            // 0.740/0.155 → 0.83/0.14：最坏底 CR≈3.0（图形/状态级），
+            // 暗底上仍是醒目的橙（CR≈11.6 对黑）
+            warn: oklch(0.83, 0.14, 60.0, 1.0),
+            danger: oklch(0.75, 0.16, 24.0, 1.0),
             track12: D2D1_COLOR_F { a: 0.12, ..fg },
             badge_bg: D2D1_COLOR_F { a: 0.07, ..fg },
             fg55: D2D1_COLOR_F { a: 0.55, ..fg },
@@ -129,30 +175,41 @@ impl Palette {
     }
 
     /// 按 config 的强调色覆盖 `--accent` / `--on-accent`（口径同 `card.html:paintOnAccent()`）：
-    /// 只有「近白强调色」或浅色主题才把压在强调色上的字翻成深色，粉/蓝/绿一律白字。
-    pub fn with_accent(mut self, rgb: [u8; 3], dark_theme: bool) -> Self {
+    /// 只有「近白强调色」才把压在强调色上的字翻成深色，粉/蓝/绿一律白字。
+    ///
+    /// D2 起没有浅色主题分支（`dark_theme` 参数已删）：产品调色板恒深色。
+    /// `accent_mix`（accent 66% + fg 34%，日历节日标签用）在混合后按最坏亮底
+    /// 提亮到图形级对比度 ≥3.0 —— 深色系 accent（如藏青、暗红）的原混合在
+    /// 纯白 underlay 压暗后的背板上几乎看不见，往 fg 方向步进混合直到达标，
+    /// 步进上限 60%（再往上色相就认不出了，宁可留图形级例外）。
+    pub fn with_accent(mut self, rgb: [u8; 3]) -> Self {
         self.accent = srgb8(rgb[0], rgb[1], rgb[2]);
-        self.accent_mix = D2D1_COLOR_F {
+        let base = D2D1_COLOR_F {
             r: self.accent.r * 0.66 + self.fg.r * 0.34,
             g: self.accent.g * 0.66 + self.fg.g * 0.34,
             b: self.accent.b * 0.66 + self.fg.b * 0.34,
             a: 1.0,
         };
-        // sRGB → 线性 → 相对亮度（WCAG 口径）
-        let lin: Vec<f32> = rgb
-            .iter()
-            .map(|&c| {
-                let v = c as f32 / 255.0;
-                if v <= 0.04045 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            })
-            .collect();
-        let lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
-        let dark_ink = lum > 0.72 || !dark_theme;
-        self.on_accent = if dark_ink {
+        let worst_y = minicard_shell::composition::ADAPTIVE_WORST_BG_Y;
+        let need_y = 3.0 * (worst_y + 0.05) - 0.05;
+        let mut t = 0.0f32;
+        let mut mix = base;
+        while color_luminance(mix) < need_y && t < 0.60 {
+            t = (t + 0.05).min(0.60);
+            mix = D2D1_COLOR_F {
+                r: base.r + (self.fg.r - base.r) * t,
+                g: base.g + (self.fg.g - base.g) * t,
+                b: base.b + (self.fg.b - base.b) * t,
+                a: 1.0,
+            };
+        }
+        self.accent_mix = mix;
+        let lum = relative_luminance([
+            rgb[0] as f32 / 255.0,
+            rgb[1] as f32 / 255.0,
+            rgb[2] as f32 / 255.0,
+        ]);
+        self.on_accent = if lum > 0.72 {
             oklch(0.22, 0.02, 258.0, 1.0)
         } else {
             oklch(0.985, 0.0, 0.0, 1.0)
@@ -192,9 +249,68 @@ mod tests {
 
     #[test]
     fn accent_mix_follows_accent() {
-        let p = Palette::new(30.0, false).with_accent([255, 0, 0], true);
+        let p = Palette::new(30.0, false).with_accent([255, 0, 0]);
         assert!(p.accent_mix.r > p.accent_mix.b);
         assert!(p.accent_mix.r < 1.0);
+    }
+
+    /// 最坏亮底（纯白 underlay 经 A=0.42 曲线后 sRGB 107、Y≈0.147，纱 α=0）
+    /// 之上的逐 token 对比度。半透明 token 先按 source-over 合成到该底上再算。
+    /// 目标口径（`docs/luminance-adaptive-plan.md` §4.2 / D2）：
+    /// fg/fill ≥4.5（正文级），muted ≥4.2（纱一旦 ≥0.09 即 ≥4.5），
+    /// warn/accent_mix/danger ≥图形级（饱和色在中灰底上的物理上限，典型暗底另验）。
+    #[test]
+    fn 最坏亮底逐token对比度达标() {
+        let worst_y = minicard_shell::composition::ADAPTIVE_WORST_BG_Y;
+        let worst_srgb = [0.42f32, 0.42, 0.42]; // 107/255
+        assert!(
+            (worst_y - relative_luminance(worst_srgb)).abs() < 0.01,
+            "常量与 107 灰的亮度应对上"
+        );
+        // 半透明色合成到最坏底（sRGB 空间 source-over，与 D2D 8bit 面同口径）
+        let over = |c: D2D1_COLOR_F, bg: [f32; 3]| -> f32 {
+            let rgb = [
+                c.r * c.a + bg[0] * (1.0 - c.a),
+                c.g * c.a + bg[1] * (1.0 - c.a),
+                c.b * c.a + bg[2] * (1.0 - c.a),
+            ];
+            relative_luminance(rgb)
+        };
+        let vs = |y: f32| contrast_ratio(y, worst_y);
+        let p = Palette::new(0.0, false);
+        assert!(vs(color_luminance(p.fg)) >= 4.5, "fg {} ", vs(color_luminance(p.fg)));
+        assert!(vs(over(p.fill, worst_srgb)) >= 4.5, "fill {}", vs(over(p.fill, worst_srgb)));
+        assert!(vs(color_luminance(p.muted)) >= 4.2, "muted {}", vs(color_luminance(p.muted)));
+        // 默认纱（玻璃 30 → 黑纱 α=0.09）压在最坏底上后，muted 应达正文级
+        let veiled_bg = [
+            worst_srgb[0] * (1.0 - 0.09),
+            worst_srgb[1] * (1.0 - 0.09),
+            worst_srgb[2] * (1.0 - 0.09),
+        ];
+        assert!(
+            contrast_ratio(color_luminance(p.muted), relative_luminance(veiled_bg)) >= 4.5,
+            "默认纱下 muted 应 ≥4.5"
+        );
+        assert!(vs(color_luminance(p.warn)) >= 2.9, "warn {}", vs(color_luminance(p.warn)));
+        // danger 在典型暗底（黑）上是正文级告警；见字段注释的口径
+        assert!(contrast_ratio(color_luminance(p.danger), 0.0) >= 7.0, "danger 对黑");
+        // accent_mix：默认蓝与暗红两种 accent 都被提到图形线以上
+        for acc in [[76, 154, 255], [180, 40, 40], [241, 151, 194]] {
+            let pa = Palette::new(0.0, false).with_accent(acc);
+            assert!(
+                vs(color_luminance(pa.accent_mix)) >= 2.9,
+                "accent {acc:?} 的 accent_mix CR={}",
+                vs(color_luminance(pa.accent_mix))
+            );
+        }
+    }
+
+    #[test]
+    fn veil_恒黑且只加深() {
+        let p = Palette::new(30.0, false);
+        assert_eq!((p.veil.r, p.veil.g, p.veil.b), (0.0, 0.0, 0.0), "墨纱必须纯黑");
+        assert!(p.veil.a > 0.08 && p.veil.a < 0.10, "玻璃30 → α0.09，实际 {}", p.veil.a);
+        assert_eq!(Palette::new(0.0, false).veil.a, 0.0);
     }
 }
 

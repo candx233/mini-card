@@ -68,8 +68,8 @@ pub fn probe(host: &dyn Host, timeout: Duration) -> String {
         .main_state()
         .map(|s| {
             format!(
-                "cards_on_desk={} accent={:?} theme_dark={} dock={} gap={} city={}",
-                s.cards_on_desk, s.accent, s.theme_dark, s.dock_enabled, s.gap, s.city
+                "cards_on_desk={} accent={:?} dock={} gap={} city={}",
+                s.cards_on_desk, s.accent, s.dock_enabled, s.gap, s.city
             )
         })
         .unwrap_or_else(|| "state=none".into());
