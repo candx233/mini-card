@@ -190,7 +190,7 @@ pub struct NotifyDraw<'a> {
     pub bell_badge_k: f32,
     /// 指针是否在铃铛上（hover 提亮）
     pub bell_hover: bool,
-    /// 通知面板是否由这枚铃铛打开（强调色描边）
+    /// 通知面板是否由这枚铃铛打开（底/框加深一档）
     pub bell_active: bool,
     /// 到达提醒；`None` = 当前没在提醒
     pub ticker: Option<Ticker<'a>>,
@@ -600,7 +600,35 @@ fn count_badge(
     Ok(())
 }
 
-/// 右端常驻铃铛：36×36 圆角面 + 线性铃铛图标（Lucide 路径）+ 未读角标。
+/// 铃铛按钮三层配色：底（圆角面）、1px 描边、铃铛字形（含未读数角标另算）。
+#[derive(Clone, Copy, Debug)]
+pub struct BellStyle {
+    pub bg: D2D1_COLOR_F,
+    pub ring: D2D1_COLOR_F,
+    pub ink: D2D1_COLOR_F,
+}
+
+/// 铃铛按钮的配色：字形用卡片正文色、框用次级灰字色，不用强调色。
+///
+/// 字形 = `fg`（卡片纯白正文字，白字模式即近纯白、深字模式同步翻深墨，与卡片文字同色）；
+/// 框 = `muted`（灰一点的次级文字色）描边；底 = `fg` 淡染。
+/// hover / 面板打开只加深底（16%→22%→30%）与框（45%→65%→85%），字形不变。
+pub fn bell_style(pal: &Palette, active: bool, hover: bool) -> BellStyle {
+    let (face_a, ring_a) = if active {
+        (0.30, 0.85)
+    } else if hover {
+        (0.22, 0.65)
+    } else {
+        (0.16, 0.45)
+    };
+    BellStyle {
+        bg: with_alpha(pal.fg, face_a),
+        ring: with_alpha(pal.muted, ring_a),
+        ink: pal.fg,
+    }
+}
+
+/// 右端常驻铃铛：36×36 圆角面 + 1px 描边 + 线性铃铛图标（Lucide 路径）+ 未读角标。
 fn paint_bell(
     g: &Gfx,
     te: &TextEngine,
@@ -627,22 +655,15 @@ fn paint_bell(
     let k = nd.bell_k.clamp(0.6, 1.35);
     let scaled = (k - 1.0).abs() > 0.001;
     let wobble = nd.bell_rot.abs() > 0.01;
-    let bg = if nd.bell_active {
-        with_alpha(pal.accent, 0.16)
-    } else if nd.bell_hover {
-        with_alpha(pal.fg, 0.13)
-    } else {
-        pal.badge_bg
-    };
+    let style = bell_style(pal, nd.bell_active, nd.bell_hover);
     if scaled {
         g.set_anim_transform((cx, cy), k, 0.0, (0.0, 0.0));
     }
-    set_color(g, bg)?;
+    set_color(g, style.bg)?;
     fill_round(g, face_r, 12.0)?;
-    if nd.bell_active {
-        set_color(g, with_alpha(pal.accent, 0.45))?;
-        stroke_round(g, face_r, 12.0, 1.0)?;
-    }
+    // 那一圈框：静止/hover/打开都画 1px 描边（次级灰字色）。
+    set_color(g, style.ring)?;
+    stroke_round(g, face_r, 12.0, 1.0)?;
     if scaled {
         g.reset_transform();
     }
@@ -652,14 +673,7 @@ fn paint_bell(
     let s = 19.0 / 24.0;
     let ox = cx - 12.0 * s;
     let oy = cy - 12.0 * s;
-    let ink = if nd.bell_active {
-        pal.accent
-    } else if nd.bell_hover {
-        pal.fg
-    } else {
-        with_alpha(pal.fg, 0.88)
-    };
-    set_color(g, ink)?;
+    set_color(g, style.ink)?;
     let body = Path::polyline(&[(5.0, 17.0), (7.0, 16.0), (7.0, 10.0)])
         .arc(12.0, 10.0, 5.0, 180.0, 180.0)
         .line_to(17.0, 16.0)
@@ -1701,5 +1715,42 @@ mod tests {
         let quarter = bell_ring_deg(BELL_RING_S * 0.25).abs();
         let three_quarter = bell_ring_deg(BELL_RING_S * 0.75).abs();
         assert!(three_quarter < quarter * 0.35, "{three_quarter} 应远小于 {quarter}");
+    }
+
+    /// 铃铛配色跟随卡片文字：字形 = 正文色 `fg`（白字模式近纯白）、框 = 次级灰字色
+    /// `muted`、底 = `fg` 淡染；强调色（粉）一律不用。hover / 打开只加深底与框的 α。
+    #[test]
+    fn 铃铛配色跟随卡片文字色不用强调色() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        for (glass_dark, dark_text) in [(false, false), (false, true), (true, false), (true, true)] {
+            let p = Palette::new(30.0, false)
+                .with_dark_text(dark_text)
+                .with_accent([241, 151, 194])
+                .with_glass_dark(glass_dark);
+            let rest = bell_style(&p, false, false);
+            let hover = bell_style(&p, false, true);
+            let active = bell_style(&p, true, false);
+            // 三层都不沾强调色：字形与底 = fg（白字模式即纯白正文字色）、框 = muted 灰字色。
+            for s in [rest, hover, active] {
+                for c in [s.bg, s.ring, s.ink] {
+                    assert!(
+                        !(near(c.r, 241.0 / 255.0) && near(c.g, 151.0 / 255.0) && near(c.b, 194.0 / 255.0)),
+                        "铃铛不该再用粉色强调色"
+                    );
+                }
+                assert!(near(s.ink.r, p.fg.r) && near(s.ink.g, p.fg.g) && near(s.ink.b, p.fg.b));
+                assert!(near(s.ring.r, p.muted.r) && near(s.ring.g, p.muted.g) && near(s.ring.b, p.muted.b));
+                assert!(near(s.bg.r, p.fg.r) && near(s.bg.g, p.fg.g) && near(s.bg.b, p.fg.b));
+            }
+            assert!(near(rest.bg.a, 0.16), "静止底 α 应为 0.16，实际 {}", rest.bg.a);
+            assert!(near(rest.ring.a, 0.45), "静止圈 α 应为 0.45，实际 {}", rest.ring.a);
+            assert!(near(rest.ink.a, 1.0), "字形用实色正文色");
+            // 悬停 / 打开只加深底（22%→30%）与框（65%→85%），字形不变。
+            assert!(near(hover.bg.a, 0.22) && near(hover.ring.a, 0.65));
+            assert!(near(active.bg.a, 0.30) && near(active.ring.a, 0.85));
+            assert!(rest.bg.a < hover.bg.a && hover.bg.a < active.bg.a);
+            assert!(rest.ring.a < hover.ring.a && hover.ring.a < active.ring.a);
+            assert!(near(active.ink.r, rest.ink.r) && near(active.ink.a, 1.0));
+        }
     }
 }
