@@ -11,8 +11,9 @@ use windows_numerics::Matrix3x2;
 
 use crate::composition::WucRoot;
 
-/// 背板模式门面别名：产品建窗默认 `Darken`（深玻璃）；浅玻璃按文字深浅走 `Frost`（深字）
-/// 或 `Lift`（白字），由调用方经 `*_mode` 入口显式传；探针要对照普通链时传 `Standard`。
+/// 背板模式门面别名：产品建窗默认 `Darken`（深玻璃）；浅玻璃一律 `Lift`
+/// （材质只跟玻璃深浅走，文字颜色不参与），由调用方经 `*_mode` 入口显式传；
+/// 探针要对照普通链时传 `Standard`。
 pub use crate::composition::BackdropMode;
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;

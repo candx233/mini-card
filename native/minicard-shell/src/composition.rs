@@ -12,10 +12,10 @@
 //!   * **没有 DispatcherQueue 时 `Compositor::new` 直接 E_ACCESSDENIED** → 本模块每线程先建 DQ。
 //!
 //! 0.1.7 D 段加了背板色调节点：模糊后链尾挂一条有界色调曲线。
-//! 深玻璃 `Darken`：`C_out = 0.42·C^1.1` 压顶（D0 冻结），保白字；浅玻璃分两档：
-//! 白字沿用 `Lift`（`0.34·C+0.62`，158–245），深字走 `Frost`（修订六，dock 霜白基线：
-//! 低斜率 + 分通道偏移，把背板收进 dock 实测的霜白带内）。Gamma 建链
-//! 失败 → ColorMatrix（5×4「行=输入通道」lay2 版）→ 普通模糊链，三级回落不黑窗。
+//! 深玻璃 `Darken`：`C_out = 0.42·C^1.1` 压顶（D0 冻结），保白字；浅玻璃（白纱）
+//! 统一 `Lift`：`C_out = 0.12·C + 分通道偏移`（修订八）——材质只跟玻璃深浅走，
+//! 文字颜色不再参与选曲线。Gamma 建链失败 → ColorMatrix（5×4「行=输入通道」lay2 版）
+//! → 普通模糊链，三级回落不黑窗。
 //!
 //! Win2D 之外没有现成的 effect description，这里手写了一个只描述 `CLSID_D2D1GaussianBlur`
 //! 的最小 COM 对象（`IGraphicsEffect` + `IGraphicsEffectSource` + 私有 `IGraphicsEffectD2D1Interop`）。
@@ -216,7 +216,7 @@ fn put_prop(pv: Result<IPropertyValue>, value: *mut *mut c_void) -> HRESULT {
     }
 }
 
-/// 背板效果链档位：产品窗口按玻璃深浅 + 文字深浅选 `Darken`/`Lift`/`Frost`
+/// 背板效果链档位：产品窗口按玻璃深浅选 `Darken`/`Lift`
 /// （可热切换，见 `WucRoot::set_mode`），`Standard` 只供探针/对照显式使用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackdropMode {
@@ -224,12 +224,9 @@ pub enum BackdropMode {
     Standard,
     /// 深玻璃：模糊后限亮曲线 `0.42·C^1.1` 压顶（背板 ≤107），保白字。
     Darken,
-    /// 浅玻璃 + 白字：模糊后上提曲线 `0.34·C+0.62`（背板 158–245）。
+    /// 浅玻璃（白纱）统一档：模糊后上提 `0.12·C + 分通道偏移`（背板约 177–213）。
+    /// 修订八起文字深浅不再选曲线：同一玻璃档必须是同一种材质。
     Lift,
-    /// 浅玻璃 + 深字（0.1.7 修订六）：dock 霜白基线。`C_out = 0.05·C + 分通道偏移`
-    /// （R 208.3 / G 213.45 / B 222.05，8bit 口径），背板约 208–235；dock 在典型亮底
-    /// 下的实测中位 (217,223,233) 原样保留，卡片/通知面板/菜单从偏灰拉到同一霜白带。
-    Frost,
 }
 
 impl BackdropMode {
@@ -238,7 +235,6 @@ impl BackdropMode {
             BackdropMode::Standard => "standard",
             BackdropMode::Darken => "darken",
             BackdropMode::Lift => "lift",
-            BackdropMode::Frost => "frost",
         }
     }
 }
@@ -252,38 +248,24 @@ pub const ADAPTIVE_EXPONENT: f32 = 1.1;
 /// 白字 token 对比度验收的统一最坏底（`docs/bench-d0-report.md` §3）。
 pub const ADAPTIVE_WORST_BG_Y: f32 = 0.147;
 
-/// 上提（Lift）曲线：`C_out = 0.34·C + 0.62`（sRGB 编码域）。
-/// 黑 underlay 地板 158（Y≈0.342）、白 underlay 天花板 245，保深墨字 ≥5.4:1，
-/// 且背板整体在浅色区间 —— 「白色感」的来源（限亮曲线最高才 107，必然偏灰）。
-/// 修订五（2026-12-16，用户再报「浅档偏灰」）：旧 `0.20·C+0.58` 把全域压进
-/// 148–199 的窄带——天花板 199 让亮壁纸也显灰，斜率 0.20 又把壁纸颜色/纹理
-/// 洗掉八成，整块卡面只剩一坨均匀灰。改 0.34/0.62 后中调明显提亮、保留的
-/// 壁纸变化近翻倍（87 级），地板 Y 反而略升（0.296→0.342），深字对比度不降。
-/// 「只能这样」不成立的另一半：下限由纯黑 underlay 决定（深字 ≥4.5 需要
-/// Y≳0.26），所以再白就得继续抬 offset、压斜率换平整——那是旋钮不是墙。
-pub const LIFT_AMPLITUDE: f32 = 0.34;
-pub const LIFT_OFFSET: f32 = 0.62;
-/// 最坏底（纯黑 underlay、纱 α=0）经上提曲线后的 WCAG 相对亮度 Y≈0.342。
-pub const LIFT_MIN_BG_Y: f32 = 0.342;
-
-/// 霜白（Frost，浅玻璃 + 深字）曲线：`C_out = FROST_AMPLITUDE·C + FROST_OFFSETS_8[通道]/255`
+/// 浅玻璃统一曲线（修订八）：`C_out = LIFT_AMPLITUDE·C + LIFT_OFFSETS_8[通道]/255`
 /// （sRGB 编码域；GammaTransfer / ColorMatrix 兜底同一套参数）。
 ///
-/// 修订六（2026-12-16，用户实报「dock 和卡片颜色不一样，包括打开的通知卡；以 dock 为基线」）：
-/// 实测旧 `Lift` 下三处背板——dock 中位 (217,223,233)（底部亮壁纸 raw≈174/191/219）、
-/// 卡片中位 (188,191,198)（顶部暗壁纸 raw≈89/97/118）、打开的通知面板 (184,187,199)
-/// （还在 Lift 之上叠了 12% 黑 scrim）——确实不同。根因是同一斜率的 Lift 仍把 87 级的
-/// 壁纸明暗差原样带到玻璃上，而 dock 恰好压在亮的底部。霜白把斜率降到 0.05 并把
-/// 三个通道的偏移按 dock 基线锚定：raw(174,191,219) → (217,223,233)（dock 中位不变），
-/// 卡片中位 → ≈(212.8,218.3,228.0)（离 dock 只差 ≈4–5 级），通知面板（去掉深字不该有的
-/// 黑 scrim）→ ≈(215.7,221.7,232.3)，三处肉眼同一块冷白磨砂玻璃，只剩很轻的壁纸冷暖/明暗。
-/// 对深字只赚不赔：最坏底亮度从 Lift 的 Y≈0.342 升到 ≈0.6655，深墨正文对比度 ≈11.2:1
-/// （次级文字 muted ≈7.7:1）。
-pub const FROST_AMPLITUDE: f32 = 0.05;
-/// 分通道偏移（8bit 口径；除 255 得归一化值）。R/G/B 不同是为了保住 dock 实测的冷蓝白。
-pub const FROST_OFFSETS_8: [f32; 3] = [208.3, 213.45, 222.05];
-/// 霜白最暗底（纯黑 underlay、纱 α=0）RGB≈(208,213,222) 的 WCAG 相对亮度。
-pub const FROST_MIN_BG_Y: f32 = 0.6655;
+/// 材质只由玻璃深浅决定，文字颜色只换墨色。修订六/七为了让 dock、卡片、通知面板
+/// 看起来一致，曾把「浅玻璃 + 深字」单独收进霜白 `Frost`（斜率 0.05、偏移 ≈210–222）；
+/// 代价是背板 95% 的壁纸变化被抹平（用户实报「几乎就不透了」），而且切文字颜色时
+/// 浅色底整块换色（用户实报「浅色白字和浅色黑字的浅色底颜色不一样」）。
+///
+/// 本曲线取折中：斜率 0.12 既是透感，也是 dock 与卡片之间的差
+/// （本机壁纸 dock raw≈174/191/219、卡片 raw≈89/97/118，差 ≈100 级 → 背板差 ≈12）。
+/// 偏移按冷白调（B>G>R）锚定：最暗底（纯黑 underlay、纱 α=0）≈(177,180,182)，
+/// 深墨正文对比度 ≈7.9:1、次级 muted ≈5.4:1；纯白 underlay 天花板 ≈(208,210,213)。
+/// 「完全一致」和「透」不可兼得：斜率 0 才完全一致，斜率越大越透。
+pub const LIFT_AMPLITUDE: f32 = 0.12;
+/// 分通道偏移（8bit 口径；除 255 得归一化值）。R/G/B 不同是为了保住冷蓝白。
+pub const LIFT_OFFSETS_8: [f32; 3] = [177.2, 179.8, 182.3];
+/// 最暗底（纯黑 underlay、纱 α=0）RGB≈(177,180,182) 的 WCAG 相对亮度 Y≈0.4532。
+pub const LIFT_MIN_BG_Y: f32 = 0.4532;
 
 #[derive(Clone, Copy)]
 struct Tone {
@@ -295,19 +277,14 @@ struct Tone {
 /// 各背板模式的逐通道曲线参数（唯一来源：GammaTransfer 与 ColorMatrix 兜底都从这里取）。
 fn tone(mode: BackdropMode) -> Tone {
     match mode {
-        BackdropMode::Frost => Tone {
-            amp: [FROST_AMPLITUDE; 3],
-            exp: 1.0,
-            off: [
-                FROST_OFFSETS_8[0] / 255.0,
-                FROST_OFFSETS_8[1] / 255.0,
-                FROST_OFFSETS_8[2] / 255.0,
-            ],
-        },
         BackdropMode::Lift => Tone {
             amp: [LIFT_AMPLITUDE; 3],
             exp: 1.0,
-            off: [LIFT_OFFSET; 3],
+            off: [
+                LIFT_OFFSETS_8[0] / 255.0,
+                LIFT_OFFSETS_8[1] / 255.0,
+                LIFT_OFFSETS_8[2] / 255.0,
+            ],
         },
         _ => Tone {
             amp: [ADAPTIVE_AMPLITUDE; 3],
@@ -645,7 +622,7 @@ fn build_factory(
         if mode == BackdropMode::Standard {
             return compositor.CreateEffectFactory(&blur_eff);
         }
-        // 自适应第一级：GammaTransfer（参数统一来自 `tone`；Frost 为逐通道不同的
+        // 自适应第一级：GammaTransfer（参数统一来自 `tone`；Lift 为逐通道不同的
         // amp/off，Darken/Lift 三通道相同；alpha 恒等，ClampOutput=TRUE）
         let t = tone(mode);
         let gamma_top: Result<IGraphicsEffect> = (|| {
@@ -1114,27 +1091,15 @@ mod tests {
         assert!(black[0] == 0.0 && black[1] == 0.0 && black[2] == 0.0 && black[3] == 1.0);
     }
 
+    /// 浅色兜底矩阵必须逐通道带各自的偏移（R/G/B 不同），alpha 恒等；
+    /// 否则 GammaTransfer 被拒回落 ColorMatrix 时会悄悄丢掉冷白偏色。
     #[test]
-    fn color_matrix_lift_黑地板o且白到a加o() {
+    fn color_matrix_lift_逐通道偏移与锚点() {
         let m = tone_color_matrix(BackdropMode::Lift);
-        let (a, o) = (LIFT_AMPLITUDE, LIFT_OFFSET);
-        let black = apply_cm(&m, [0.0, 0.0, 0.0, 1.0]);
-        assert!((black[0] - o).abs() < 1e-6 && (black[1] - o).abs() < 1e-6 && black[3] == 1.0);
-        let white = apply_cm(&m, [1.0, 1.0, 1.0, 1.0]);
-        assert!((white[0] - (a + o)).abs() < 1e-6 && (white[3] - 1.0).abs() < 1e-6, "{white:?}");
-        let red = apply_cm(&m, [1.0, 0.0, 0.0, 1.0]);
-        assert!((red[0] - (a + o)).abs() < 1e-6 && (red[1] - o).abs() < 1e-6, "{red:?}");
-    }
-
-    /// 霜白兜底矩阵必须逐通道带各自的偏移（R/G/B 不同），alpha 恒等；
-    /// 否则 GammaTransfer 被拒回落 ColorMatrix 时会悄悄丢掉 dock 的冷白偏色。
-    #[test]
-    fn color_matrix_frost_逐通道偏移与锚点() {
-        let m = tone_color_matrix(BackdropMode::Frost);
         let o = [
-            FROST_OFFSETS_8[0] / 255.0,
-            FROST_OFFSETS_8[1] / 255.0,
-            FROST_OFFSETS_8[2] / 255.0,
+            LIFT_OFFSETS_8[0] / 255.0,
+            LIFT_OFFSETS_8[1] / 255.0,
+            LIFT_OFFSETS_8[2] / 255.0,
         ];
         let black = apply_cm(&m, [0.0, 0.0, 0.0, 1.0]);
         for c in 0..3 {
@@ -1144,14 +1109,14 @@ mod tests {
         let white = apply_cm(&m, [1.0, 1.0, 1.0, 1.0]);
         for c in 0..3 {
             assert!(
-                (white[c] - (FROST_AMPLITUDE + o[c])).abs() < 1e-6,
+                (white[c] - (LIFT_AMPLITUDE + o[c])).abs() < 1e-6,
                 "白底通道 {c}: {white:?}"
             );
         }
         assert_eq!(white[3], 1.0);
         let red = apply_cm(&m, [1.0, 0.0, 0.0, 1.0]);
-        assert!((red[0] - (FROST_AMPLITUDE + o[0])).abs() < 1e-6 && (red[1] - o[1]).abs() < 1e-6);
-        assert!(o[2] > o[1] && o[1] > o[0], "霜白偏移应为冷蓝白（B>G>R）");
+        assert!((red[0] - (LIFT_AMPLITUDE + o[0])).abs() < 1e-6 && (red[1] - o[1]).abs() < 1e-6);
+        assert!(o[2] > o[1] && o[1] > o[0], "浅色偏移应为冷白（B>G>R）");
     }
 
     #[test]
@@ -1161,43 +1126,40 @@ mod tests {
         assert_eq!(ADAPTIVE_AMPLITUDE, 0.42);
         assert_eq!(ADAPTIVE_EXPONENT, 1.1);
         assert!((ADAPTIVE_WORST_BG_Y - 0.147).abs() < 0.002);
-        // 修订五（2026-12-16）：0.20/0.58 的 148–199 窄带被用户实测报灰，
-        // 改 0.34/0.62（158–245）。钉住新值防「顺手改回窄带」无声发生。
-        assert_eq!(LIFT_AMPLITUDE, 0.34);
-        assert_eq!(LIFT_OFFSET, 0.62);
-        assert!((LIFT_MIN_BG_Y - 0.342).abs() < 0.002);
+        // 修订八（2026-12-16）：浅玻璃统一成一条折中曲线（斜率 0.12 + 分通道偏移），
+        // 材质不再跟文字颜色走。钉住常量防「顺手调亮/调灰」让两个文字档再次分家。
+        assert_eq!(LIFT_AMPLITUDE, 0.12);
+        assert_eq!(LIFT_OFFSETS_8, [177.2, 179.8, 182.3]);
+        assert!((LIFT_MIN_BG_Y - 0.4532).abs() < 0.002);
     }
 
-    /// 修订六：Frost 锚定用户实测的 dock 中位色 (217,223,233)（背后 raw≈174/191/219）。
-    /// 钉死斜率与三通道偏移，防止日后「顺手调亮/调灰」让卡片与 dock 再次分家。
+    /// 修订八：浅玻璃只有一条曲线。除了常量，还钉住用户可见的两个量：
+    /// dock 与卡片的中位差（不能回到 0.34 的 30+ 级），和最亮处（不能又变成霜白）。
     #[test]
-    fn frost_锚定dock霜白基线且冻结() {
-        assert_eq!(FROST_AMPLITUDE, 0.05);
-        assert_eq!(FROST_OFFSETS_8, [208.3, 213.45, 222.05]);
-        let anchor_raw = [174.0f32, 191.0, 219.0];
-        let want = [217.0f32, 223.0, 233.0];
+    fn light_统一曲线锚点与地板() {
+        let out = |raw: [f32; 3]| {
+            [
+                LIFT_AMPLITUDE * raw[0] + LIFT_OFFSETS_8[0],
+                LIFT_AMPLITUDE * raw[1] + LIFT_OFFSETS_8[1],
+                LIFT_AMPLITUDE * raw[2] + LIFT_OFFSETS_8[2],
+            ]
+        };
+        // 用户实机壁纸中位：dock 在亮底、卡片在暗底。
+        let dock = out([174.0, 191.0, 219.0]);
+        let card = out([89.0, 97.0, 118.0]);
         for c in 0..3 {
-            let got = FROST_AMPLITUDE * anchor_raw[c] + FROST_OFFSETS_8[c];
-            assert!((got - want[c]).abs() < 0.05, "通道 {c}: {got} vs {}", want[c]);
-        }
-        // 卡片中位底（raw≈89/97/118）应被拉到 dock 同一霜白带，而不是停在旧 Lift 的灰蓝。
-        let card = [
-            FROST_AMPLITUDE * 89.0 + FROST_OFFSETS_8[0],
-            FROST_AMPLITUDE * 97.0 + FROST_OFFSETS_8[1],
-            FROST_AMPLITUDE * 118.0 + FROST_OFFSETS_8[2],
-        ];
-        for c in 0..3 {
-            assert!(card[c] >= 210.0, "卡片通道 {c} 未被抬高: {card:?}");
-            assert!(want[c] - card[c] <= 6.0, "卡片通道 {c} 仍离 dock 太远: {card:?}");
+            let d = dock[c] - card[c];
+            assert!(d > 8.0 && d < 14.0, "通道 {c}: dock {dock:?} card {card:?} 差 {d}");
+            assert!(dock[c] < 215.0, "浅色档又回到霜白的亮度：{dock:?}");
         }
         // 地板亮度：与 color.rs 深字对比度口径共用的常量。
         let floor = [
-            FROST_OFFSETS_8[0] / 255.0,
-            FROST_OFFSETS_8[1] / 255.0,
-            FROST_OFFSETS_8[2] / 255.0,
+            LIFT_OFFSETS_8[0] / 255.0,
+            LIFT_OFFSETS_8[1] / 255.0,
+            LIFT_OFFSETS_8[2] / 255.0,
         ];
         let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
         let y = 0.2126 * f(floor[0]) + 0.7152 * f(floor[1]) + 0.0722 * f(floor[2]);
-        assert!((y - FROST_MIN_BG_Y).abs() < 0.002, "霜白地板 Y={y}");
+        assert!((y - LIFT_MIN_BG_Y).abs() < 0.002, "浅色地板 Y={y}");
     }
 }

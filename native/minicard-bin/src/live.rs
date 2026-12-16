@@ -1469,7 +1469,7 @@ fn spawn_notify_panel(
         dpi,
         radius,
         ss_factor(),
-        glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
+        glass_backdrop_mode(cfg.settings.theme),
     )?;
     gfx.text_dx = 0.0;
     gfx.set_backdrop_sigma(blur);
@@ -1816,7 +1816,7 @@ unsafe fn create_card_window(
         dpi,
         card.kind,
         blur,
-        glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
+        glass_backdrop_mode(cfg.settings.theme),
     ) {
         Ok(g) => g,
         Err(e) => {
@@ -2218,7 +2218,7 @@ pub fn run(
                 dpi,
                 card.kind,
                 blur,
-                glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
+                glass_backdrop_mode(cfg.settings.theme),
             )?;
 
             // 玻璃缓存：建窗后由 reslice 一次切好（固定 pad + 1/6 降采样），
@@ -2367,7 +2367,7 @@ pub fn run(
                         minicard_cards::dock::RADIUS,
                         ss_factor(),
                         None,
-                        glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
+                        glass_backdrop_mode(cfg.settings.theme),
                     )?;
                     gfx.text_dx = 0.0;
                     gfx.set_backdrop_sigma(blur);
@@ -3300,13 +3300,11 @@ pub fn run(
                             .with_glass_dark(
                                 nc.settings.theme != minicard_core::config::Theme::Light,
                             );
-                        // 玻璃深浅或文字深浅变了：存量窗（卡片/Dock/通知面板）的背板曲线一并切
-                        // （浅+深字=Frost 霜白 / 浅+白字=Lift 上提 / 深=Darken 限亮）。
-                        // 修订六前只看 theme，导致外观页把白字切深字后底层仍是旧的 Lift。
-                        if nc.settings.theme != cfg.settings.theme
-                            || nc.settings.text_light != cfg.settings.text_light
-                        {
-                            let m = glass_backdrop_mode(nc.settings.theme, nc.settings.text_light);
+                        // 玻璃深浅变了：存量窗（卡片/Dock/通知面板）的背板曲线一并切
+                        // （浅玻璃=Lift 统一档 / 深玻璃=Darken 限亮）。
+                        // 文字深浅只换墨色、不换材质（修订八）。
+                        if nc.settings.theme != cfg.settings.theme {
+                            let m = glass_backdrop_mode(nc.settings.theme);
                             for w in wins.iter() {
                                 if let Some(g) = w.gfx.as_ref() {
                                     g.set_backdrop_mode(m);
@@ -4252,7 +4250,7 @@ pub fn run(
                         win.dpi,
                         win.kind,
                         blur,
-                        glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
+                        glass_backdrop_mode(cfg.settings.theme),
                     ) {
                         Ok(g) => win.gfx = Some(g),
                         Err(_) => {
@@ -4556,10 +4554,9 @@ fn draw_one(
                 show_body: *show_body,
                 per_app: *per_app,
                 clear_armed: clear_armed.is_some(),
-                // Dock 通知面板：白字时压 12% 黑 scrim 保对比度；深字时必须去掉——
-                // 黑纱会把霜白背板再压暗 ≈12%（实测 220→194），既让面板比 dock 更灰，
-                // 又把背景拉向黑字、白白丢掉霜白给深字挣来的对比度。桌面通知卡两者都不压。
-                scrim: if win.panel && !pal.is_dark_ink() { 0.12 } else { 0.0 },
+                // 通知面板不再压跟墨色相关的黑纱（修订八）：同一玻璃档必须是同一种材质，
+                // 否则白字下面板永远比 dock/卡片暗一档。可读性交给统一背板曲线。
+                scrim: 0.0,
                 pop_scale,
                 pop_alpha,
             };
@@ -5213,13 +5210,14 @@ fn handle_display_changed(
     }
 }
 
-/// 玻璃深浅 + 文字深浅 → 背板曲线模式（修订六起，全产品同一把尺）：
+/// 玻璃深浅 → 背板曲线模式（修订八起，全产品同一把尺）：
 /// - 深玻璃（Dark/System）→ 限亮 `Darken`（白字保底）；
-/// - 浅玻璃 + 深字 → `Frost` 霜白（dock 实测基线：更亮更匀、深字对比度最高）；
-/// - 浅玻璃 + 白字 → 沿用 `Lift` 上提（保持白字可读性，不被霜白进一步冲淡）。
-fn glass_backdrop_mode(theme: minicard_core::config::Theme, text_light: bool) -> BackdropMode {
+/// - 浅玻璃（白纱）→ 统一 `Lift` 上提。
+///
+/// 文字深浅**不参与**：材质只跟玻璃档走，否则切「文字颜色」时浅色底会整块换色
+/// （修订六/七的 Frost/Lift 二分就是这么来的，用户实报两次）。
+fn glass_backdrop_mode(theme: minicard_core::config::Theme) -> BackdropMode {
     match theme {
-        minicard_core::config::Theme::Light if !text_light => BackdropMode::Frost,
         minicard_core::config::Theme::Light => BackdropMode::Lift,
         _ => BackdropMode::Darken,
     }
@@ -5326,7 +5324,7 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
             minicard_cards::dock::RADIUS,
             ss_factor(),
             None,
-            glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
+            glass_backdrop_mode(cfg.settings.theme),
         )?;
         g.set_backdrop_sigma(blur);
         let geo0 = dk.geo(&d, None, 0.0);
@@ -6936,16 +6934,13 @@ mod gfx_tests {
         }
     }
 
-    /// 修订六：浅玻璃+深字走 Frost 霜白（dock 基线）；浅玻璃+白字仍 Lift；深玻璃一律 Darken。
+    /// 修订八：背板只按玻璃深浅选，文字深浅不再参与（否则切文字颜色时浅色底整块换色）。
     #[test]
-    fn 背板模式按玻璃与文字深浅选择() {
+    fn 背板模式只按玻璃深浅选择() {
         use minicard_core::config::Theme;
-        assert_eq!(glass_backdrop_mode(Theme::Light, false), BackdropMode::Frost);
-        assert_eq!(glass_backdrop_mode(Theme::Light, true), BackdropMode::Lift);
+        assert_eq!(glass_backdrop_mode(Theme::Light), BackdropMode::Lift);
         for theme in [Theme::Dark, Theme::System] {
-            for text_light in [true, false] {
-                assert_eq!(glass_backdrop_mode(theme, text_light), BackdropMode::Darken);
-            }
+            assert_eq!(glass_backdrop_mode(theme), BackdropMode::Darken);
         }
     }
 
