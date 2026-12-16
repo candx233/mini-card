@@ -95,6 +95,8 @@ struct Args {
     theme_light: bool,
     /// probe 用：玻璃深浅切到深玻璃（黑纱），与 config 的 theme=Dark 同口径
     glass_dark: bool,
+    /// probe 用：浅玻璃（Lift 上提背板），与 config 的 theme=Light 同口径
+    glass_light: bool,
     live: bool,
     live_topmost: bool,
     text_dx: f32,
@@ -143,6 +145,7 @@ impl Args {
             rmode: 0,
             theme_light: false,
             glass_dark: false,
+            glass_light: false,
             live: false,
             live_topmost: false,
             text_dx: 0.0,
@@ -212,6 +215,7 @@ impl Args {
                 "--rmode" => a.rmode = next(&mut i).parse().unwrap_or(0),
                 "--theme-light" => a.theme_light = true,
                 "--glass-dark" => a.glass_dark = true,
+                "--glass-light" => a.glass_light = true,
                 "--embolden-off" => {
                     // 2026-12-11 卡片文字统一走 v4 管线后，笔画加粗实验（D2D 纯覆盖率补偿）
                     // 已删除；参数保留为**静默忽略**，避免旧脚本报「未知参数」。
@@ -752,7 +756,12 @@ fn main() -> Result<()> {
             Some("dock") => minicard_cards::dock::RADIUS,
             _ => tokens.radius,
         };
-        let mut gfx = gfx::Gfx::new_scaled(hwnd, w_px, h_px, dpi, clip_radius, ss)?;
+        let probe_mode = if args.glass_light {
+            gfx::BackdropMode::Lift
+        } else {
+            gfx::BackdropMode::Darken
+        };
+        let mut gfx = gfx::Gfx::new_scaled_mode(hwnd, w_px, h_px, dpi, clip_radius, ss, probe_mode)?;
         if ss > 1 {
             mlog!(
                 "超采样 ss={}：swapchain {}×{}（窗口 1×，合成器 1/{} 拉伸）",
@@ -856,7 +865,7 @@ fn main() -> Result<()> {
             gfx,
             te,
             pal: Palette::new(args.glass, args.debug_alpha)
-                .with_theme(!args.theme_light)
+                .with_dark_text(args.theme_light)
                 .with_glass_dark(args.glass_dark),
             tokens,
             glass_bmp,

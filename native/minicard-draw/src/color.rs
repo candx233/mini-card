@@ -151,6 +151,36 @@ impl Palette {
         }
     }
 
+    /// 文字深浅（外观页「文字颜色」选择，0.1.7 D 段修订三）：只翻墨色，
+    /// 玻璃纱色/alpha 不动。深字 = 深墨全套 token（fg 0.24/muted 0.35/
+    /// 深琥珀 warn/深红 danger/黑描边/浅气泡），对 Lift 上提背板最坏底
+    /// （Y≈0.296）fg 对比度 ≈5.4；白字保持 `new()` 本体不动。
+    /// 调用顺序：先 `with_dark_text` 再 `with_accent`（accent_mix 按墨色方向提亮）。
+    pub fn with_dark_text(mut self, dark_text: bool) -> Self {
+        if !dark_text {
+            return self;
+        }
+        let fg = oklch(0.24, 0.02, 258.0, 1.0);
+        self.fg = fg;
+        self.muted = oklch(0.35, 0.02, 261.0, 1.0);
+        self.warn = oklch(0.50, 0.17, 52.0, 1.0);
+        self.danger = oklch(0.50, 0.19, 24.0, 1.0);
+        self.border = oklch(0.0, 0.0, 0.0, 0.10);
+        self.shadow = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.60 };
+        self.track = D2D1_COLOR_F { a: 0.25, ..fg };
+        self.fill = D2D1_COLOR_F { a: 0.95, ..fg };
+        self.track12 = D2D1_COLOR_F { a: 0.12, ..fg };
+        self.badge_bg = D2D1_COLOR_F { a: 0.07, ..fg };
+        self.fg55 = D2D1_COLOR_F { a: 0.55, ..fg };
+        self.badge_border = D2D1_COLOR_F { a: 0.24, ..fg };
+        self.fg_soft = D2D1_COLOR_F { a: 0.06, ..fg };
+        self.fg30 = D2D1_COLOR_F { a: 0.30, ..fg };
+        self.fg44 = D2D1_COLOR_F { a: 0.44, ..fg };
+        self.bubble_bg = D2D1_COLOR_F { r: 0.98, g: 0.98, b: 0.99, a: 0.94 };
+        self.bubble_fg = fg;
+        self
+    }
+
     /// 玻璃深浅（外观页「卡片深浅」选择，0.1.7 D 段修订）：只翻 veil 黑白，
     /// 白墨与全部次级 token 不变。深=黑纱压暗（暗壁纸上近黑玻璃，曲线保底
     /// 对比度全程成立）；浅=白纱浅化（磨砂浅玻璃，白字对比度随纱厚下降，
@@ -196,11 +226,11 @@ impl Palette {
     /// 按 config 的强调色覆盖 `--accent` / `--on-accent`（口径同 `card.html:paintOnAccent()`）：
     /// 只有「近白强调色」才把压在强调色上的字翻成深色，粉/蓝/绿一律白字。
     ///
-    /// D2 起没有浅色主题分支（`dark_theme` 参数已删）：产品调色板恒深色。
-    /// `accent_mix`（accent 66% + fg 34%，日历节日标签用）在混合后按最坏亮底
-    /// 提亮到图形级对比度 ≥3.0 —— 深色系 accent（如藏青、暗红）的原混合在
-    /// 纯白 underlay 压暗后的背板上几乎看不见，往 fg 方向步进混合直到达标，
-    /// 步进上限 60%（再往上色相就认不出了，宁可留图形级例外）。
+    /// `accent_mix`（accent 66% + fg 34%，日历节日标签用）在混合后按墨色方向
+    /// 步进提亮/压暗到图形级对比度 ≥3.0（步进上限 60%，保色相）：
+    /// 白墨版往 fg 提亮到限亮最坏底（Y≈0.147）可读；深墨版往 fg 压暗到
+    /// 上提最坏底（Y≈0.296）可读。方向由当前 fg 亮度决定，故须在
+    /// `with_dark_text` 之后调用。
     pub fn with_accent(mut self, rgb: [u8; 3]) -> Self {
         self.accent = srgb8(rgb[0], rgb[1], rgb[2]);
         let base = D2D1_COLOR_F {
@@ -209,11 +239,21 @@ impl Palette {
             b: self.accent.b * 0.66 + self.fg.b * 0.34,
             a: 1.0,
         };
-        let worst_y = minicard_shell::composition::ADAPTIVE_WORST_BG_Y;
-        let need_y = 3.0 * (worst_y + 0.05) - 0.05;
+        let white_ink = color_luminance(self.fg) > 0.5;
         let mut t = 0.0f32;
         let mut mix = base;
-        while color_luminance(mix) < need_y && t < 0.60 {
+        while t < 0.60 {
+            let y = color_luminance(mix);
+            let ok = if white_ink {
+                let worst_y = minicard_shell::composition::ADAPTIVE_WORST_BG_Y;
+                y >= 3.0 * (worst_y + 0.05) - 0.05
+            } else {
+                let min_y = minicard_shell::composition::LIFT_MIN_BG_Y;
+                y <= (min_y + 0.05) / 3.0 - 0.05
+            };
+            if ok {
+                break;
+            }
             t = (t + 0.05).min(0.60);
             mix = D2D1_COLOR_F {
                 r: base.r + (self.fg.r - base.r) * t,
@@ -356,6 +396,43 @@ mod tests {
         assert_eq!(dark.muted.r, light.muted.r);
         let back = dark.with_glass_dark(false);
         assert_eq!((back.veil.r, back.veil.g, back.veil.b), (1.0, 1.0, 1.0));
+    }
+
+    /// 深字版对 Lift 最坏底（纯黑 underlay 上提后 Y≈0.296、纱 α=0）：
+    /// fg/fill ≥4.5，muted ≥3.5，warn/danger/accent_mix ≥图形级，
+    /// danger 对纯白底另验 ≥4.5。veil 不随文字翻转（深浅由玻璃档决定）。
+    #[test]
+    fn 深字最坏底对比度达标() {
+        let min_y = minicard_shell::composition::LIFT_MIN_BG_Y;
+        let floor_srgb = [0.58f32, 0.58, 0.58];
+        assert!((min_y - relative_luminance(floor_srgb)).abs() < 0.01);
+        let over = |c: D2D1_COLOR_F| -> f32 {
+            let rgb = [
+                c.r * c.a + floor_srgb[0] * (1.0 - c.a),
+                c.g * c.a + floor_srgb[1] * (1.0 - c.a),
+                c.b * c.a + floor_srgb[2] * (1.0 - c.a),
+            ];
+            relative_luminance(rgb)
+        };
+        let vs = |y: f32| contrast_ratio(y, min_y);
+        let p = Palette::new(0.0, false).with_dark_text(true);
+        assert!(vs(color_luminance(p.fg)) >= 4.5, "fg {}", vs(color_luminance(p.fg)));
+        assert!(vs(over(p.fill)) >= 4.5, "fill {}", vs(over(p.fill)));
+        assert!(vs(color_luminance(p.muted)) >= 3.5, "muted {}", vs(color_luminance(p.muted)));
+        assert!(vs(color_luminance(p.warn)) >= 2.0, "warn {}", vs(color_luminance(p.warn)));
+        assert!(contrast_ratio(color_luminance(p.danger), 1.0) >= 4.5, "danger 对白");
+        for acc in [[76, 154, 255], [255, 40, 40], [241, 151, 194]] {
+            let pa = Palette::new(0.0, false).with_dark_text(true).with_accent(acc);
+            assert!(
+                vs(color_luminance(pa.accent_mix)) >= 2.9,
+                "accent {acc:?} accent_mix CR={}",
+                vs(color_luminance(pa.accent_mix))
+            );
+        }
+        // 文字翻转不碰 veil：玻璃档（黑纱）保持，alpha 保持
+        let g = Palette::new(45.0, false).with_glass_dark(true).with_dark_text(true);
+        assert_eq!((g.veil.r, g.veil.g, g.veil.b), (0.0, 0.0, 0.0));
+        assert!(g.veil.a > 0.13 && g.veil.a < 0.14, "α 应为玻璃45→0.135，实际 {}", g.veil.a);
     }
 }
 

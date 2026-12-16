@@ -597,6 +597,10 @@ pub struct Settings {
     /// 系统那条 WCA/backdrop-filter 路在 Win11 22H2+ 已失效，只能自己画。
     pub glass_blur: u8,
     pub theme: Theme,
+    /// 文字深浅：true=白字 / false=深字（外观页「文字颜色」）。
+    /// 老配置缺字段 → 白字（与 0.1.7 D 初版行为一致）。
+    #[serde(default = "default_true")]
+    pub text_light: bool,
     pub accent: [u8; 3],
     /// 设置页「软件更新 → 自动检查」：启动后自动查一次 GitHub Release
     pub update_auto: bool,
@@ -651,6 +655,7 @@ impl Default for Settings {
             // 玻璃深浅选择（外观页「卡片深浅」）：Light=白纱浅玻璃 / Dark=黑纱深玻璃。
             // 新装默认浅色（用户 2026-12-15 拍板），老配置保留其原值。
             theme: Theme::Light,
+            text_light: true,
             accent: [76, 154, 255],
             update_auto: true,
             notify_card: false,

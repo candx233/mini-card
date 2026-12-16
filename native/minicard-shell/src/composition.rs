@@ -11,10 +11,10 @@
 //!   * 圆角几何裁剪无方角外溢；内容 sprite 盖在背板上，α=0 处透出背板；
 //!   * **没有 DispatcherQueue 时 `Compositor::new` 直接 E_ACCESSDENIED** → 本模块每线程先建 DQ。
 //!
-//! 0.1.7 D 段加了 `BackdropMode::Adaptive`：模糊后链尾挂一条有界色调曲线
-//! `C_out = A·C_in^p`（A=0.42、p=1.1，D0 台架冻结参数），背板每通道 ≤A，
-//! 纯白 underlay 下白墨对比度仍 ≥4.84:1。Gamma 建链失败 → ColorMatrix
-//! （5×4「行=输入通道」lay2 版）→ 普通模糊链，三级回落不黑窗。
+//! 0.1.7 D 段加了两种背板模式（玻璃深浅选择）：模糊后链尾挂一条有界色调曲线。
+//! 深玻璃 `Darken`：`C_out = 0.42·C^1.1` 压顶（D0 冻结），保白字；浅玻璃 `Lift`：
+//! `C_out = 0.20·C+0.58` 上提（背板全域 ≥148），保深字且呈白色感。Gamma 建链
+//! 失败 → ColorMatrix（5×4「行=输入通道」lay2 版）→ 普通模糊链，三级回落不黑窗。
 //!
 //! Win2D 之外没有现成的 effect description，这里手写了一个只描述 `CLSID_D2D1GaussianBlur`
 //! 的最小 COM 对象（`IGraphicsEffect` + `IGraphicsEffectSource` + 私有 `IGraphicsEffectD2D1Interop`）。
@@ -215,44 +215,59 @@ fn put_prop(pv: Result<IPropertyValue>, value: *mut *mut c_void) -> HRESULT {
     }
 }
 
-/// 背板效果链档位：产品窗口一律 `Adaptive`，`Standard` 只供探针/对照显式使用。
+/// 背板效果链档位：产品窗口按玻璃深浅选 `Darken`/`Lift`（可热切换，见
+/// `WucRoot::set_mode`），`Standard` 只供探针/对照显式使用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackdropMode {
     /// 只有高斯模糊（旧链，探针恒等/性能对照用）。
     Standard,
-    /// 高斯模糊后加有界 GammaTransfer 曲线 `A·C^p`（D0 冻结参数，见下方常量）。
-    Adaptive,
+    /// 深玻璃：模糊后限亮曲线 `0.42·C^1.1` 压顶（背板 ≤107），保白字。
+    Darken,
+    /// 浅玻璃：模糊后上提曲线 `0.20·C+0.58`（背板 ≥148），保深字、呈白色感。
+    Lift,
 }
 
 impl BackdropMode {
     pub fn label(self) -> &'static str {
         match self {
             BackdropMode::Standard => "standard",
-            BackdropMode::Adaptive => "adaptive",
+            BackdropMode::Darken => "darken",
+            BackdropMode::Lift => "lift",
         }
     }
 }
 
-/// 自适应曲线振幅 A（D0 实测冻结）：纯白 underlay 输出 sRGB 107，
+/// 限亮（Darken）曲线振幅 A（D0 实测冻结）：纯白 underlay 输出 sRGB 107，
 /// 真实 fg token 对比度 4.84:1。**不得上调**（A=0.50 时只剩 3.63:1）。
 pub const ADAPTIVE_AMPLITUDE: f32 = 0.42;
-/// 自适应曲线指数 p：只雕中间调（纯色/纯白格与 p 无关），1.1 为 D0 推荐折中。
+/// 限亮曲线指数 p：只雕中间调（纯色/纯白格与 p 无关），1.1 为 D0 推荐折中。
 pub const ADAPTIVE_EXPONENT: f32 = 1.1;
-/// 最坏背板（纯白 underlay、墨纱 α=0）经曲线后的 WCAG 相对亮度 Y≈0.147。
-/// D2 次级 token 提亮验收的统一最坏底（`docs/bench-d0-report.md` §3）。
+/// 最坏背板（纯白 underlay、纱 α=0）经限亮曲线后的 WCAG 相对亮度 Y≈0.147。
+/// 白字 token 对比度验收的统一最坏底（`docs/bench-d0-report.md` §3）。
 pub const ADAPTIVE_WORST_BG_Y: f32 = 0.147;
 
+/// 上提（Lift）曲线：`C_out = 0.20·C + 0.58`（sRGB 编码域）。
+/// 黑 underlay 地板 148（Y≈0.296）、白 underlay 天花板 199，保深墨字 ≥5.4:1，
+/// 且背板整体在浅色区间 —— 「白色感」的来源（限亮曲线最高才 107，必然偏灰）。
+pub const LIFT_AMPLITUDE: f32 = 0.20;
+pub const LIFT_OFFSET: f32 = 0.58;
+/// 最坏底（纯黑 underlay、纱 α=0）经上提曲线后的 WCAG 相对亮度 Y≈0.296。
+pub const LIFT_MIN_BG_Y: f32 = 0.296;
+
 /// ColorMatrix 兜底矩阵（lay2：**5 行×4 列、行=输入通道** R/G/B/A/常数，
-/// 列=输出 R/G/B/A，行主序）。这版在 D0 台架实测白→107 与理论吻合；
+/// 列=输出 R/G/B/A，行主序）。限亮版在 D0 台架实测白→107 与理论吻合；
 /// 4×5「输出行」布局在 premultiplied 下工厂成功但画面恒等（静默假成功），禁用。
-fn adaptive_color_matrix() -> [f32; 20] {
-    let a = ADAPTIVE_AMPLITUDE;
+fn tone_color_matrix(mode: BackdropMode) -> [f32; 20] {
+    let (a, o) = match mode {
+        BackdropMode::Lift => (LIFT_AMPLITUDE, LIFT_OFFSET),
+        _ => (ADAPTIVE_AMPLITUDE, 0.0),
+    };
     [
         a, 0.0, 0.0, 0.0, // R 输入 → R 输出
         0.0, a, 0.0, 0.0, // G
         0.0, 0.0, a, 0.0, // B
         0.0, 0.0, 0.0, 1.0, // A（alpha 恒等）
-        0.0, 0.0, 0.0, 0.0, // 常数行（无偏移）
+        o, o, o, 0.0, // 常数行（给 R/G/B 各加 O；限亮版 O=0）
     ]
 }
 
@@ -511,7 +526,7 @@ struct ThreadCompose {
     #[allow(dead_code)]
     dq: windows::System::DispatcherQueueController,
     /// 当前 effect factory：键 = (σ 像素, 背板模式)；滑条/起雾/模式改了要重建。
-    /// 模式进键是必须的 —— 同一 σ 下 Standard 与 Adaptive 是两支不同的图，
+    /// 模式进键是必须的 —— 同一 σ 下 Standard 与 Darken 是两支不同的图，
     /// 只按 σ 缓存会让后建的窗口吃错链（D1 验收「重建保模式、无路径退回普通」的根）。
     factory: RefCell<Option<(f32, BackdropMode, CompositionEffectFactory)>>,
 }
@@ -548,7 +563,7 @@ pub fn ensure_thread(dxgi: &IDXGIDevice) -> Result<()> {
     })
 }
 
-/// 按 (σ, 模式) 建一支 effect factory。Adaptive 的三级链：
+/// 按 (σ, 模式) 建一支 effect factory。自适应模式的三级链：
 /// GammaTransfer → ColorMatrix(lay2) → Standard，每级失败都记日志后回落，
 /// 绝不黑窗（D0 已实测两级拒绝都在工厂层以 HRESULT 出现）。
 fn build_factory(
@@ -570,14 +585,19 @@ fn build_factory(
         if mode == BackdropMode::Standard {
             return compositor.CreateEffectFactory(&blur_eff);
         }
-        // Adaptive 第一级：GammaTransfer（A=0.42 / p=1.1，alpha 恒等，ClampOutput=TRUE）
+        // 自适应第一级：GammaTransfer（Darken=A0.42/p1.1/O0；Lift=A0.20/p1.0/O0.58；
+        // alpha 恒等，ClampOutput=TRUE）
+        let (amp, exp, off) = match mode {
+            BackdropMode::Lift => (LIFT_AMPLITUDE, 1.0, LIFT_OFFSET),
+            _ => (ADAPTIVE_AMPLITUDE, ADAPTIVE_EXPONENT, 0.0),
+        };
         let gamma_top: Result<IGraphicsEffect> = (|| {
             let src: IGraphicsEffectSource = blur_eff.clone().cast()?;
             Ok(GammaTransferNode {
                 name: HSTRING::from("ToneCurve"),
-                amp: [ADAPTIVE_AMPLITUDE, ADAPTIVE_AMPLITUDE, ADAPTIVE_AMPLITUDE, 1.0],
-                exp: [ADAPTIVE_EXPONENT, ADAPTIVE_EXPONENT, ADAPTIVE_EXPONENT, 1.0],
-                off: [0.0, 0.0, 0.0, 0.0],
+                amp: [amp, amp, amp, 1.0],
+                exp: [exp, exp, exp, 1.0],
+                off: [off, off, off, 0.0],
                 disable: [false; 4],
                 clamp: true,
                 source: Some(src),
@@ -588,24 +608,30 @@ fn build_factory(
             Ok(top) => match compositor.CreateEffectFactory(&top) {
                 Ok(f) => Ok(f),
                 Err(e) => {
-                    crate::mlog!("Adaptive GammaTransfer 工厂被拒（{e:?}），回落 ColorMatrix");
+                    crate::mlog!(
+                        "Backdrop {:?} GammaTransfer 工厂被拒（{e:?}），回落 ColorMatrix",
+                        mode.label()
+                    );
                     Err(e)
                 }
             },
             Err(e) => {
-                crate::mlog!("Adaptive GammaTransfer 建链失败（{e:?}），回落 ColorMatrix");
+                crate::mlog!(
+                    "Backdrop {:?} GammaTransfer 建链失败（{e:?}），回落 ColorMatrix",
+                    mode.label()
+                );
                 Err(e)
             }
         };
         if let Ok(f) = gamma_factory {
             return Ok(f);
         }
-        // Adaptive 第二级：ColorMatrix（lay2 布局，RGB 各乘 A、alpha 恒等）
+        // 自适应第二级：ColorMatrix（lay2 布局的同曲线矩阵，alpha 恒等）
         let cm_top: Result<IGraphicsEffect> = (|| {
             let src: IGraphicsEffectSource = blur_eff.clone().cast()?;
             Ok(ColorMatrixNode {
                 name: HSTRING::from("ToneMatrix"),
-                matrix: adaptive_color_matrix(),
+                matrix: tone_color_matrix(mode),
                 alpha_mode: 1, // D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED
                 clamp: true,
                 source: Some(src),
@@ -616,12 +642,18 @@ fn build_factory(
             Ok(top) => match compositor.CreateEffectFactory(&top) {
                 Ok(f) => Ok(f),
                 Err(e) => {
-                    crate::mlog!("Adaptive ColorMatrix 工厂被拒（{e:?}），回落普通模糊链");
+                    crate::mlog!(
+                        "Backdrop {:?} ColorMatrix 工厂被拒（{e:?}），回落普通模糊链",
+                        mode.label()
+                    );
                     Err(e)
                 }
             },
             Err(e) => {
-                crate::mlog!("Adaptive ColorMatrix 建链失败（{e:?}），回落普通模糊链");
+                crate::mlog!(
+                    "Backdrop {:?} ColorMatrix 建链失败（{e:?}），回落普通模糊链",
+                    mode.label()
+                );
                 Err(e)
             }
         };
@@ -692,9 +724,10 @@ pub struct WucRoot {
     geo: CompositionRoundedRectangleGeometry,
     brush: RefCell<CompositionEffectBrush>,
     sigma_px: RefCell<f32>,
-    /// 建窗时定死的背板模式：`set_sigma_dip` 重建 brush 时必须沿用它，
-    /// 否则「模糊重建后退回普通链」就会静默发生（D1 验收项）。
-    mode: BackdropMode,
+    /// 当前背板模式（建窗定初值）：`set_sigma_dip` 重建 brush 时必须沿用它，
+    /// 否则「模糊重建后退回普通链」就会静默发生；外观页切玻璃深浅时经
+    /// `set_mode` 显式切换（换一支同 σ 的新 brush）。
+    mode: std::cell::Cell<BackdropMode>,
     dpi: f32,
 }
 
@@ -792,7 +825,7 @@ impl WucRoot {
                 geo: g,
                 brush: RefCell::new(ebrush),
                 sigma_px: RefCell::new(sigma_px),
-                mode,
+                mode: std::cell::Cell::new(mode),
                 dpi,
             };
             match backdrop_dip {
@@ -861,12 +894,27 @@ impl WucRoot {
         Ok(())
     }
 
-    /// 本窗口建窗时的背板模式（重建保模式，见 `mode` 字段注释）。
+    /// 本窗口当前背板模式（重建保模式，见 `mode` 字段注释）。
     pub fn mode(&self) -> BackdropMode {
-        self.mode
+        self.mode.get()
     }
 
-    /// 模糊 σ（DIP）变了：换一支新的 effect brush（模式保持建窗时的 `mode`）。
+    /// 玻璃深浅切换（外观页选了浅/深玻璃时）：当前 σ 不变，换一支新模式的
+    /// effect brush。工厂按 (σ,模式) 缓存，切换成本与改 σ 同级（≈0.02ms）。
+    pub fn set_mode(&self, mode: BackdropMode) -> Result<()> {
+        if self.mode.get() == mode {
+            return Ok(());
+        }
+        let sigma_px = *self.sigma_px.borrow();
+        let ebrush = make_backdrop_brush(sigma_px, mode)?;
+        let ebrush2: CompositionBrush = ebrush.cast()?;
+        self.backdrop.SetBrush(&ebrush2)?;
+        *self.brush.borrow_mut() = ebrush;
+        self.mode.set(mode);
+        Ok(())
+    }
+
+    /// 模糊 σ（DIP）变了：换一支新的 effect brush（模式保持当前 `mode`）。
     ///
     /// 实测一次 0.0–0.2ms（含 factory 重建），所以外观页滑条补间、通知面板
     /// 「起雾」动画都可以逐帧调它 —— 不需要可动画属性那套。
@@ -876,7 +924,7 @@ impl WucRoot {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
-        let ebrush = make_backdrop_brush(sigma_px, self.mode)?;
+        let ebrush = make_backdrop_brush(sigma_px, self.mode.get())?;
         let ebrush2: CompositionBrush = ebrush.cast()?;
         self.backdrop.SetBrush(&ebrush2)?;
         *self.sigma_px.borrow_mut() = sigma_px;
@@ -927,7 +975,7 @@ mod tests {
 
     #[test]
     fn color_matrix_lay2_白乘a且alpha恒等() {
-        let m = adaptive_color_matrix();
+        let m = tone_color_matrix(BackdropMode::Darken);
         let a = ADAPTIVE_AMPLITUDE;
         let white = apply_cm(&m, [1.0, 1.0, 1.0, 1.0]);
         assert!((white[0] - a).abs() < 1e-6 && (white[1] - a).abs() < 1e-6);
@@ -939,11 +987,26 @@ mod tests {
     }
 
     #[test]
+    fn color_matrix_lift_黑地板o且白到a加o() {
+        let m = tone_color_matrix(BackdropMode::Lift);
+        let (a, o) = (LIFT_AMPLITUDE, LIFT_OFFSET);
+        let black = apply_cm(&m, [0.0, 0.0, 0.0, 1.0]);
+        assert!((black[0] - o).abs() < 1e-6 && (black[1] - o).abs() < 1e-6 && black[3] == 1.0);
+        let white = apply_cm(&m, [1.0, 1.0, 1.0, 1.0]);
+        assert!((white[0] - (a + o)).abs() < 1e-6 && (white[3] - 1.0).abs() < 1e-6, "{white:?}");
+        let red = apply_cm(&m, [1.0, 0.0, 0.0, 1.0]);
+        assert!((red[0] - (a + o)).abs() < 1e-6 && (red[1] - o).abs() < 1e-6, "{red:?}");
+    }
+
+    #[test]
     fn adaptive_参数冻结在d0结论上() {
         // D0 台架实测：A=0.42 纯白最坏 CR(token)=4.84；A=0.50 只有 3.63。
         // 这里钉住常量本体，防止后人「顺手调亮一点」时没有测试拦。
         assert_eq!(ADAPTIVE_AMPLITUDE, 0.42);
         assert_eq!(ADAPTIVE_EXPONENT, 1.1);
         assert!((ADAPTIVE_WORST_BG_Y - 0.147).abs() < 0.002);
+        assert_eq!(LIFT_AMPLITUDE, 0.20);
+        assert_eq!(LIFT_OFFSET, 0.58);
+        assert!((LIFT_MIN_BG_Y - 0.296).abs() < 0.002);
     }
 }

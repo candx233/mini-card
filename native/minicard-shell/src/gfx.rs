@@ -11,7 +11,7 @@ use windows_numerics::Matrix3x2;
 
 use crate::composition::WucRoot;
 
-/// 背板模式门面别名：产品建窗默认 `Adaptive`（见 `new_scaled_with_backdrop`），
+/// 背板模式门面别名：产品建窗默认 `Darken`（深玻璃默认；浅玻璃走 `Lift`，见 `new_scaled_with_backdrop`），
 /// 探针要对照普通链时显式传 `Standard` 给 `*_mode` 入口。
 pub use crate::composition::BackdropMode;
 use windows::Win32::Foundation::{HMODULE, HWND};
@@ -161,11 +161,11 @@ impl Gfx {
         radius_dip: f32,
         ss: u32,
     ) -> Result<Self> {
-        Self::new_scaled_mode(hwnd, w_px, h_px, dpi, radius_dip, ss, BackdropMode::Adaptive)
+        Self::new_scaled_mode(hwnd, w_px, h_px, dpi, radius_dip, ss, BackdropMode::Darken)
     }
 
     /// 同 `new_scaled`，但显式指定背板模式（探针/对照才用 `Standard`，
-    /// 产品窗口一律走默认 `Adaptive` 的 `new_scaled`）。
+    /// 产品窗口按玻璃深浅显式传模式（`new_scaled_mode`），默认入口为 `Darken`）。
     #[allow(clippy::too_many_arguments)]
     pub fn new_scaled_mode(
         hwnd: HWND,
@@ -190,7 +190,7 @@ impl Gfx {
         )
     }
 
-    /// 背板覆盖整窗、模式 `Adaptive`（产品默认入口，0.1.7 D1 起）。
+    /// 背板覆盖整窗、模式 `Darken`（产品默认入口，0.1.7 D1 起；浅玻璃由调用方切 Lift）。
     #[allow(clippy::too_many_arguments)]
     pub fn new_scaled_with_backdrop(
         hwnd: HWND,
@@ -209,7 +209,7 @@ impl Gfx {
             radius_dip,
             ss,
             backdrop_dip,
-            BackdropMode::Adaptive,
+            BackdropMode::Darken,
         )
     }
 
@@ -419,13 +419,20 @@ impl Gfx {
         }
     }
 
-    /// 本窗口的背板模式（建窗时定死；σ 重建沿用同一模式，见 `WucRoot::mode`）。
+    /// 本窗口的当前背板模式（σ 重建沿用同一模式，见 `WucRoot::mode`）。
     pub fn backdrop_mode(&self) -> BackdropMode {
         self.comp.mode()
     }
 
+    /// 切换背板模式（外观页切玻璃深浅时）：当前 σ 不变，换一支新模式 effect brush。
+    pub fn set_backdrop_mode(&self, mode: BackdropMode) {
+        if let Err(e) = self.comp.set_mode(mode) {
+            crate::mlog!("set_backdrop_mode 失败: {e:?}");
+        }
+    }
+
     /// 玻璃模糊 σ（DIP）变了（外观页滑条 / 面板起雾动画）：合成器侧重造 effect brush。
-    /// 只换 σ 不换模式 —— Adaptive 窗口重建后仍是 Adaptive。
+    /// 只换 σ 不换模式 —— 自适应窗口重建后仍是原模式（深浅切换走 set_backdrop_mode）。
     pub fn set_backdrop_sigma(&self, sigma_dip: f32) {
         if let Err(e) = self.comp.set_sigma_dip(sigma_dip) {
             crate::mlog!("set_backdrop_sigma 失败: {e:?}");

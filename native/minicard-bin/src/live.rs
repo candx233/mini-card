@@ -35,7 +35,7 @@ use minicard_draw::color::Palette;
 use minicard_draw::layout::TextSpec;
 use minicard_draw::paint::{fill_round, set_color, stroke_round};
 use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
-use minicard_shell::gfx::Gfx;
+use minicard_shell::gfx::{BackdropMode, Gfx};
 
 use crate::display::{advance_deadline, DisplayTiming};
 
@@ -766,10 +766,18 @@ pub fn radius_of(kind: CardKind, w: f32, h: f32) -> f32 {
 /// 绘制中途报错后 layer 深度可能停在半空、`BeginDraw` 也没有配对的 `EndDraw`，
 /// 这份上下文不能再画，只能整份重造（见 `recover_card_gfx`）。
 /// 调用前旧的那份必须已经 `detach()` 并 drop 干净（同一 HWND 再建 WUC 目标会撞车）。
-fn new_card_gfx(hwnd: HWND, w: f32, h: f32, dpi: f32, kind: CardKind, blur: f32) -> Result<Gfx> {
+fn new_card_gfx(
+    hwnd: HWND,
+    w: f32,
+    h: f32,
+    dpi: f32,
+    kind: CardKind,
+    blur: f32,
+    mode: BackdropMode,
+) -> Result<Gfx> {
     let w_px = (w * dpi / 96.0).round().max(1.0) as u32;
     let h_px = (h * dpi / 96.0).round().max(1.0) as u32;
-    let mut g = Gfx::new_scaled(hwnd, w_px, h_px, dpi, radius_of(kind, w, h), ss_factor())?;
+    let mut g = Gfx::new_scaled_mode(hwnd, w_px, h_px, dpi, radius_of(kind, w, h), ss_factor(), mode)?;
     g.text_dx = 0.0;
     // σ 跟外观页的「模糊」走（WUC 合成器背板）
     g.set_backdrop_sigma(blur);
@@ -796,10 +804,15 @@ fn recover_card_gfx(win: &mut CardWin, err: &windows::core::Error, blur: f32, no
     };
     // 旧 Gfx 先 detach 再 drop：同一 HWND 再建 WUC 目标会报 WINDOW_ALREADY_COMPOSED
     // （layer 栈也随之丢弃，新 Gfx 的 depth 从 0 起）
+    let mode = win
+        .gfx
+        .as_ref()
+        .map(|g| g.backdrop_mode())
+        .unwrap_or(BackdropMode::Darken);
     if let Some(old) = win.gfx.take() {
         old.detach();
     }
-    let rebuilt = new_card_gfx(win.hwnd, win.w, win.h, win.dpi, win.kind, blur);
+    let rebuilt = new_card_gfx(win.hwnd, win.w, win.h, win.dpi, win.kind, blur, mode);
     if log_it {
         let id = if win.id.is_empty() { "-" } else { win.id.as_str() };
         match &rebuilt {
@@ -1035,16 +1048,22 @@ fn set_card_height(win: &mut CardWin, new_h: f32) -> Result<()> {
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
+    let old_mode = win
+        .gfx
+        .as_ref()
+        .map(|g| g.backdrop_mode())
+        .unwrap_or(BackdropMode::Darken);
     if let Some(old) = win.gfx.take() {
         old.detach();
     }
-    match Gfx::new_scaled(
+    match Gfx::new_scaled_mode(
         win.hwnd,
         w_px as u32,
         h_px as u32,
         win.dpi,
         radius_of(win.kind, win.w, new_h),
         ss_factor(),
+        old_mode,
     ) {
         Ok(mut g) => {
             g.text_dx = 0.0;
@@ -1064,13 +1083,14 @@ fn set_card_height(win: &mut CardWin, new_h: f32) -> Result<()> {
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            win.gfx = Gfx::new_scaled(
+            win.gfx = Gfx::new_scaled_mode(
                 win.hwnd,
                 w_px as u32,
                 old_h_px as u32,
                 win.dpi,
                 radius_of(win.kind, win.w, old_h),
                 ss_factor(),
+                old_mode,
             )
             .ok();
             if let Some(g) = win.gfx.as_mut() {
@@ -1377,7 +1397,15 @@ fn spawn_notify_panel(
     let w_px = (w * dpi / 96.0).round() as u32;
     let h_px = (h * dpi / 96.0).round() as u32;
     let radius = radius_of(CardKind::Notify, w, h);
-    let mut gfx = Gfx::new_scaled(hwnd, w_px, h_px, dpi, radius, ss_factor())?;
+    let mut gfx = Gfx::new_scaled_mode(
+        hwnd,
+        w_px,
+        h_px,
+        dpi,
+        radius,
+        ss_factor(),
+        glass_backdrop_mode(cfg.settings.theme),
+    )?;
     gfx.text_dx = 0.0;
     gfx.set_backdrop_sigma(blur);
     if matches!(cfg.dock.z, minicard_core::config::ZOrder::Desktop) {
@@ -1712,7 +1740,15 @@ unsafe fn create_card_window(
             d
         }
     } as f32;
-    let gfx = match new_card_gfx(hwnd, win_w, win_h, dpi, card.kind, blur) {
+    let gfx = match new_card_gfx(
+        hwnd,
+        win_w,
+        win_h,
+        dpi,
+        card.kind,
+        blur,
+        glass_backdrop_mode(cfg.settings.theme),
+    ) {
         Ok(g) => g,
         Err(e) => {
             let _ = DestroyWindow(hwnd);
@@ -2105,7 +2141,15 @@ pub fn run(
                     d
                 }
             } as f32;
-            let gfx = new_card_gfx(hwnd, win_w, win_h, dpi, card.kind, blur)?;
+            let gfx = new_card_gfx(
+                hwnd,
+                win_w,
+                win_h,
+                dpi,
+                card.kind,
+                blur,
+                glass_backdrop_mode(cfg.settings.theme),
+            )?;
 
             // 玻璃缓存：建窗后由 reslice 一次切好（固定 pad + 1/6 降采样），
             // 之后模糊滑条逐帧只糊小图，不再重切壁纸（见 reblur）。
@@ -2244,7 +2288,7 @@ pub fn run(
                     let w_p = (dk.w * dpi / 96.0).round() as u32;
                     let h_p = (dk.h * dpi / 96.0).round() as u32;
                     // 背板先不显示：Dock 的玻璃只盖「条」，等下面算出条的几何再交给合成器
-                    let mut gfx = Gfx::new_scaled_with_backdrop(
+                    let mut gfx = Gfx::new_scaled_with_backdrop_mode(
                         hwnd,
                         w_p,
                         h_p,
@@ -2252,6 +2296,7 @@ pub fn run(
                         minicard_cards::dock::RADIUS,
                         ss_factor(),
                         None,
+                        glass_backdrop_mode(cfg.settings.theme),
                     )?;
                     gfx.text_dx = 0.0;
                     gfx.set_backdrop_sigma(blur);
@@ -3175,13 +3220,30 @@ pub fn run(
                     // 强调色 / 玻璃深浅变了 → 立即重建调色板；玻璃厚度只更新目标值，按帧补间（见下方）。
                     // settings.theme 即玻璃深浅选择（Light=白纱浅玻璃 / Dark=黑纱深玻璃）。
                     let pal_changed = nc.settings.accent != cfg.settings.accent
-                        || nc.settings.theme != cfg.settings.theme;
+                        || nc.settings.theme != cfg.settings.theme
+                        || nc.settings.text_light != cfg.settings.text_light;
                     if pal_changed {
                         pal = Palette::new(glass_cur, false)
+                            .with_dark_text(!nc.settings.text_light)
                             .with_accent(nc.settings.accent)
                             .with_glass_dark(
                                 nc.settings.theme != minicard_core::config::Theme::Light,
                             );
+                        // 玻璃深浅变了：存量窗的背板曲线一并切（浅=上提 / 深=限亮）
+                        if nc.settings.theme != cfg.settings.theme {
+                            let m = glass_backdrop_mode(nc.settings.theme);
+                            for w in wins.iter() {
+                                if let Some(g) = w.gfx.as_ref() {
+                                    g.set_backdrop_mode(m);
+                                }
+                            }
+                            if let Some(dw) = dock_win.as_mut() {
+                                if let Some(g) = dw.gfx.as_ref() {
+                                    g.set_backdrop_mode(m);
+                                }
+                            }
+                            minicard_shell::mlog!("config 热载：背板模式切到 {}", m.label());
+                        }
                         // 主界面改强调色/主题不再重启绘制进程：Dock 有自己 1s 的静置节拍，
                         // 这里显式作废签名，颜色当拍就跟上（卡片在下面统一 next_draw）。
                         if let Some(dw) = dock_win.as_mut() {
@@ -3344,6 +3406,7 @@ pub fn run(
                 let blur_moved = blur != blur_prev;
                 if glass_tweening {
                     pal = Palette::new(glass_cur, false)
+                        .with_dark_text(!cfg.settings.text_light)
                         .with_accent(cfg.settings.accent)
                         .with_glass_dark(cfg.settings.theme != minicard_core::config::Theme::Light);
                 }
@@ -4098,7 +4161,15 @@ pub fn run(
                 // 上次绘制失败、连 Gfx 都没重建回来（典型是整块 D3D 设备丢了；完整 device-lost
                 // 恢复不在本版）：按 1s 节拍重试这一张，别留一张永远空白的卡。
                 if win.gfx.is_none() {
-                    match new_card_gfx(win.hwnd, win.w, win.h, win.dpi, win.kind, blur) {
+                    match new_card_gfx(
+                        win.hwnd,
+                        win.w,
+                        win.h,
+                        win.dpi,
+                        win.kind,
+                        blur,
+                        glass_backdrop_mode(cfg.settings.theme),
+                    ) {
                         Ok(g) => win.gfx = Some(g),
                         Err(_) => {
                             // 第一次失败时 `recover_card_gfx` 已经打过一行；这里不重复刷日志
@@ -4985,6 +5056,11 @@ fn handle_display_changed(
             let s = new_dpi / 96.0;
             let (w_px, h_px) = ((win.w * s).round() as i32, (win.h * s).round() as i32);
             // 换尺寸必须先断开旧合成（同一 HWND 再 CreateTargetForHwnd 会报 WINDOW_ALREADY_COMPOSED）
+            let old_mode = win
+                .gfx
+                .as_ref()
+                .map(|g| g.backdrop_mode())
+                .unwrap_or(BackdropMode::Darken);
             if let Some(old) = win.gfx.take() {
                 old.detach();
             }
@@ -4999,13 +5075,14 @@ fn handle_display_changed(
                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            match Gfx::new_scaled(
+            match Gfx::new_scaled_mode(
                 win.hwnd,
                 w_px as u32,
                 h_px as u32,
                 new_dpi,
                 radius_of(win.kind, win.w, win.h),
                 ss_factor(),
+                old_mode,
             ) {
                 Ok(g) => win.gfx = Some(g),
                 Err(e) => minicard_shell::mlog!("DPI 变化后重建 Gfx 失败: {e:?}"),
@@ -5053,6 +5130,15 @@ fn handle_display_changed(
     // 面板跟着 Dock 所在屏/DPI 重摆（打开中才需要；隐藏时下次 panel_show 会重算）
     if PANEL_OPEN.load(Ordering::Relaxed) {
         panel_show(wins, cfg);
+    }
+}
+
+/// 玻璃深浅 → 背板曲线模式：浅玻璃（theme=Light）走上提 `Lift`，其余（Dark/System）走限亮 `Darken`。
+fn glass_backdrop_mode(theme: minicard_core::config::Theme) -> BackdropMode {
+    if theme == minicard_core::config::Theme::Light {
+        BackdropMode::Lift
+    } else {
+        BackdropMode::Darken
     }
 }
 
@@ -5149,7 +5235,7 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
     dw.gfx = None; // 先把旧 Gfx 丢干净，否则 CreateTargetForHwnd 会报 WINDOW_ALREADY_COMPOSED
     {
         // 背板先不显示：条几何下面再补（与建窗同一口径）
-        let g = Gfx::new_scaled_with_backdrop(
+        let g = Gfx::new_scaled_with_backdrop_mode(
             dw.hwnd,
             w_px as u32,
             h_px as u32,
@@ -5157,6 +5243,7 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
             minicard_cards::dock::RADIUS,
             ss_factor(),
             None,
+            glass_backdrop_mode(cfg.settings.theme),
         )?;
         g.set_backdrop_sigma(blur);
         let geo0 = dk.geo(&d, None, 0.0);
@@ -5785,6 +5872,7 @@ pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Optio
     // 强调色/压在强调色上的字色按 config（口径同 card.html:paintOnAccent）；
     // 白墨不变，玻璃深浅按 settings.theme（Light=白纱浅玻璃 / Dark=黑纱深玻璃）
     let pal = Palette::new(cfg.settings.glass_alpha as f32, false)
+        .with_dark_text(!cfg.settings.text_light)
         .with_accent(cfg.settings.accent)
         .with_glass_dark(cfg.settings.theme != minicard_core::config::Theme::Light);
     minicard_shell::mlog!(

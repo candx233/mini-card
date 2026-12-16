@@ -98,8 +98,10 @@ pub struct MainState {
     pub glass_thickness: u32,
     pub glass_blur: u32,
     /// 玻璃深浅：true=深玻璃（黑纱）/ false=浅玻璃（白纱）。对应 settings.theme
-    /// 的 Dark / Light（System 按深算）。字色两档都是白墨，只有纱色不同。
+    /// 的 Dark / Light（System 按深算）。
     pub theme_dark: bool,
+    /// 文字深浅：true=白字 / false=深字。对应 settings.text_light。
+    pub text_light: bool,
     pub autostart: bool,
     pub close_to_tray: bool,
     pub notify: bool,
@@ -183,6 +185,7 @@ impl MainState {
         s.glass_thickness = cfg.settings.glass_alpha as u32;
         s.glass_blur = cfg.settings.glass_blur as u32;
         s.theme_dark = cfg.settings.theme != Theme::Light;
+        s.text_light = cfg.settings.text_light;
         s.autostart = cfg.settings.autostart;
         s.close_to_tray = cfg.settings.close_to_tray;
         s.notify = cfg.settings.notify_card;
@@ -211,6 +214,7 @@ impl MainState {
         } else {
             Theme::Light
         };
+        cfg.settings.text_light = self.text_light;
         cfg.settings.autostart = self.autostart;
         cfg.settings.close_to_tray = self.close_to_tray;
         cfg.settings.notify_card = self.notify;
@@ -270,6 +274,9 @@ impl MainState {
             } else {
                 Theme::Light
             };
+        }
+        if self.text_light != base.text_light {
+            cfg.settings.text_light = self.text_light;
         }
         if self.autostart != base.autostart {
             cfg.settings.autostart = self.autostart;
@@ -371,6 +378,7 @@ impl MainState {
             || self.glass_thickness != base.glass_thickness
             || self.glass_blur != base.glass_blur
             || self.theme_dark != base.theme_dark
+            || self.text_light != base.text_light
             || self.autostart != base.autostart
             || self.close_to_tray != base.close_to_tray
             || self.notify != base.notify
@@ -421,6 +429,7 @@ impl Default for MainState {
             glass_thickness: 45,
             glass_blur: 5,
             theme_dark: false,
+            text_light: true,
             autostart: true,
             close_to_tray: true,
             notify: true,
@@ -478,6 +487,7 @@ mod tests {
         assert_eq!(s.accent, [241, 151, 194]);
         assert_eq!((s.glass_thickness, s.glass_blur), (45, 5));
         assert!(s.theme_dark, "Dark 应映射为深玻璃");
+        assert!(s.text_light, "缺字段默认白字");
         let mut out = cfg.clone();
         s.apply_to_config(&mut out);
         assert_eq!(out.settings.theme, Theme::Dark);
@@ -496,6 +506,7 @@ mod tests {
         s.glass_thickness = 30;
         s.glass_blur = 12;
         s.theme_dark = true;
+        s.text_light = false;
         s.autostart = true;
         s.notify_per_app = 3;
         s.dock_enabled = true;
@@ -509,6 +520,7 @@ mod tests {
         assert_eq!(cfg.settings.glass_alpha, 30);
         assert_eq!(cfg.settings.glass_blur, 12);
         assert_eq!(cfg.settings.theme, Theme::Dark);
+        assert!(!cfg.settings.text_light, "深字应写回 text_light=false");
         assert!(cfg.settings.autostart);
         assert_eq!(cfg.settings.notify_max_per_app, 3);
         assert!(cfg.dock.enabled);

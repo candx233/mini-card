@@ -37,7 +37,7 @@ use std::cell::RefCell;
 use minicard_draw::color::Palette;
 use minicard_draw::layout::TextSpec;
 use minicard_draw::text::{Mode, TextEngine};
-use minicard_shell::gfx::Gfx;
+use minicard_shell::gfx::{BackdropMode, Gfx};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS;
@@ -486,7 +486,14 @@ pub fn show_with_size(
     let Ok(hwnd) = hwnd else {
         return None;
     };
-    let Ok(gfx) = Gfx::new(hwnd, m.w_px as u32, m.h_px as u32, dpi, RADIUS) else {
+    // 背板曲线跟玻璃深浅走：调色板的纱色即玻璃档（黑纱=深玻璃限亮 / 白纱=浅玻璃上提）
+    let backdrop_mode = if pal.veil.r < 0.5 {
+        BackdropMode::Darken
+    } else {
+        BackdropMode::Lift
+    };
+    let Ok(gfx) = Gfx::new_scaled_mode(hwnd, m.w_px as u32, m.h_px as u32, dpi, RADIUS, 1, backdrop_mode)
+    else {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }

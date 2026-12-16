@@ -59,8 +59,9 @@ fn run_blocking(rect: Rect) -> Option<usize> {
     }
     let te = TextEngine::from_system("Microsoft YaHei").ok()?;
     let cfg = minicard_core::config::Config::load();
-    // 菜单与卡片同口径：白墨 + 玻璃深浅按 settings.theme
+    // 菜单与卡片同口径：文字/玻璃深浅按 settings
     let pal = Palette::new(cfg.settings.glass_alpha as f32, false)
+        .with_dark_text(!cfg.settings.text_light)
         .with_accent(cfg.settings.accent)
         .with_glass_dark(cfg.settings.theme != minicard_core::config::Theme::Light);
     let items = menu_items();

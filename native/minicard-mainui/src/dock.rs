@@ -335,6 +335,7 @@ pub fn paint_content(
 
     // 与桌面 Dock 同一套材质/图标/运行点/铃铛：直接调 `paint_inner`（它不含 begin/end）
     let pal = Palette::new(st.glass_thickness as f32, false)
+        .with_dark_text(!st.text_light)
         .with_accent([accent.0, accent.1, accent.2])
         .with_glass_dark(st.theme_dark);
     let bitmaps: Vec<Option<ID2D1Bitmap1>> = data

@@ -20,7 +20,7 @@ use minicard_mainui::{
     PreviewData, NAV_ITEMS,
 };
 use minicard_mainui::desk::Anim;
-use minicard_shell::gfx::Gfx;
+use minicard_shell::gfx::{BackdropMode, Gfx};
 use minicard_ui::HitTable;
 use tauri::{AppHandle, Listener, Manager};
 use windows::core::{w, PCWSTR};
@@ -738,6 +738,15 @@ impl NativeMain {
         if (self.backdrop_sigma.get() - sigma).abs() > 0.01 {
             self.gfx.set_backdrop_sigma(sigma);
             self.backdrop_sigma.set(sigma);
+        }
+        // 预览洞背板曲线跟玻璃深浅走（浅=上提 / 深=限亮），切档时换一支 brush
+        let want_mode = if self.state.theme_dark {
+            BackdropMode::Darken
+        } else {
+            BackdropMode::Lift
+        };
+        if self.gfx.backdrop_mode() != want_mode {
+            self.gfx.set_backdrop_mode(want_mode);
         }
         let (page, nav) = if let Some(a) = &self.anim {
             let t = a.t0.elapsed().as_secs_f32() / PAGE_ANIM_SECS;
@@ -1939,6 +1948,8 @@ impl NativeMain {
             dock::ID_NOTIFY => self.state.dock_notify = !self.state.dock_notify,
             appearance::ID_THEME_LIGHT => self.state.theme_dark = false,
             appearance::ID_THEME_DARK => self.state.theme_dark = true,
+            appearance::ID_TEXT_LIGHT => self.state.text_light = true,
+            appearance::ID_TEXT_DARK => self.state.text_light = false,
             x if (appearance::ID_SW0..=appearance::ID_SW0 + 8).contains(&x) => {
                 self.state.accent = appearance::swatch(x - appearance::ID_SW0);
             }
@@ -2334,6 +2345,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         || (add_panel::ID_ADD0..add_panel::ID_ADD0 + 9).contains(&v)
                         || v == dock::ID_ENABLE
                         || v == appearance::ID_THEME_LIGHT
+                        || v == appearance::ID_TEXT_LIGHT
                 });
                 let cursor =
                     if id == Some(settings::ID_CITY_INPUT) {
