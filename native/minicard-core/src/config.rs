@@ -252,6 +252,17 @@ pub struct Dock {
     /// 关掉则退回独立通知卡（老行为）。
     #[serde(default = "default_true")]
     pub notify: bool,
+    /// Dock 系统状态区三格（0.1.7 E 段）：音频 / 网络 / 电量，默认全开；
+    /// 电量格在无电池机器上由运行期采样结果自动隐藏（见 sysstatus），
+    /// 这里关掉=用户明确不要。`#[serde(default)]` 结构体级缺省不够——
+    /// 旧配置缺字段时靠字段级 `default_true` 兜到 true（同 `notify` 口径），
+    /// `Default` 实现里也写 true，两边必须一致。
+    #[serde(default = "default_true")]
+    pub sys_audio: bool,
+    #[serde(default = "default_true")]
+    pub sys_network: bool,
+    #[serde(default = "default_true")]
+    pub sys_battery: bool,
     /// 边缘自动隐藏（P6，先只留字段，行为不实现）
     pub auto_hide: bool,
     pub items: Vec<DockItem>,
@@ -269,6 +280,9 @@ impl Default for Dock {
             z: ZOrder::Top,
             hide_desktop_icons: false,
             notify: true,
+            sys_audio: true,
+            sys_network: true,
+            sys_battery: true,
             auto_hide: false,
             items: Vec::new(),
         }
@@ -473,6 +487,32 @@ impl Dock {
         } else {
             0.0
         }
+    }
+
+    /// 系统状态区一个槽的占宽：一个图标宽 + 它与前一槽之间的分组间距（GAP + DIVIDER_EXTRA，
+    /// 与铃铛槽同一口径）。48 档 = 68。
+    pub fn sys_slot_extra(&self) -> f32 {
+        self.size as f32 + Self::GAP + Self::DIVIDER_EXTRA
+    }
+
+    /// 系统状态区**可见**槽数（不含铃铛）：音频/网络看开关，电量看开关且运行期确认有电池。
+    /// `has_battery=None`（首次采样前未知）时电量槽不占位——台式机从首帧起稳定；
+    /// 笔记本首次采样确认有电池后允许条变宽一次（绘制侧记住结果，不写配置）。
+    pub fn sys_slot_count(&self, has_battery: Option<bool>) -> usize {
+        self.sys_audio as usize
+            + self.sys_network as usize
+            + (self.sys_battery && has_battery == Some(true)) as usize
+    }
+
+    /// 状态槽总占宽（音频/网络/电量可见部分；不含铃铛）。
+    pub fn sys_extra(&self, has_battery: Option<bool>) -> f32 {
+        self.sys_slot_count(has_battery) as f32 * self.sys_slot_extra()
+    }
+
+    /// 右端槽总占宽（状态区 + 铃铛）：条宽/窗口几何从这里加。旧口径只有铃铛，
+    /// 三项全关且有电池确认后与改前逐项一致时，第二项为 0。
+    pub fn right_extra(&self, has_battery: Option<bool>) -> f32 {
+        self.sys_extra(has_battery) + self.bell_extra()
     }
 
     /// 铃铛槽中心相对**条左缘**的 x（静止态；不含侧向预留）。
@@ -1181,6 +1221,23 @@ native_cards = false
         let [w, h] = d7.window_size();
         assert_eq!((w, h), (444.0, 92.0), "窗口高 = 玻璃条 64 + 放大余量 28");
         assert_eq!(Dock::default().window_size()[1], 92.0);
+        // E 段三开关：Default 与旧配置缺字段（serde）都必须是 true，缺一处新装/升级就丢格子
+        let d0 = Dock::default();
+        assert!(d0.sys_audio && d0.sys_network && d0.sys_battery, "Default 三开关默认开");
+        let old: Dock = toml::from_str("enabled = true\n").expect("旧配置片断应可解析");
+        assert!(old.sys_audio && old.sys_network && old.sys_battery, "旧配置缺字段默认开");
+        // 槽数口径：has_battery 未知（None）不占位；确认有电池才算；三关时恒 0
+        assert_eq!(d0.sys_slot_count(None), 2, "未知电池时只有音频+网络");
+        assert_eq!(d0.sys_slot_count(Some(true)), 3);
+        assert_eq!(d0.sys_slot_count(Some(false)), 2);
+        let mut off = Dock::default();
+        off.sys_audio = false;
+        off.sys_network = false;
+        off.sys_battery = false;
+        assert_eq!(off.sys_slot_count(Some(true)), 0);
+        assert_eq!(off.sys_extra(Some(true)), 0.0);
+        assert_eq!(d0.sys_slot_extra(), 68.0, "48 档：48+12+8");
+        assert_eq!(d0.right_extra(Some(true)), 3.0 * 68.0 + d0.bell_extra(), "状态三槽 + 铃铛");
         // 尺寸档吸附（滑块 step 8，Rust 侧是最终闸门；中点向上取档）
         for (v, want) in [(0u8, 32u8), (31, 32), (33, 32), (35, 32), (36, 40), (44, 48), (48, 48), (52, 56), (55, 56), (200, 56)] {
             assert_eq!(d.snap_size(v), want, "图标档位吸附: {v} -> {want}");

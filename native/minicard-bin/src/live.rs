@@ -23,7 +23,9 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    keybd_event, ReleaseCapture, SetCapture, SetFocus, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use minicard_cards::{calendar, clock, disks, lunar, music, net, notify as notify_card, perf, pomo, todo, weather};
@@ -212,6 +214,15 @@ enum UiEvent {
     DockDrop { x: f32 },
     /// Dock 右键（窗内坐标 + 屏幕坐标：TrackPopupMenu 要屏幕点）
     DockMenu { x: f32, y: f32 },
+    /// 音频面板按下/拖动/抬手（窗内逻辑坐标；MOVE 只在滑条捕获中入队）
+    AudioDown { x: f32, y: f32 },
+    AudioMove { x: f32, y: f32 },
+    AudioUp,
+    /// 音频面板滚轮（只滚列表）
+    AudioWheel { delta: i32 },
+    /// 音频面板 Esc / 失焦（收起并归还焦点）
+    AudioEsc,
+    AudioFocusLost,
     /// 显示器增删 / DPI 变化（WM_DISPLAYCHANGE / WM_DPICHANGED）：0.1.3 保底重采样
     DisplayChanged,
     /// 关机/退出：把内存态同步落盘（参数只进日志，说明是谁要求的）
@@ -426,6 +437,14 @@ struct CardWin {
     /// `panel_pop_at` 比对，没变就不重复打合成器（见 `sync_panel_pop`）。
     /// 建窗即整窗全透明度 1.0，占位 (1, 1) 与建窗的恒等变换一致。
     panel_bd_last: (f32, f32),
+    /// 面板弹入锚点（窗内 DIP）：铃铛中线在面板内的投影（x）+ 底边（y），
+    /// `panel_show` 每次打开时按夹位结果重算——面板居中于铃铛、从铃铛中线长出
+    /// （用户 2026-12-16：页面的出现以按钮中线为主），被工作区夹偏时锚自动跟着偏。
+    /// 非面板卡恒为 (0, 0) 不用。
+    panel_anchor: (f32, f32),
+    /// 上一次实际写给合成器的锚点：动画中途 Dock 伸缩导致投影变化时要补写，
+    /// 不能因为 scale/alpha 没变就被 `sync_panel_pop` 的容差跳过。
+    panel_bd_anchor: (f32, f32),
     /// 下次重绘时刻（绝对 deadline：动画期按显示帧整步推进，静置按 refresh_ms）
     next_draw: Instant,
     /// 静置节拍（config 的 refresh_ms，钳到 200ms..60s）
@@ -1225,10 +1244,12 @@ fn panel_alpha_now(a: &PanelAnim, now: Instant) -> f32 {
     panel_pop_at(a, now).1
 }
 
-/// 弹入动画锚点（窗内 DIP）：右下角内缩 6px——任何缩放下右缘/底缘都不出窗
-/// （出窗就被窗口裁掉露硬边），视觉上从铃铛位置「长」出来。
-fn panel_pop_anchor(w: f32, h: f32) -> (f32, f32) {
-    (w - 6.0, h)
+/// 弹入动画锚点（窗内 DIP）：`(按钮中线 − 面板左缘, 底边)`，x 夹进 `[6, w−6]`。
+/// 面板中线对齐按钮中线，所以没被夹时锚点正是面板底边中心 `(w/2, h)`；被工作区
+/// 夹偏时投影跟着偏，生长原点始终钉在按钮中线上。锚点在窗内（含底边）时，
+/// 缩放后的内容框四缘恒在窗内（出窗就被窗口裁掉露硬边）。
+fn panel_pop_anchor(btn_cx: f32, panel_x: f32, w: f32, h: f32) -> (f32, f32) {
+    ((btn_cx - panel_x).clamp(6.0, w - 6.0), h)
 }
 
 /// 弹入变换的中间帧容差：小于半个千分位的抖动不值得打一次合成器。
@@ -1272,7 +1293,10 @@ fn panel_pop_should_apply(last: (f32, f32), next: (f32, f32)) -> bool {
 /// `Gfx` 还没重建回来时不更新缓存，重建完下一帧会自动补上（别学 σ 那条无条件更新）。
 fn sync_panel_pop(win: &mut CardWin, scale: f32, alpha: f32) {
     let target = panel_pop_target(scale, alpha);
-    if !panel_pop_should_apply(win.panel_bd_last, target) {
+    let value_changed = panel_pop_should_apply(win.panel_bd_last, target);
+    // 恒等变换与锚点无关；只有动画中间帧才需要把移动后的按钮中线重新写进 CenterPoint。
+    let anchor_changed = win.panel_bd_anchor != win.panel_anchor && target != (1.0, 1.0);
+    if !value_changed && !anchor_changed {
         return;
     }
     let Some(g) = win.gfx.as_ref() else {
@@ -1281,9 +1305,10 @@ fn sync_panel_pop(win: &mut CardWin, scale: f32, alpha: f32) {
     if target == (1.0, 1.0) {
         g.reset_pop_transform();
     } else {
-        g.set_pop_transform(panel_pop_anchor(win.w, win.h), target.0, target.1);
+        g.set_pop_transform(win.panel_anchor, target.0, target.1);
     }
     win.panel_bd_last = target;
+    win.panel_bd_anchor = win.panel_anchor;
 }
 
 /// 探针用：60fps 序列第 `frame` 帧的面板弹入 `(scale, alpha)`（与 live 动画同一套数学）。
@@ -1367,17 +1392,66 @@ fn bubble_geom(
     (cx, Some(top))
 }
 
-/// 面板贴靠位置（逻辑 px）：右缘对齐铃铛槽右缘（条右缘 − PAD），底边离条顶 `PANEL_GAP`。
-fn dock_panel_rect(cfg: &Config, w: f32, h: f32) -> (f32, f32, f32, f32) {
-    let t = minicard_cards::dock::Tokens::dock(&cfg.dock);
-    let bar_right = cfg.dock.cx + t.bar_w0 / 2.0;
+/// 铃铛中线的屏幕逻辑坐标（静止态几何）：Dock 窗左缘 = `cx − 窗宽/2`，
+/// 槽中心在窗内为 `geo.bell_cx`。面板位置与弹入锚点都以它为基准。
+fn dock_bell_cx(cfg: &Config, t: &minicard_cards::dock::Tokens) -> f32 {
+    let geo = t.geo(&cfg.dock, None, 0.0);
+    cfg.dock.cx - t.w / 2.0 + geo.bell_cx
+}
+
+/// 中线对齐用的屏幕逻辑坐标：Dock 窗真实原点（物理 px → 逻辑）+ **当前帧**铃铛槽中心。
+/// 不能拿静止态几何：指针压在 Dock 上时条会向两侧展开，右端槽整体跟着条右移
+/// （本机实测 24px），静止态中心会让面板/缩放锚点偏在按钮左侧。
+fn dock_bell_live_cx(geo_bell_cx: f32) -> Option<f32> {
+    let origin = (*DOCK_ORIGIN.lock().ok()?)?;
+    let s = origin.2 / 96.0;
+    if s <= 0.0 {
+        return None;
+    }
+    Some(origin.0 as f32 / s + geo_bell_cx)
+}
+
+/// 最近一次绘制的铃铛中线（逻辑 px）；Dock 尚未画过首帧时返回 None（退回静止态）。
+fn dock_bell_painted_cx() -> Option<f32> {
+    let (_, geo) = DOCK_SNAP.lock().ok()?.clone()?;
+    dock_bell_live_cx(geo.bell_cx)
+}
+
+/// 面板贴靠位置（逻辑 px）：**中线对齐铃铛中线**（用户 2026-12-16：页面的出现以按钮
+/// 的中线为主），底边离条顶 `PANEL_GAP`。返回 `(x, y, w, h, 实际采用的按钮中线)`。
+fn dock_panel_rect_at(cfg: &Config, w: f32, h: f32, bell_cx: f32) -> (f32, f32, f32, f32, f32) {
     let bar_top = cfg.dock.y + minicard_core::config::Dock::MARGIN;
     (
-        bar_right - minicard_core::config::Dock::PAD - w,
+        bell_cx - w / 2.0,
         bar_top - minicard_cards::dock::PANEL_GAP - h,
         w,
         h,
+        bell_cx,
     )
+}
+
+/// 静止态贴靠位置（建窗时/尚无运行期几何的兜底；真正打开前由 [`dock_panel_rect_live`] 重算）。
+fn dock_panel_rect(cfg: &Config, w: f32, h: f32) -> (f32, f32, f32, f32, f32) {
+    // 按真实电量解析槽宽（台式机不算电量槽时与上版逐像素一致；未知时按未采样口径）
+    let t = minicard_cards::dock::Tokens::dock_with_power(&cfg.dock, &sys_power());
+    dock_panel_rect_at(cfg, w, h, dock_bell_cx(cfg, &t))
+}
+
+/// 用 Dock 的实时铃铛中线算贴靠位置；没有运行期几何时退回静止态。
+fn dock_panel_rect_live(cfg: &Config, w: f32, h: f32) -> (f32, f32, f32, f32, f32) {
+    let rest = dock_panel_rect(cfg, w, h);
+    let bell_cx = dock_bell_painted_cx().unwrap_or(rest.4);
+    dock_panel_rect_at(cfg, w, h, bell_cx)
+}
+
+/// 面板水平位置：中线对齐 `btn_cx`，整宽夹进工作区（单位与参数一致，逻辑 px）。
+/// 只返回面板 x；按钮的真实中线仍由调用方保留，供弹入锚点投影到窗内正确位置。
+fn center_panel_in_work(btn_cx: f32, w: f32, work: Option<(f32, f32)>) -> f32 {
+    let x = btn_cx - w / 2.0;
+    match work {
+        Some((lo, wr)) => x.clamp(lo, (wr - w).max(lo)),
+        None => x,
+    }
 }
 
 /// 应用名 → Dock 条目：先精确（不区分大小写），再互相包含取最长匹配。
@@ -1425,8 +1499,16 @@ fn spawn_notify_panel(
     blur: f32,
     dpi_sys: f32,
 ) -> Result<CardWin> {
-    let (x, y, w, h) = dock_panel_rect(cfg, NOTIFY_PANEL_W, NOTIFY_PANEL_H);
+    let (mut x, y, w, h, bell_cx) = dock_panel_rect(cfg, NOTIFY_PANEL_W, NOTIFY_PANEL_H);
     let s0 = dpi_sys / 96.0;
+    // 出生即夹进工作区（居中于铃铛在右缘时溢出）：出生点在最终 rect，别学先建后搬的黑角坑
+    if let Some((wl, _t, wr, _b)) =
+        work_area_at((bell_cx * s0).round() as i32, ((y + h) * s0).round() as i32)
+    {
+        let lo = wl as f32 / s0;
+        let hi = (wr as f32 / s0 - w).max(lo);
+        x = x.clamp(lo, hi);
+    }
     let px = (x * s0).round() as i32;
     let py = (y * s0).round() as i32;
     let pw = (w * s0).round() as i32;
@@ -1495,6 +1577,8 @@ fn spawn_notify_panel(
         panel_anim: None,
         panel_sigma: 0.0,
         panel_bd_last: (1.0, 1.0),
+        panel_anchor: panel_pop_anchor(bell_cx, x, w, h),
+        panel_bd_anchor: (0.0, 0.0),
         next_draw: now,
         refresh: Duration::from_millis(1000),
         timing: crate::display::detect(hwnd),
@@ -1529,8 +1613,14 @@ fn panel_show(wins: &mut [CardWin], cfg: &Config) {
         st.target = 0.0;
     }
     let now = Instant::now();
-    let (x, y, w, h) = dock_panel_rect(cfg, win.w, win.h);
+    // 按钮中线取 Dock 当前画面里的位置（悬停展开后右移），不能用静止态几何。
+    let (_, y, w, h, bell_cx) = dock_panel_rect_live(cfg, win.w, win.h);
     let s = win.dpi / 96.0;
+    // 中线对齐铃铛中线；铃铛靠右缘时整宽夹回工作区（夹偏多少锚点偏多少，
+    // 生长原点仍钉在按钮中线上）
+    let bounds = work_area(win.hwnd).map(|(wl, _t, wr, _b)| (wl as f32 / s, wr as f32 / s));
+    let x = center_panel_in_work(bell_cx, w, bounds);
+    win.panel_anchor = panel_pop_anchor(bell_cx, x, w, h);
     unsafe {
         let _ = SetWindowPos(
             win.hwnd,
@@ -1601,6 +1691,43 @@ fn panel_show(wins: &mut [CardWin], cfg: &Config) {
     PANEL_OPEN.store(true, Ordering::Relaxed);
     *PANEL_LEAVE.lock().unwrap() = None;
     minicard_shell::mlog!("通知面板：打开");
+}
+
+/// Dock 每帧的实时几何 → 通知面板水平跟随铃铛中线。
+///
+/// 指针移进/移出 Dock 时条宽按 ease 连续变化，铃铛槽不是钉在屏幕上不动；面板若只在打开
+/// 那一刻定位，开着期间就会和按钮错开（点击时指针仍压在铃铛上 → 展开态；移进面板后
+/// Dock 收回 → 静止态）。这里只动水平位置，垂直位置/开合动画不变；开合动画中的锚点
+/// 同步更新（`sync_panel_pop` 会补写 CenterPoint）。收起途中（`PANEL_OPEN=false`）冻结。
+fn track_notify_on_bell(wins: &mut [CardWin], geo: &minicard_cards::dock::Geo) {
+    if !PANEL_OPEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(win) = wins.iter_mut().find(|w| w.panel) else { return };
+    let Some(bell_cx) = dock_bell_live_cx(geo.bell_cx) else { return };
+    let s = win.dpi / 96.0;
+    if s <= 0.0 {
+        return;
+    }
+    let bounds = work_area(win.hwnd).map(|(wl, _t, wr, _b)| (wl as f32 / s, wr as f32 / s));
+    let x = center_panel_in_work(bell_cx, win.w, bounds);
+    let px = (x * s).round() as i32;
+    let mut wr = RECT::default();
+    unsafe {
+        if GetWindowRect(win.hwnd, &mut wr).is_ok() && wr.left != px {
+            let _ = SetWindowPos(
+                win.hwnd,
+                None,
+                px,
+                wr.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    // 用真实落地的整像素左缘重算锚点，避免合成器中心点与窗位出现亚像素错位。
+    win.panel_anchor = panel_pop_anchor(bell_cx, px as f32 / s, win.w, win.h);
 }
 
 /// 收起面板：`PANEL_OPEN` 立即置 false（外部点击/热键/自动收起的语义不变），
@@ -1677,6 +1804,876 @@ fn panel_toggle(wins: &mut [CardWin], cfg: &Config) {
         panel_hide(wins);
     } else {
         panel_show(wins, cfg);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 音频面板（E3）：独立窗口，不复用通知面板（专用 360×460、靠离开收起、没有滑条/列表）。
+// 它是**可激活的前台临时弹层**：打开时记录原前台窗口，Esc/失焦关闭并归还焦点；
+// 与通知面板互斥（开一个收另一个，互斥点在 DockClick 分支与 AudioPanel::show 里）。
+// 布局/绘制/命中在 `minicard_cards::audiopanel`，这里只管窗口与命令。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 系统状态采样句柄（绘制进程内单例；worker 在 core::sysstatus）。
+static SYS: Mutex<Option<minicard_core::sysstatus::SysHandle>> = Mutex::new(None);
+/// 音频面板窗口（常驻、默认隐藏；与通知面板同一套「先建好再开合」）
+static APANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+static APANEL_OPEN: AtomicBool = AtomicBool::new(false);
+/// 滑条拖动中（捕获中）：wndproc 据此决定要不要把 MOVE 转发成事件
+static APANEL_CAPTURED: AtomicBool = AtomicBool::new(false);
+
+fn sys_init() {
+    let mut g = SYS.lock().unwrap();
+    if g.is_none() {
+        *g = Some(minicard_core::sysstatus::SysHandle::start());
+    }
+}
+
+fn sys_snapshot() -> Option<minicard_core::sysstatus::SysSnapshot> {
+    SYS.lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.snapshot()))
+}
+
+fn sys_power() -> minicard_core::sysstatus::PowerState {
+    sys_snapshot()
+        .map(|s| s.power)
+        .unwrap_or_default()
+}
+
+fn sys_with<T>(f: impl FnOnce(&minicard_core::sysstatus::SysHandle) -> T) -> Option<T> {
+    let g = SYS.lock().ok()?;
+    g.as_ref().map(f)
+}
+
+/// 面板窗出生即在最终 rect（同通知面板建法）：先在 (0,0) 建窗再搬动/改尺寸，
+/// 背板取样区域会错位、顶角留黑块（2026-12-16 实测：12×12 黑角）；整窗新建无此问题。
+/// 创建失败返回 Err，调用方保留旧窗。
+#[allow(clippy::too_many_arguments)]
+fn ap_create(
+    cls: PCWSTR,
+    hinst: windows::Win32::Foundation::HMODULE,
+    cfg: &Config,
+    blur: f32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dpi_sys: f32,
+) -> Result<(HWND, Gfx, f32)> {
+    use minicard_cards::audiopanel as ap;
+    // 可激活：不能带 WS_EX_NOACTIVATE（那是通知面板不抢焦点的路子，这里要接管焦点）。
+    // NOREDIRECTIONBITMAP 与通知/卡片同一套 WUC 直呈口径：带重定向表面时 DWM 会先呈现
+    // 整窗旧画面，合成器对两层 sprite 的缩放/淡入既慢一拍又可能被盖住。
+    // 临时前台弹层恒置顶：Dock 本身在 Desktop 档（壁纸之上、普通窗口之下）时，
+    // 若面板跟着插回桌面层，就会被当前打开的窗口整块盖住——窗口存在、焦点也有，
+    // 但用户看不见（实测 cfg dock.z=Desktop 的真机路径）。它只在打开期间可见，收起即隐藏。
+    let ex = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST;
+    let title: Vec<u16> = "MiniCardLive · DockAudioPanel"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex,
+            cls,
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            x,
+            y,
+            w.max(1),
+            h.max(1),
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )?
+    };
+    let dpi = {
+        let d = unsafe { GetDpiForWindow(hwnd) };
+        if d == 0 { dpi_sys as u32 } else { d }
+    } as f32;
+    let s = dpi / 96.0;
+    let mut gfx = Gfx::new_scaled_mode(
+        hwnd,
+        (w as f32 * 1.0).round() as u32,
+        (h as f32 * 1.0).round() as u32,
+        dpi,
+        ap::RADIUS,
+        ss_factor(),
+        glass_backdrop_mode(cfg.settings.theme),
+    )?;
+    let _ = s;
+    gfx.text_dx = 0.0;
+    gfx.set_backdrop_sigma(blur);
+    Ok((hwnd, gfx, dpi))
+}
+
+/// 把临时弹层可靠地提到前台并接住键盘焦点。
+///
+/// 仅 `SetForegroundWindow` 在 Windows 前台锁下可能静默失败（调用进程刚被别的应用抢过
+/// 焦点时）：窗口虽显示出来，Esc 仍发给身后的应用，失焦收起也收不到。
+/// 先走正常激活；被前台锁拒绝时补一次真实的 Alt 轻敲——系统把这次输入记到本进程后，
+/// 再 SetForegroundWindow 就能走正常的激活/焦点消息链。不用 AttachThreadInput：
+/// 那会改变线程输入队列的归属，解绑后本窗收不到后续 WM_KILLFOCUS。
+fn activate_audio_panel(hwnd: HWND) {
+    unsafe {
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            let vk = VK_MENU.0 as u8;
+            keybd_event(vk, 0, KEYBD_EVENT_FLAGS(0), 0);
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        if GetForegroundWindow() == hwnd {
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+}
+
+struct AudioPanel {
+    hwnd: HWND,
+    gfx: Option<Gfx>,
+    /// 建窗参数（show/relayout 时按最终 rect 整窗新建，见 ap_create 的注释）
+    cls: PCWSTR,
+    hinst: windows::Win32::Foundation::HMODULE,
+    dpi: f32,
+    /// 当前窗高（逻辑 px；宽恒 audiopanel::PANEL_W）
+    h: f32,
+    /// 当前窗左上（物理 px）
+    x_px: i32,
+    y_px: i32,
+    open: bool,
+    prev_fg: isize,
+    /// 当前显示滚动量（动画值）与目标（滚轮/翻页改目标，tick 逐帧趋近——连贯动画）
+    scroll: f32,
+    scroll_target: f32,
+    /// 滚动条拖拽中：(按下时 y, 按下时目标滚动量)
+    sb_drag: Option<(f32, f32)>,
+    last_tick: Instant,
+    hover: minicard_cards::audiopanel::Hover,
+    dragging: bool,
+    drag_value: f32,
+    last_send: Instant,
+    /// 最近一次实际发给 worker 的音量（节流期可落后于 `drag_value`）
+    last_sent_volume: f32,
+    /// 那次发送时已看到的快照序号：只有更新的快照才拿来确认落定
+    last_send_seq: u64,
+    /// 松手后待回读确认的乐观音量（None = 直接按快照画）
+    pending_volume: Option<f32>,
+    /// 静音钮乐观态：(目标态, 发起时快照序号, 发起时刻)
+    pending_mute: Option<(bool, u64, Instant)>,
+    last_sigma: f32,
+    /// 开合动画中收到的布局变高（设备列表刚到）推迟到动画结束再整窗重排，
+    /// 避免动画中途重建合成根导致缩放重置/闪整窗。
+    relayout_deferred: bool,
+    /// 等确认的切换：(is_input, 行下标, 目标 id, 发起时刻)
+    pending: Option<(bool, usize, String, Instant)>,
+    last_seq: u64,
+    layout: minicard_cards::audiopanel::Layout,
+    snap: Option<minicard_core::sysstatus::SysSnapshot>,
+    devices_refresh_sent: bool,
+    /// 开合动画（与通知面板同一套 `PanelAnim`：打开 440ms 从按钮长大、收起 260ms
+    /// 缩小淡出，窗口几何不动、合成器两层锁步，见 `sync_ap_pop`）
+    anim: Option<PanelAnim>,
+    /// 上一次写给合成器的 (缩放, 透明度)；整窗重建后回 (1, 1)（新窗恒等变换）
+    pop_last: (f32, f32),
+    /// 弹入锚点（窗内逻辑 DIP）：x = 音频格中心在面板内的投影、y = 面板底边——
+    /// 面板从 Dock 音频钮「长」出来，与通知面板锚铃铛中线同一手法
+    anchor: (f32, f32),
+    /// 玻璃起雾系数（`panel_fog_k` 上次实际写入的档位；静止恒为 1）
+    fog_k: f32,
+    /// 有一帧必须画（整窗重建后新表面空白、刚 show）：tick 见到就画并清除，
+    /// 不等快照序号变化（序号没变时旧逻辑要等设备刷新回执才画得出第一帧）
+    paint_pending: bool,
+    /// 面板所在显示器的刷新率（滚动趋近/开合动画按显示帧唤醒主循环用）
+    timing: DisplayTiming,
+}
+
+impl AudioPanel {
+    fn spawn(
+        cls: PCWSTR,
+        hinst: windows::Win32::Foundation::HMODULE,
+        cfg: &Config,
+        blur: f32,
+        dpi_sys: f32,
+    ) -> Result<Self> {
+        use minicard_cards::audiopanel as ap;
+        let lay0 = ap::Layout::compute(&minicard_core::sysstatus::AudioState::default(), 0.0);
+        let s0 = dpi_sys / 96.0;
+        let pw = (ap::PANEL_W * s0).round() as i32;
+        let ph = (lay0.h * s0).round() as i32;
+        // 初始窗只是占位（首次 show 会按最终 rect 整窗新建，见 ap_create 注释）
+        let (hwnd, gfx, dpi) = ap_create(cls, hinst, cfg, blur, 0, 0, pw, ph, dpi_sys)?;
+        APANEL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        let h0 = lay0.h;
+        Ok(Self {
+            hwnd,
+            gfx: Some(gfx),
+            cls,
+            hinst,
+            dpi,
+            h: lay0.h,
+            x_px: 0,
+            y_px: 0,
+            open: false,
+            prev_fg: 0,
+            scroll: 0.0,
+            scroll_target: 0.0,
+            sb_drag: None,
+            last_tick: Instant::now(),
+            hover: ap::Hover::None,
+            dragging: false,
+            drag_value: 0.0,
+            last_send: Instant::now(),
+            last_sent_volume: 0.0,
+            last_send_seq: 0,
+            pending_volume: None,
+            pending_mute: None,
+            last_sigma: blur,
+            relayout_deferred: false,
+            pending: None,
+            last_seq: 0,
+            layout: lay0,
+            snap: None,
+            devices_refresh_sent: false,
+            anim: None,
+            pop_last: (1.0, 1.0),
+            anchor: (ap::PANEL_W - 6.0, h0),
+            fog_k: 1.0,
+            paint_pending: false,
+            timing: crate::display::detect(hwnd),
+        })
+    }
+
+    fn scale(&self) -> f32 {
+        self.dpi / 96.0
+    }
+
+    /// 整窗新建到指定 rect（旧窗销毁在后）：新窗出生即最终位置/尺寸，避开
+    /// 「先建后搬」造成的背板顶角黑块。新窗建失败 → 保留旧窗不动。
+    fn rebuild(&mut self, x: i32, y: i32, w_px: i32, h_px: i32, cfg: &Config, blur: f32) -> bool {
+        let Ok((hwnd, gfx, dpi)) = ap_create(self.cls, self.hinst, cfg, blur, x, y, w_px, h_px, self.dpi) else {
+            minicard_shell::mlog!("音频面板：重建窗口失败，保留旧窗");
+            return false;
+        };
+        if let Some(old) = &self.gfx {
+            old.detach();
+        }
+        self.gfx = None;
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+        self.hwnd = hwnd;
+        self.gfx = Some(gfx);
+        self.dpi = dpi;
+        self.x_px = x;
+        self.y_px = y;
+        self.last_sigma = blur;
+        // 新窗是恒等变换 + 配置 σ（ap_create 里设的）：动画缓存回静止档，
+        // 动画中途被重建时下一 tick 的 anim_step 会把当前帧重新同步上去
+        self.fog_k = 1.0;
+        self.pop_last = (1.0, 1.0);
+        self.paint_pending = true;
+        self.timing = crate::display::detect(self.hwnd);
+        self.dragging = false;
+        self.sb_drag = None;
+        self.pending_volume = None;
+        self.pending_mute = None;
+        self.relayout_deferred = false;
+        APANEL_CAPTURED.store(false, Ordering::Relaxed);
+        APANEL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        true
+    }
+
+    /// 按当前快照重算布局；高度变了就整窗新建并保持**底边**不动（锚在条顶上方，不能跳位）。
+    fn relayout(&mut self, snap: &minicard_core::sysstatus::SysSnapshot, blur: f32, cfg: &Config) {
+        use minicard_cards::audiopanel as ap;
+        let want_h = ap::Layout::compute(&snap.audio, self.scroll).h;
+        // 开合动画中绝不换窗：重建 = 新合成根 + 恒等变换，会把正在跑的缩放/透明度整段打断。
+        // 第一次打开时设备列表可能比 show 晚到几毫秒；此时先记下，动画落定后按最终高度
+        // 一次性重排（tick 里补做）。
+        if self.open && self.anim.is_some() && (want_h - self.h).abs() >= 0.5 {
+            self.relayout_deferred = true;
+            return;
+        }
+        let lay = ap::Layout::compute(&snap.audio, self.scroll);
+        self.scroll = lay.scroll;
+        self.scroll_target = self.scroll_target.clamp(0.0, lay.scroll_max);
+        let new_h = lay.h;
+        self.layout = lay;
+        if (new_h - self.h).abs() < 0.5 || !self.open {
+            self.h = new_h;
+            self.relayout_deferred = false;
+            return;
+        }
+        self.relayout_deferred = false;
+        let s = self.scale();
+        let w_px = (ap::PANEL_W * s).round() as i32;
+        let h_px = (new_h * s).round() as i32;
+        // 底边锚：旧底边（物理）− 新高
+        let old_bottom = self.y_px + (self.h * s).round() as i32;
+        let new_y = old_bottom - h_px;
+        self.h = new_h;
+        // 锚点 y 恒是当前底边（高度变了跟着变；x 在面板内投影不变）
+        self.anchor.1 = new_h;
+        if self.rebuild(self.x_px, new_y, w_px, h_px, cfg, blur) {
+            // 新窗默认隐藏：立刻显示并抢回焦点（重建前就是焦点所有者）
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            activate_audio_panel(self.hwnd);
+            // 始终压在普通窗口之上（见 ap_create）；不复用 Dock 的 Desktop 层插入。
+            apply_z(self.hwnd, minicard_core::config::ZOrder::Top);
+        }
+    }
+
+    /// 打开：锚在音频格上方（底边离条顶 PANEL_GAP）+ 横向夹回工作区 → 显示并抢焦点。
+    /// `anchor_cx_px`/`bar_top_px`/`work` 都是**物理 px**；窗口整窗新建在最终 rect。
+    /// 与通知面板同一套开合动画：显示前把锁步变换落到起位（0.80 倍 + 0.18 透明度，
+    /// 锚在音频钮中线上），随后 440ms 弹簧长到整窗、玻璃同步起雾。
+    fn show(
+        &mut self,
+        anchor_cx_px: i32,
+        bar_top_px: i32,
+        work: (i32, i32, i32, i32),
+        cfg: &Config,
+        blur: f32,
+    ) {
+        use minicard_cards::audiopanel as ap;
+        sys_init();
+        // 端点列表只在面板打开时重建（goal E1）。首次打开时先发刷新并等它落进快照
+        // （通常几毫秒，最多 150ms），让窗口一出生就是带完整设备列表的最终高度：
+        // 否则首帧只有标题+滑条，列表晚到会在 440ms 开场动画中途触发整窗重建，动画直接断掉。
+        let _ = sys_with(|h| h.refresh_devices());
+        let wait_until = Instant::now() + Duration::from_millis(150);
+        let snap = loop {
+            let snap = sys_snapshot().unwrap_or_default();
+            if snap.audio.endpoints_loaded || Instant::now() >= wait_until {
+                break snap;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        self.snap = Some(snap.clone());
+        self.last_seq = snap.seq;
+        let lay = ap::Layout::compute(&snap.audio, self.scroll);
+        self.scroll = lay.scroll;
+        self.scroll_target = self.scroll;
+        self.sb_drag = None;
+        self.h = lay.h;
+        self.layout = lay;
+        let s = self.dpi / 96.0;
+        let w_px = (ap::PANEL_W * s).round() as i32;
+        let h_px = (self.h * s).round() as i32;
+        let gap_px = (minicard_cards::dock::PANEL_GAP * s).round() as i32;
+        let x = (anchor_cx_px - w_px / 2).clamp(work.0, (work.2 - w_px).max(work.0));
+        // 高度挤不进条上方时贴工作区顶（不飞出屏幕外丢窗）
+        let y = (bar_top_px - gap_px - h_px).max(work.1);
+        // 弹入锚点：音频格中心在面板内的 x（面板被工作区夹过就跟着夹进面板）、底边——
+        // 面板从钮「长」出来，与通知面板对齐铃铛中线同一口径
+        let anchor_x = ((anchor_cx_px - x) as f32 / s).clamp(6.0, ap::PANEL_W - 6.0);
+        self.anchor = (anchor_x, self.h);
+        // 起点进度/透明度（必须在整窗重建前读，重建换窗会丢动画态）：隐藏 = 0/0.18
+        //（点下去就看得见）；收起途中 = 当前值接着长（不回跳）；已经开着 = 1/1（不重播）
+        let now = Instant::now();
+        let was_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let (cur, alpha_from) = if !was_visible {
+            (0.0, PANEL_OPEN_ALPHA0)
+        } else {
+            match self.anim.as_ref() {
+                Some(a) => (panel_anim_progress(a, now), panel_alpha_now(a, now)),
+                None => (1.0, 1.0),
+            }
+        };
+        // 打开前的焦点窗口（收起时归还）：当前前台就是面板自己时别覆盖（重复 show 会把
+        // prev_fg 记成面板自己，收起时把焦点还给已隐藏的窗 = 焦点丢失）
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        if fg != APANEL_HWND.load(Ordering::Relaxed) {
+            self.prev_fg = fg;
+        }
+        self.rebuild(x, y, w_px, h_px, cfg, blur);
+        // 开合动画：锁步变换先落到起位再 ShowWindow（否则合成器先呈现一帧整窗旧画面）；
+        // 新开时玻璃 σ 归零起雾从清晰起步，收起途中反向长大则接住当前雾度不跳变
+        if cur < 0.999 {
+            self.anim = Some(PanelAnim {
+                t0: now,
+                from: cur,
+                to: 1.0,
+                secs: panel_secs(cur, 1.0),
+                alpha_from,
+                anchored: false,
+            });
+            self.sync_ap_pop(panel_scale(cur), alpha_from);
+            if !was_visible {
+                if let Some(g) = self.gfx.as_ref() {
+                    g.set_backdrop_sigma(0.0);
+                }
+                self.last_sigma = 0.0;
+                self.fog_k = 0.0;
+            }
+        } else {
+            self.anim = None;
+        }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+        }
+        activate_audio_panel(self.hwnd);
+        // 始终压在普通窗口之上（见 ap_create）；不复用 Dock 的 Desktop 层插入。
+        apply_z(self.hwnd, minicard_core::config::ZOrder::Top);
+        self.open = true;
+        self.dragging = false;
+        self.pending = None;
+        self.relayout_deferred = false;
+        self.pending_volume = None;
+        self.pending_mute = None;
+        // 本轮刷新已经发过；worker 回执晚到也由 relayout 的动画期延后保护。
+        self.devices_refresh_sent = true;
+        self.paint_pending = true;
+        APANEL_OPEN.store(true, Ordering::Relaxed);
+        APANEL_CAPTURED.store(false, Ordering::Relaxed);
+        minicard_shell::mlog!("音频面板：打开");
+    }
+
+    /// 收起：先把焦点还给打开前的窗口（已不存在就只藏窗），窗口再跑一遍缩小淡出
+    /// （与通知面板同一条收起曲线，260ms 后才真正 SW_HIDE）。`open` 立即置 false：
+    /// 期间再点音频格 = 从当前进度反向长大（`show` 接住，不跳变）；重复收起
+    ///（失焦/点外紧跟着到）在动画跑完前直接 no-op，不会接着又弹出来。
+    fn hide(&mut self) {
+        self.close(true);
+    }
+
+    /// 失焦收起：焦点已经被用户点到别的窗口了，不再把它抢回旧窗口。
+    fn hide_on_focus_lost(&mut self) {
+        self.close(false);
+    }
+
+    fn close(&mut self, restore_focus: bool) {
+        if !self.open {
+            return;
+        }
+        let now = Instant::now();
+        let (cur, alpha_from) = match self.anim.as_ref() {
+            Some(a) => (panel_anim_progress(a, now), panel_alpha_now(a, now)),
+            None => (1.0, 1.0),
+        };
+        self.open = false;
+        self.dragging = false;
+        self.sb_drag = None;
+        self.pending_volume = None;
+        self.pending_mute = None;
+        self.relayout_deferred = false;
+        APANEL_OPEN.store(false, Ordering::Relaxed);
+        APANEL_CAPTURED.store(false, Ordering::Relaxed);
+        if restore_focus {
+            unsafe {
+                if self.prev_fg != 0 {
+                    let prev = HWND(self.prev_fg as *mut _);
+                    let alive = IsWindow(Some(prev)).as_bool();
+                    if alive && prev != self.hwnd {
+                        let _ = SetForegroundWindow(prev);
+                    }
+                }
+            }
+        }
+        if cur <= 0.001 {
+            self.anim = None;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        } else {
+            self.anim = Some(PanelAnim {
+                t0: now,
+                from: cur,
+                to: 0.0,
+                secs: panel_secs(cur, 0.0),
+                alpha_from,
+                anchored: false,
+            });
+            self.last_tick = now;
+        }
+        minicard_shell::mlog!("音频面板：收起");
+    }
+
+    fn send_volume(&mut self, v: f32, force: bool) {
+        let now = Instant::now();
+        if !force && now.duration_since(self.last_send) < Duration::from_millis(30) {
+            return;
+        }
+        let v = v.clamp(0.0, 1.0);
+        self.last_send = now;
+        self.last_sent_volume = v;
+        // `last_seq` 是本拍已消化的快照序号：只有比它新的回读才算这次写入的确认。
+        self.last_send_seq = self.last_seq;
+        self.pending_volume = Some(v);
+        let _ = sys_with(|h| h.set_volume(v));
+    }
+
+    fn ui_state(&self) -> minicard_cards::audiopanel::Ui {
+        use minicard_cards::audiopanel as ap;
+        ap::Ui {
+            hover: self.hover,
+            dragging: self.dragging,
+            drag_value: self.drag_value,
+            pending_volume: if self.dragging { None } else { self.pending_volume },
+            muted_override: self.pending_mute.map(|(m, _, _)| m),
+            pending: self.pending.as_ref().map(|(is_input, idx, _, _)| (*is_input, *idx)),
+            error: self.snap.as_ref().and_then(|s| s.last_error.clone()),
+        }
+    }
+
+    fn paint(&self, te: &TextEngine, pal: &Palette) {
+        let Some(g) = &self.gfx else { return };
+        let Some(snap) = &self.snap else { return };
+        let _ = minicard_cards::audiopanel::paint(g, te, pal, &snap.audio, &self.layout, &self.ui_state());
+    }
+
+    /// 把弹入变换锁步写进合成器（背板+内容同 Scale/Opacity、同一提交生效；
+    /// 与通知面板的 `sync_panel_pop` 同一口径，宿主换成 AudioPanel、锚点换到音频钮）。
+    /// 终态 (1, 1) 精确复位恒等变换（残余缩放会让合成器持续重采样、文字发虚）。
+    fn sync_ap_pop(&mut self, scale: f32, alpha: f32) {
+        let target = panel_pop_target(scale, alpha);
+        if !panel_pop_should_apply(self.pop_last, target) {
+            return;
+        }
+        let Some(g) = self.gfx.as_ref() else { return };
+        if target == (1.0, 1.0) {
+            g.reset_pop_transform();
+        } else {
+            g.set_pop_transform(self.anchor, target.0, target.1);
+        }
+        self.pop_last = target;
+    }
+
+    /// 开合动画推进一步（通知面板 `panel_anim_step` 的同源版）：首拍把时间基预跑一帧
+    ///（第一帧就不是全透明）、同步合成器变换与玻璃起雾；收起跑完才真正 SW_HIDE 并复位。
+    fn anim_step(&mut self, now: Instant, blur: f32) {
+        // 先把这一拍要用的量在借用 anim 的块里算完，再动 self 其他字段（避借用打架）
+        let stepped = {
+            let Some(a) = self.anim.as_mut() else { return };
+            if !a.anchored {
+                a.t0 = now
+                    .checked_sub(Duration::from_secs_f32(PANEL_PREROLL_S))
+                    .unwrap_or(now);
+                a.anchored = true;
+            }
+            let opening = a.to >= 0.5;
+            let u = (now.duration_since(a.t0).as_secs_f32() / a.secs.max(1e-4)).clamp(0.0, 1.0);
+            let p = panel_anim_progress(a, now);
+            // 玻璃起雾：开 = 时间正走（清晰→磨砂），收 = 反走（磨砂→清晰），与通知面板同曲线
+            let fog = panel_fog_k(if opening { u } else { 1.0 - u });
+            let done = if opening { p >= 0.999 } else { p <= 0.001 };
+            (opening, done, fog, panel_pop_at(a, now))
+        };
+        let (opening, done, fog, (scale, alpha)) = stepped;
+        if (self.fog_k - fog).abs() > 0.002 {
+            if let Some(g) = self.gfx.as_ref() {
+                g.set_backdrop_sigma(blur * fog);
+            }
+            self.fog_k = fog;
+            self.last_sigma = blur * fog;
+        }
+        self.sync_ap_pop(scale, alpha);
+        if !done {
+            return;
+        }
+        self.anim = None;
+        if opening {
+            // 展开到位：变换的精确复位与 σ 回配置值已由上面同步块处理（u=1 时 fog=1）
+            self.fog_k = 1.0;
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            // 藏窗后变换回恒等，下一段开合从干净状态起（新开还会重建整窗，这里是兜底）
+            self.sync_ap_pop(1.0, 1.0);
+            self.fog_k = 1.0;
+        }
+        minicard_shell::mlog!(
+            "音频面板：{}完成",
+            if opening { "展开" } else { "收起" }
+        );
+    }
+
+    /// 这几拍主循环还得按显示帧尽快醒来吗：开合动画中、或列表滚动还在趋近目标。
+    /// 静置零唤醒（tick 内按脏判绘）；以前这里没有登记，循环末尾只搭 50ms 兜底
+    /// 节拍，滚动动画每秒只走 ~20 帧——用户实报「滚动帧数很低」就是这个。
+    fn wants_frame(&self) -> bool {
+        self.anim.is_some()
+            || (self.open && (self.scroll - self.scroll_target).abs() > 0.05)
+    }
+
+    fn frame_step(&self) -> Duration {
+        self.timing.frame_step()
+    }
+
+    /// 每循环一拍调用（面板开着时）：快照变了/hover 变了才重绘（静置零绘制）。
+    /// 收起动画期间 `open` 已是 false 但窗还可见，照样推进动画；刚 show/重建后
+    /// 有一帧必须要画（`paint_pending`），不等快照序号变化。
+    /// 返回 true = 这一拍画了（调用方据此别让 Dock 长睡，面板跟手优先）。
+    fn tick(&mut self, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) -> bool {
+        use minicard_cards::audiopanel as ap;
+        if !self.open && self.anim.is_none() {
+            self.last_tick = Instant::now();
+            return false;
+        }
+        let now = Instant::now();
+        let mut dirty = false;
+        let dt = self.last_tick.elapsed().as_secs_f32();
+        self.last_tick = now;
+        if self.open {
+            // 拖动期间被 30ms 节流吞掉的中间值：指针停住也要补发最后一次，系统音量才会跟上手柄。
+            if self.dragging
+                && (self.last_sent_volume - self.drag_value).abs() > 0.001
+                && now.duration_since(self.last_send) >= Duration::from_millis(30)
+            {
+                self.send_volume(self.drag_value, false);
+            }
+            let snap = sys_snapshot().unwrap_or_default();
+            if snap.seq != self.last_seq {
+                self.last_seq = snap.seq;
+                self.snap = Some(snap.clone());
+                self.relayout(&snap, blur, cfg);
+                dirty = true;
+            }
+            // 乐观值的收口：只有「发送之后到的更新快照」且已经等于目标（或明确报错/超时）
+            // 才撤掉覆盖；旧快照恰好等于目标不能当作确认，否则会先闪回旧值再跳到新值。
+            if let Some(pending) = self.pending_volume {
+                let fresh = self.last_seq > self.last_send_seq;
+                let snap_ref = self.snap.as_ref();
+                if !self.dragging {
+                    let confirmed = fresh
+                        && snap_ref
+                            .and_then(|s| s.audio.volume)
+                            .is_some_and(|a| (a - pending).abs() <= 0.02);
+                    let failed = fresh && snap_ref.is_some_and(|s| s.last_error.is_some());
+                    if confirmed
+                        || failed
+                        || now.duration_since(self.last_send) > Duration::from_secs(1)
+                    {
+                        self.pending_volume = None;
+                        dirty = true;
+                    }
+                }
+            }
+            if let Some((want_muted, sent_seq, sent_at)) = self.pending_mute {
+                let fresh = self.last_seq > sent_seq;
+                let snap_ref = self.snap.as_ref();
+                let confirmed = fresh && snap_ref.is_some_and(|s| s.audio.muted == want_muted);
+                let failed = fresh && snap_ref.is_some_and(|s| s.last_error.is_some());
+                if confirmed || failed || now.duration_since(sent_at) > Duration::from_secs(1) {
+                    self.pending_mute = None;
+                    dirty = true;
+                }
+            }
+            // 滚动动画：目标由滚轮/翻页改，显示值逐帧趋近（拖滚动条时直接跟手，不走动画）
+            self.scroll_target = self.scroll_target.clamp(0.0, self.layout.scroll_max);
+            if self.sb_drag.is_none() && (self.scroll - self.scroll_target).abs() > 0.05 {
+                let next = minicard_cards::audiopanel::scroll_approach(self.scroll, self.scroll_target, dt);
+                if (next - self.scroll).abs() > 0.01 {
+                    self.scroll = next;
+                    let lay = minicard_cards::audiopanel::Layout::compute(&snap.audio, self.scroll);
+                    self.scroll = lay.scroll;
+                    self.layout = lay;
+                    dirty = true;
+                }
+            } else if self.sb_drag.is_none() {
+                self.scroll = self.scroll_target;
+            }
+            if !snap.audio.endpoints_loaded && !self.devices_refresh_sent {
+                self.devices_refresh_sent = true;
+                let _ = sys_with(|h| h.refresh_devices());
+            }
+            // pending 收口：目标已成默认 / 超时 6s / 出错（错误文案由快照带）
+            if let Some((is_input, idx, id, since)) = self.pending.clone() {
+                let list = if is_input { &snap.audio.inputs } else { &snap.audio.outputs };
+                let done = list.get(idx).map(|e| e.is_default && &e.id == &id).unwrap_or(false);
+                if done || since.elapsed() > Duration::from_secs(6) || snap.last_error.is_some() {
+                    self.pending = None;
+                    dirty = true;
+                }
+            }
+            // hover 轮询（静止时鼠标不动也要在设备切换后刷新格子高亮位置；
+            // 滚动条拖动中手柄保持高亮，不按光标位置改）
+            if self.sb_drag.is_some() {
+                if self.hover != ap::Hover::Scrollbar {
+                    self.hover = ap::Hover::Scrollbar;
+                    dirty = true;
+                }
+            } else if let Some((x, y)) = self.cursor_logical() {
+                let h = self.layout.hover_at(x, y);
+                if h != self.hover {
+                    self.hover = h;
+                    dirty = true;
+                }
+            }
+            if self.paint_pending {
+                dirty = true;
+            }
+        }
+        // 开合动画每拍推进（动画期只需同步合成器属性，不必重绘内容——内容恒满幅绘制）；
+        // 静止时目标 σ 变了才写（外观页改模糊立刻跟手）。收起途中不碰快照/布局，
+        // relayout 的整窗重建也就不会在收起中途抢焦点/换窗。
+        if self.anim.is_some() {
+            self.anim_step(now, blur);
+        } else if self.open && (self.last_sigma - blur).abs() > 0.002 {
+            self.last_sigma = blur;
+            self.fog_k = 1.0;
+            if let Some(g) = &self.gfx {
+                g.set_backdrop_sigma(blur);
+            }
+        }
+        // 开场动画结束后再处理动画期延后的「设备列表刚到、面板需变高」：
+        // 此时从完整缩放置回恒等不会被打断，重排后保持底边贴条顶。
+        if self.open && self.anim.is_none() && self.relayout_deferred {
+            if let Some(snap) = self.snap.clone() {
+                self.relayout(&snap, blur, cfg);
+                dirty = true;
+            }
+        }
+        if dirty && self.open {
+            self.paint(te, pal);
+            self.paint_pending = false;
+        }
+        dirty && self.open
+    }
+
+    /// 光标 → 窗内逻辑坐标（物理差 / DPI 比例）。
+    fn cursor_logical(&self) -> Option<(f32, f32)> {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return None;
+            }
+            let s = self.scale();
+            Some(((pt.x - self.x_px) as f32 / s, (pt.y - self.y_px) as f32 / s))
+        }
+    }
+
+    fn on_down(&mut self, x: f32, y: f32) {
+        use minicard_cards::audiopanel as ap;
+        // 静音钮先判（与 Layout::hover_at 同序）：钮与滑条带在右缘外交叠，
+        // 先判滑条会把「点钮静音」吃成「拉满音量」（2026-12-16 用户实报钮没反应）。
+        if self.layout.mute_at(x, y) {
+            // 以「当前画出来的态」（含尚未确认的乐观态）取反：快速连点两下能立刻翻回去，
+            // 而不是两次都读旧快照、连发同一个 true。
+            let muted = self
+                .pending_mute
+                .map(|(m, _, _)| m)
+                .unwrap_or_else(|| self.snap.as_ref().map(|s| s.audio.muted).unwrap_or(false));
+            let want = !muted;
+            self.pending_mute = Some((want, self.last_seq, Instant::now()));
+            let _ = sys_with(|h| h.set_muted(want));
+            return;
+        }
+        if let Some(v) = self.layout.slider_value_at(x, y) {
+            self.dragging = true;
+            self.drag_value = v;
+            self.send_volume(v, true);
+            APANEL_CAPTURED.store(true, Ordering::Relaxed);
+            return;
+        }
+        if self.layout.settings_at(x, y) {
+            // 降级兜底：系统声音设置页（goal E3；launch 是带参 ShellExecute 的现成路）
+            if let Err(e) = crate::appwin::launch("ms-settings:sound", "") {
+                minicard_shell::mlog!("打开系统声音设置失败: {e}");
+            }
+            return;
+        }
+        // 滚动条：手柄按下开始拖动（捕获跟手）；轨道点击翻页（目标动画过去）
+        if let Some(hit) = self.layout.scrollbar_at(x, y) {
+            self.hover = ap::Hover::Scrollbar;
+            match hit {
+                ap::ScrollbarHit::Thumb => {
+                    // 基点用当前显示值而非目标值：滚动动画在途时按下，
+                    // 手柄可视位置 = scroll 处而不是 target 处，按 target 起步第一下就跳变
+                    self.sb_drag = Some((y, self.scroll));
+                    APANEL_CAPTURED.store(true, Ordering::Relaxed);
+                }
+                ap::ScrollbarHit::PageUp => {
+                    let page = (self.layout.list_view.bottom - self.layout.list_view.top) * 0.9;
+                    self.scroll_target = (self.scroll_target - page).clamp(0.0, self.layout.scroll_max);
+                }
+                ap::ScrollbarHit::PageDown => {
+                    let page = (self.layout.list_view.bottom - self.layout.list_view.top) * 0.9;
+                    self.scroll_target = (self.scroll_target + page).clamp(0.0, self.layout.scroll_max);
+                }
+            }
+            return;
+        }
+        if let ap::Hover::Row { is_input, idx } = self.layout.hover_at(x, y) {
+            self.switch_to(is_input, idx);
+        }
+    }
+
+    fn switch_to(&mut self, is_input: bool, idx: usize) {
+        let Some(snap) = &self.snap else { return };
+        if !snap.audio.switch_supported {
+            return;
+        }
+        let list = if is_input { &snap.audio.inputs } else { &snap.audio.outputs };
+        let Some(ep) = list.get(idx) else { return };
+        if ep.is_default {
+            return;
+        }
+        if self.pending.as_ref().map(|(_, _, id, _)| id == &ep.id).unwrap_or(false) {
+            return;
+        }
+        self.pending = Some((is_input, idx, ep.id.clone(), Instant::now()));
+        let id = ep.id.clone();
+        let _ = sys_with(|h| h.set_default(&id, is_input));
+    }
+
+    fn on_move(&mut self, x: f32, y: f32) {
+        // 滚动条拖动：无极跟手（当前值与目标同步、跳过趋近动画），
+        // 按手柄行程比例连续换算（scrollbar_drag_scroll，与绘制端手柄位置互逆）
+        if let Some((y0, scroll0)) = self.sb_drag {
+            let lv = self.layout.list_view;
+            let vh = lv.bottom - lv.top;
+            let th_h = self.layout.scroll_thumb.map(|t| t.bottom - t.top).unwrap_or(vh);
+            let v = minicard_cards::audiopanel::scrollbar_drag_scroll(
+                scroll0,
+                y0,
+                y,
+                self.layout.scroll_max,
+                vh,
+                th_h,
+            );
+            self.scroll_target = v;
+            self.scroll = self.scroll_target;
+            if let Some(snap) = self.snap.clone() {
+                let lay = minicard_cards::audiopanel::Layout::compute(&snap.audio, self.scroll);
+                self.scroll = lay.scroll;
+                self.scroll_target = lay.scroll;
+                self.layout = lay;
+            }
+            return;
+        }
+        if !self.dragging {
+            return;
+        }
+        // 拖动只认横坐标：指针纵向飘出轨道带（或拖出窗口左右）时继续跟手/钳位，
+        // 不再用「点击命中带」把拖动卡在半路。
+        let v = self.layout.slider_value_at_x(x);
+        self.drag_value = v;
+        self.send_volume(v, false);
+    }
+
+    fn on_up(&mut self) {
+        self.sb_drag = None;
+        if self.dragging {
+            self.dragging = false;
+            // 松手落定值再写一次（节流可能吞了拖动尾巴）；失败时 worker 回读实际值，
+            // 面板按快照画，自然回弹并带错误提示——不假装成功。
+            self.send_volume(self.drag_value, true);
+        }
+        APANEL_CAPTURED.store(false, Ordering::Relaxed);
+    }
+
+    fn on_wheel(&mut self, delta: i32) {
+        // 滚轮只滚列表（V1 不做滚轮调音量，goal E3）；只改目标，显示值由 tick 平滑趋近
+        let step = if delta > 0 { -90.0 } else { 90.0 };
+        self.scroll_target = (self.scroll_target + step).clamp(0.0, self.layout.scroll_max);
     }
 }
 
@@ -1897,6 +2894,8 @@ unsafe fn create_card_window(
         panel_anim: None,
         panel_sigma: 0.0,
         panel_bd_last: (1.0, 1.0),
+        panel_anchor: (0.0, 0.0),
+        panel_bd_anchor: (0.0, 0.0),
         next_draw: Instant::now(),
         refresh: Duration::from_millis(card.refresh_ms.clamp(200, 60_000)),
         timing,
@@ -2295,7 +3294,9 @@ pub fn run(
                 panel: false,
                 panel_anim: None,
                 panel_sigma: 0.0,
-        panel_bd_last: (1.0, 1.0),
+                panel_bd_last: (1.0, 1.0),
+                panel_anchor: (0.0, 0.0),
+                panel_bd_anchor: (0.0, 0.0),
                 next_draw: Instant::now(),
                 refresh: Duration::from_millis(card.refresh_ms.clamp(200, 60_000)),
                 timing,
@@ -2322,7 +3323,11 @@ pub fn run(
         let mut dock_win: Option<DockWin> = None;
         if cfg.dock.enabled {
             let d = cfg.dock.clone();
-            let dk = minicard_cards::dock::Tokens::dock(&d);
+            // 状态格按当前采样解析（首次采样未落时电量槽先不占位，落了再由帧内对齐重建一次）
+            if d.sys_audio || d.sys_network || d.sys_battery {
+                sys_init();
+            }
+            let dk = minicard_cards::dock::Tokens::dock_with_power(&d, &sys_power());
             let w_px = (dk.w * dpi_sys / 96.0).round() as i32;
             let h_px = (dk.h * dpi_sys / 96.0).round() as i32;
             // 窗口 = 条 + 两侧预留（悬停外扩）/ 条高 + 顶部预留（气泡、菜单）；
@@ -2480,6 +3485,13 @@ pub fn run(
                 Ok(panel) => wins.push(panel),
                 Err(e) => minicard_shell::mlog!("通知面板创建失败: {e:?}"),
             }
+            // 音频面板（E3）：常驻隐藏窗，Dock 开着就先建好（点音频格才显示）。
+            // sysstatus worker 只在 Dock 开着且任一状态开关开时起（采样只服务状态格）。
+            if cfg.dock.enabled
+                && (cfg.dock.sys_audio || cfg.dock.sys_network || cfg.dock.sys_battery)
+            {
+                sys_init();
+            }
             // 验收钩子：启动即打开面板（离屏/真机截图用，正常路径靠点铃铛）
             if std::env::var("MC_DOCK_NOTIFY_OPEN").is_ok() {
                 panel_show(&mut wins, &cfg);
@@ -2508,6 +3520,15 @@ pub fn run(
                 }
             }
         }
+
+        // 音频面板常驻隐藏窗（E3）：创建失败只是点音频格没反应，不拖垮整条 Dock
+        let mut audio_panel: Option<AudioPanel> = match AudioPanel::spawn(cls, hinst, &cfg, blur, dpi_sys) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                minicard_shell::mlog!("音频面板创建失败: {e:?}");
+                None
+            }
+        };
 
         // 帧循环：自节拍 16.667ms（与单窗模式同一套），消息循环与绘制交替
         let _timer = windows::Win32::Media::timeBeginPeriod(1);
@@ -2572,6 +3593,10 @@ pub fn run(
                     UiEvent::DisplayChanged => {
                         // 屏/DPI 变了：按当前窗口 DPI 重采样 + 重切玻璃 + 夹回工作区
                         handle_display_changed(&mut wins, dock_win.as_mut(), &cfg, blur);
+                        // 音频面板锚点随屏变化失效：收起（下次点音频格重新锚定）
+                        if let Some(ap) = audio_panel.as_mut() {
+                            ap.hide();
+                        }
                     }
                     UiEvent::Click { hwnd, x, y } => {
                         click(&mut wins, &mut cfg, &te, &pal, HWND(hwnd as *mut _), x, y);
@@ -2609,11 +3634,118 @@ pub fn run(
                             win.next_draw = Instant::now();
                         }
                     }
+                    UiEvent::AudioDown { x, y } => {
+                        if let Some(ap) = audio_panel.as_mut() {
+                            // 收起动画的 260ms 里窗口还可见可点：那时不接单（点它等于点空气）
+                            if ap.open {
+                                ap.on_down(x, y);
+                                ap.paint(&te, &pal);
+                            }
+                        }
+                    }
+                    UiEvent::AudioMove { x, y } => {
+                        if let Some(ap) = audio_panel.as_mut() {
+                            ap.on_move(x, y);
+                            // 滑条拖动与滚动条拖动都要实时画：以前只认滑条，
+                            // 拖滚动条时 on_move 改了布局却没人paint，内容/手柄全程不动、
+                            // 松手才跳过去（用户实报「滚动条没做成无极拖动」）
+                            if ap.dragging || ap.sb_drag.is_some() {
+                                ap.paint(&te, &pal);
+                            }
+                        }
+                    }
+                    UiEvent::AudioUp => {
+                        if let Some(ap) = audio_panel.as_mut() {
+                            ap.on_up();
+                            ap.paint(&te, &pal);
+                        }
+                    }
+                    UiEvent::AudioWheel { delta } => {
+                        if let Some(ap) = audio_panel.as_mut() {
+                            ap.on_wheel(delta);
+                            ap.paint(&te, &pal);
+                        }
+                    }
+                    UiEvent::AudioEsc => {
+                        if let Some(ap) = audio_panel.as_mut() {
+                            ap.hide();
+                        }
+                        if let Some(dw) = dock_win.as_mut() {
+                            dw.last_sig = 0;
+                            dw.next_draw = Instant::now();
+                        }
+                    }
+                    UiEvent::AudioFocusLost => {
+                        // 过期事件守卫：整窗重建（show/relayout）销毁旧窗时会排一发
+                        // KillFocus，而新窗此刻已是前台——那一发不是真失焦，不收。
+                        let fg = GetForegroundWindow().0 as isize;
+                        let stale = fg != 0 && fg == APANEL_HWND.load(Ordering::Relaxed);
+                        // 点 Dock 音频格：KillFocus 先到（按下时焦点切到 Dock），
+                        // 抬手的 DockClick 还没处理——这一发不收、交给 DockClick 的
+                        // 开关分支定夺。否则它的 hide 先跑，DockClick 再按「已关」
+                        // 重新打开，用户实报「再点一下不收起」（运行日志时序实证：
+                        // 收起 → 约 100ms（一次点击按下时长）→ 通知收起+音频打开，
+                        // 正是 KillFocus / DockClick 两段在同一只手点击里先后到达）。
+                        let to_dock = fg != 0 && fg == DOCK_HWND.load(Ordering::Relaxed);
+                        if !stale && !to_dock {
+                            if let Some(ap) = audio_panel.as_mut() {
+                                // 用户已经点到别的窗口：收起即可，别再把焦点从他刚点的窗口抢走。
+                                ap.hide_on_focus_lost();
+                            }
+                        }
+                        if let Some(dw) = dock_win.as_mut() {
+                            dw.last_sig = 0;
+                            dw.next_draw = Instant::now();
+                        }
+                    }
                     UiEvent::DockClick { x, y } => {
                         let snap = DOCK_SNAP.lock().unwrap().clone();
                         if let Some((tk, geo)) = snap {
-                            // 铃铛：开/收通知面板（常驻入口）
+                            // 系统状态格（E2/E3）：优先级高于图标与铃铛命中
+                            if let Some(cell) = minicard_cards::dock::hit_sys(&tk, &geo, x, y) {
+                                use minicard_cards::dock::SysCell;
+                                match cell {
+                                    SysCell::Audio => {
+                                        let is_open = audio_panel.as_ref().map(|p| p.open).unwrap_or(false);
+                                        if is_open {
+                                            if let Some(ap) = audio_panel.as_mut() {
+                                                ap.hide();
+                                            }
+                                        } else if let (Some(ap), Some(dw)) =
+                                            (audio_panel.as_mut(), dock_win.as_ref())
+                                        {
+                                            // 与通知面板互斥：开音频先收通知
+                                            panel_hide(&mut wins);
+                                            let s = dw.dpi / 96.0;
+                                            let anchor_cx =
+                                                dw.origin.0 + (geo.audio_cx * s).round() as i32;
+                                            let bar_top =
+                                                dw.origin.1 + (geo.bar.top * s).round() as i32;
+                                            let work = work_area(dw.hwnd)
+                                                .map(|r| (r.0, r.1, r.2, r.3))
+                                                .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
+                                            ap.show(anchor_cx, bar_top, work, &cfg, blur);
+                                        }
+                                    }
+                                    SysCell::Network | SysCell::Battery => {
+                                        // 网络/电量格本身无点击动作（气泡已表达状态）；
+                                        // 点它算「点外」：收起音频面板后吞掉
+                                        if let Some(ap) = audio_panel.as_mut() {
+                                            ap.hide();
+                                        }
+                                    }
+                                }
+                                if let Some(dw) = dock_win.as_mut() {
+                                    dw.last_sig = 0;
+                                    dw.next_draw = Instant::now();
+                                }
+                                continue;
+                            }
+                            // 铃铛：开/收通知面板（常驻入口）；与音频面板互斥
                             if minicard_cards::dock::hit_bell(&tk, &geo, x, y) {
+                                if let Some(ap) = audio_panel.as_mut() {
+                                    ap.hide();
+                                }
                                 panel_toggle(&mut wins, &cfg);
                                 if let Some(dw) = dock_win.as_mut() {
                                     dw.last_sig = 0;
@@ -2635,6 +3767,9 @@ pub fn run(
                                     .unwrap_or(false)
                             };
                             if tick_hit {
+                                if let Some(ap) = audio_panel.as_mut() {
+                                    ap.hide();
+                                }
                                 // 点掉提醒：走淡出（不瞬消），面板同时从铃铛长大
                                 if let Some(st) = TICKER.lock().unwrap().as_mut() {
                                     st.target = 0.0;
@@ -2650,6 +3785,9 @@ pub fn run(
                                 continue;
                             }
                             // 点 Dock 其它位置：面板先收起，再按图标/空白处理
+                            if let Some(ap) = audio_panel.as_mut() {
+                                ap.hide();
+                            }
                             if PANEL_OPEN.load(Ordering::Relaxed) {
                                 panel_hide(&mut wins);
                                 if let Some(dw) = dock_win.as_mut() {
@@ -2715,6 +3853,11 @@ pub fn run(
                         }
                     }
                     UiEvent::DockDrop { x } => {
+                        // 在 Dock 上拖图标：音频面板收起（失焦到 Dock 已不再代收，
+                        // 见 AudioFocusLost 守卫，这里补上：拖拽也算「动了 Dock」）
+                        if let Some(ap) = audio_panel.as_mut() {
+                            ap.hide();
+                        }
                         let snap = DOCK_SNAP.lock().unwrap().clone();
                         if let Some((tk, geo)) = snap {
                             // 回收站固定在应用行末尾：既不能作为拖拽源，任何条目也都只能插在它前面
@@ -2757,6 +3900,10 @@ pub fn run(
                         }
                     }
                     UiEvent::DockMenu { x, y, .. } => {
+                        // 右键菜单：与左键点 Dock 其它位置同一口径，先收音频面板
+                        if let Some(ap) = audio_panel.as_mut() {
+                            ap.hide();
+                        }
                         let snap = DOCK_SNAP.lock().unwrap().clone();
                         if let Some((tk, geo)) = snap {
                             let hwnd = dock_win.as_ref().map(|d| d.hwnd.0 as isize).unwrap_or(0);
@@ -3036,6 +4183,33 @@ pub fn run(
                         let y = tk.icon_bottom() - tk.size / 2.0;
                         let _ = EVENTS.lock().unwrap().push(UiEvent::DockClick { x, y });
                         minicard_shell::mlog!("MC_DOCK_CLICK：派发点击 [{i}]");
+                    }
+                }
+            }
+            // 验收钩子：MC_AUDIO_PANEL=1 在 3s 后打开音频面板（真机截图取证用，不走真鼠标）
+            if std::env::var("MC_AUDIO_PANEL").is_ok() {
+                use std::sync::OnceLock;
+                static T0: OnceLock<Instant> = OnceLock::new();
+                let t0 = *T0.get_or_init(Instant::now);
+                static DONE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if t0.elapsed().as_secs_f32() > 3.0 && !DONE.swap(true, Ordering::Relaxed) {
+                    if let (Some(ap), Some(dw), Some((tk, geo))) = (
+                        audio_panel.as_mut(),
+                        dock_win.as_ref(),
+                        DOCK_SNAP.lock().unwrap().clone(),
+                    ) {
+                        if tk.sys_audio {
+                            panel_hide(&mut wins);
+                            let s = dw.dpi / 96.0;
+                            let anchor_cx = dw.origin.0 + (geo.audio_cx * s).round() as i32;
+                            let bar_top = dw.origin.1 + (geo.bar.top * s).round() as i32;
+                            let work = work_area(dw.hwnd)
+                                .map(|r| (r.0, r.1, r.2, r.3))
+                                .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
+                            ap.show(anchor_cx, bar_top, work, &cfg, blur);
+                            minicard_shell::mlog!("MC_AUDIO_PANEL：打开音频面板");
+                        }
                     }
                 }
             }
@@ -3419,6 +4593,9 @@ pub fn run(
                             || a.enabled != b.enabled
                             || a.z != b.z
                             || a.notify != b.notify
+                            || a.sys_audio != b.sys_audio
+                            || a.sys_network != b.sys_network
+                            || a.sys_battery != b.sys_battery
                     };
                     cfg = nc;
                     // 卡片增删：按 id 对齐窗口集合，只补/撤差集（不重启进程 → 不闪）。
@@ -3455,6 +4632,15 @@ pub fn run(
                             }
                         } else {
                             panel_hide(&mut wins);
+                        }
+                        // Dock 几何变了（状态开关/图标数）：音频面板锚点失效，直接收起
+                        if let Some(ap) = audio_panel.as_mut() {
+                            ap.hide();
+                        }
+                        if cfg.dock.enabled
+                            && (cfg.dock.sys_audio || cfg.dock.sys_network || cfg.dock.sys_battery)
+                        {
+                            sys_init();
                         }
                     }
                 }
@@ -3722,6 +4908,34 @@ pub fn run(
                         dw.drag_x = x.clamp(0.0, dw.t.w);
                     }
                 }
+                // 系统状态（E2）：快照先到手（电量几何对齐要用）；开关全关时多一次
+                // 内存 clone 的成本可忽略（worker 不在时直接 None，不起线程）
+                let sys_snap = if cfg.dock.sys_audio || cfg.dock.sys_network || cfg.dock.sys_battery {
+                    sys_snapshot()
+                } else {
+                    None
+                };
+                // 电量槽可见性与当前 Tokens 不一致（首次采样落定/设备变更）→ 重建一次 Dock 窗。
+                // 台式机：未知→确认无电池时 desired 恒 false，永不触发；笔记本：只触发一次。
+                {
+                    let want_bat = cfg.dock.sys_battery
+                        && sys_snap
+                            .as_ref()
+                            .map(|s| s.power.has_battery == Some(true))
+                            .unwrap_or(false);
+                    if want_bat != dw.t.sys_battery {
+                        if let Some(ap) = audio_panel.as_mut() {
+                            ap.hide();
+                        }
+                        match dock_rebuild(dw, &cfg, blur) {
+                            Ok(()) => {
+                                dw.last_sig = 0;
+                                minicard_shell::mlog!("dock 电量槽可见性变化：重建");
+                            }
+                            Err(e) => minicard_shell::mlog!("dock 电量槽重建失败: {e:?}"),
+                        }
+                    }
+                }
                 // 几何每帧算一份：命中与绘制必须同源
                 let tk = dw.t;
                 let dragging = dw.drag_from.is_some();
@@ -3751,10 +4965,16 @@ pub fn run(
                 let bell_hover = hover_pt
                     .map(|(x, y)| minicard_cards::dock::hit_bell(&tk, &geo, x, y))
                     .unwrap_or(false);
-                if bell_hover {
+                // 状态格同理（E2）：指针落在任一状态格时整体按 px=None 重算 geo，
+                // 抑制最后一个图标被吸大；命中优先级 状态格 > 图标/铃铛 在点击侧保证。
+                let sys_hover = hover_pt
+                    .and_then(|(x, y)| minicard_cards::dock::hit_sys(&tk, &geo, x, y));
+                if bell_hover || sys_hover.is_some() {
                     geo = tk.geo(&cfg.dock, None, dw.ease);
                 }
                 let hover_i = hover_pt.and_then(|(x, y)| minicard_cards::dock::hit(&tk, &geo, x, y));
+                // 通知面板开着时中线持续对齐铃铛（Dock 展开/收回的每一拍都跟）。
+                track_notify_on_bell(&mut wins, &geo);
 
                 // ── 通知融合：未读数 / 铃铛 / 到达提醒 ──
                 // 未读数 300ms 刷一次（快照是 20 条内存拷贝，别每帧锁）；变了强制重绘
@@ -3915,6 +5135,9 @@ pub fn run(
                 if flash_left <= 0.0 {
                     dw.flash = None;
                 }
+                // 四个自有格子（音频/网络/电量/铃铛）悬停**不弹气泡**（2026-12-16 用户拍板：
+                // 状态格的文字信息留给点击后的面板/气泡闪报，hover 只做高亮）；
+                // 图标气泡（hover_i）与点击反馈（flash）不受影响
                 let bubble_target = if dragging || ticker_a > 0.01 {
                     0.0
                 } else if flash_left > 0.0 || hover_i.is_some() {
@@ -3990,7 +5213,11 @@ pub fn run(
                     + (bell_rot.abs() * 64.0) as u64 * 1_009
                     + (badge_p.min(1.0) * 4096.0) as u64 * 53
                     + (bell_badge_k * 4096.0) as u64 * 7
-                    + PANEL_OPEN.load(Ordering::Relaxed) as u64 * 1_003;
+                    + PANEL_OPEN.load(Ordering::Relaxed) as u64 * 1_003
+                    // 系统状态（E2）：快照序号变了（音量/网络/电量更新）就得重画状态格；
+                    // 外部改音量走回调即时到，1s 内跟手的节拍由它保证（sig 每拍都算）
+                    + sys_snap.as_ref().map(|s| s.seq).unwrap_or(0) * 972_663
+                    + APANEL_OPEN.load(Ordering::Relaxed) as u64 * 5_009;
                 // 静置兜底 1s 一回；悬停但指针不动**不重绘**（否则白烧 60fps）
                 let idle_due = now >= dw.next_paint;
                 let bell_anim = bell_moving || bell_rot.abs() > 0.01;
@@ -4053,10 +5280,25 @@ pub fn run(
                         bell_active: PANEL_OPEN.load(Ordering::Relaxed),
                         ticker: ticker_draw,
                     };
+                    // 系统状态格的绘制数据（E2）：快照引用直接借出（sys_snap 活到 paint 返回）
+                    let sys_draw = sys_snap.as_ref().and_then(|s| {
+                        if !(tk.sys_audio || tk.sys_network || tk.sys_battery) {
+                            return None;
+                        }
+                        Some(minicard_cards::dock::SysDraw {
+                            volume: s.audio.volume,
+                            muted: s.audio.muted,
+                            net: &s.net,
+                            power: &s.power,
+                            hover: sys_hover,
+                            audio_active: APANEL_OPEN.load(Ordering::Relaxed),
+                        })
+                    });
                     let Some(gfx) = gfx.as_ref() else { continue };
                     let r = minicard_cards::dock::paint(
                         gfx, &te, &pal, tk, &cfg.dock, &geo, &refs, &running, gg,
                         bubble.as_ref(), drag_draw.as_ref(), Some(&notify_draw),
+                        sys_draw.as_ref(),
                     );
                     drop(ticker_guard);
                     let _ = r;
@@ -4157,6 +5399,12 @@ pub fn run(
                         _ => {}
                     }
                 }
+            }
+
+            // 音频面板（E3）：每拍都调（tick 内部对关闭态早退、收起动画期照常推进）；
+            // 开着时查快照（外部改音量 1s 内跟手靠它），静置零绘制（按 seq/hover 判脏）。
+            if let Some(ap) = audio_panel.as_mut() {
+                ap.tick(&te, &pal, blur, &cfg);
             }
 
             // 静置时也要 50ms 醒一次查 config 的 mtime —— 以前 250ms 才查一次，
@@ -4354,6 +5602,18 @@ pub fn run(
             if let Some(dw) = dock_win.as_ref() {
                 if dw.next_draw < earliest {
                     earliest = dw.next_draw;
+                }
+            }
+
+            // 音频面板的开合动画与滚动趋近同样要算进等待：以前只有卡与 Dock 的
+            // next_draw，面板动画只能搭末尾 50ms 兜底节拍（~20fps），滚动发涩、
+            // 滚轮动画一格一格（用户实报「滚动帧数很低」）
+            if let Some(ap) = audio_panel.as_ref() {
+                if ap.wants_frame() {
+                    let t = now + ap.frame_step();
+                    if t < earliest {
+                        earliest = t;
+                    }
                 }
             }
 
@@ -5291,7 +6551,10 @@ fn dock_item_bitmap(gfx: &Gfx, it: &minicard_core::config::DockItem) -> Option<I
 fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
     use minicard_core::config::Dock;
     let d = cfg.dock.clone();
-    let dk = minicard_cards::dock::Tokens::dock(&d);
+    if d.sys_audio || d.sys_network || d.sys_battery {
+        sys_init();
+    }
+    let dk = minicard_cards::dock::Tokens::dock_with_power(&d, &sys_power());
     let s = dw.dpi / 96.0;
     let w_px = (dk.w * s).round() as i32;
     let h_px = (dk.h * s).round() as i32;
@@ -5398,9 +6661,26 @@ fn win_dpi(hwnd: HWND) -> f32 {
 
 /// 窗口所在显示器的工作区（排除任务栏），物理 px
 fn work_area(hwnd: HWND) -> Option<crate::guide::R4> {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
     unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        work_area_of(mon)
+    }
+}
+
+/// 物理点所在显示器的工作区（物理 px；还没拿到 hwnd 时用，如面板建窗前夹位）
+fn work_area_at(px: i32, py: i32) -> Option<crate::guide::R4> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::Foundation::POINT;
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST);
+        work_area_of(mon)
+    }
+}
+
+fn work_area_of(mon: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<crate::guide::R4> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetMonitorInfoW(mon, &mut mi).as_bool() {
             let w = mi.rcWork;
@@ -5414,6 +6694,12 @@ fn work_area(hwnd: HWND) -> Option<crate::guide::R4> {
 /// 显式收尾：D2D/合成器的窗口资源在进程退出路径上不一定能干净释放，
 /// 直接 exit(0) 让脚本/托盘拿到确定的返回码（实测 return Ok 会得到 122/2170 这种怪码）。
 fn clean_exit() -> ! {
+    // sysstatus worker 按 E0 顺序注销回调再退（进程退出前把 COM 干净收掉）
+    if let Ok(mut g) = SYS.lock() {
+        if let Some(h) = g.take() {
+            h.shutdown();
+        }
+    }
     std::process::exit(0)
 }
 
@@ -5421,6 +6707,19 @@ fn save_cfg(cfg: &Config) {
     match cfg.save() {
         Ok(()) => minicard_shell::mlog!("config 已保存（卡片 {} 项）", cfg.cards.len()),
         Err(e) => minicard_shell::mlog!("config 保存失败: {e}"),
+    }
+}
+
+/// 屏幕点 → 窗内逻辑坐标（音频面板分支用；与 Dock 分支同一换算口径）。
+fn client_logical(hwnd: HWND) -> Option<(f32, f32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt).ok()?;
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).ok()?;
+        let dpi = GetDpiForWindow(hwnd) as f32;
+        let s = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+        Some(((pt.x - r.left) as f32 / s, (pt.y - r.top) as f32 / s))
     }
 }
 
@@ -5450,11 +6749,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
+            // 音频面板滚轮只滚列表（走专用事件，不进通知卡的 Wheel 路径）
+            if hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed) {
+                let _ = EVENTS.lock().unwrap().push(UiEvent::AudioWheel { delta });
+                return LRESULT(0);
+            }
             let _ = EVENTS.lock().unwrap().push(UiEvent::Wheel {
                 hwnd: hwnd.0 as isize,
                 delta,
             });
             LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            // 音频面板失焦即收（点外口径由主循环执行收窗+归还焦点）
+            if hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed) {
+                let _ = EVENTS.lock().unwrap().push(UiEvent::AudioFocusLost);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_LBUTTONDOWN => {
             // Dock 窗不拖整条（D3 再做），按下直接吞掉，抬手时才判断点了哪个图标
@@ -5483,6 +6794,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 BELL_PRESS.store(bell_hit, Ordering::Relaxed);
                 return LRESULT(0);
             }
+            // 音频面板：按下先抓捕获，滑条拖动全程跟手（MOVE 在捕获中转发）
+            if hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed) {
+                let _ = SetCapture(hwnd);
+                if let Some((x, y)) = client_logical(hwnd) {
+                    let _ = EVENTS.lock().unwrap().push(UiEvent::AudioDown { x, y });
+                }
+                return LRESULT(0);
+            }
             // 通知面板：按下只抓鼠标，抬手按点击派活；**不走卡片拖动**（面板不该被拖走）
             if hwnd.0 as isize == PANEL_HWND.load(Ordering::Relaxed) {
                 let _ = SetCapture(hwnd);
@@ -5504,6 +6823,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            // 音频面板滑条拖动中：转发 MOVE（其余时候靠主循环轮询 hover，不入队刷屏）
+            if hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed)
+                && APANEL_CAPTURED.load(Ordering::Relaxed)
+            {
+                if let Some((x, y)) = client_logical(hwnd) {
+                    let _ = EVENTS.lock().unwrap().push(UiEvent::AudioMove { x, y });
+                }
+                return LRESULT(0);
+            }
             let mut g = DRAG.lock().unwrap();
             if let Some(d) = g.as_mut() {
                 if d.hwnd == hwnd.0 as isize {
@@ -5593,6 +6921,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 *DOCK_PRESS.lock().unwrap() = None;
                 return LRESULT(0);
             }
+            if hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed) {
+                let _ = ReleaseCapture();
+                APANEL_CAPTURED.store(false, Ordering::Relaxed);
+                let _ = EVENTS.lock().unwrap().push(UiEvent::AudioUp);
+                return LRESULT(0);
+            }
             if hwnd.0 as isize == PANEL_HWND.load(Ordering::Relaxed) {
                 let _ = ReleaseCapture();
                 let mut pt = POINT::default();
@@ -5643,6 +6977,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
+            // 音频面板拖滑条/滚动条途中捕获被系统或别的窗口抢走：按松手收口，
+            // 清掉拖动标志并落定最后值，避免手柄悬在拖动态等下一次点击。
+            if hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed)
+                && APANEL_CAPTURED.swap(false, Ordering::Relaxed)
+            {
+                let _ = EVENTS.lock().unwrap().push(UiEvent::AudioUp);
+            }
             if let Some(d) = DRAG.lock().unwrap().take() {
                 if d.hwnd == hwnd.0 as isize && d.moved {
                     let _ = EVENTS.lock().unwrap().push(UiEvent::DragEnd { hwnd: hwnd.0 as isize });
@@ -5664,6 +7005,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             let _ = EVENTS.lock().unwrap().push(UiEvent::DisplayChanged);
             DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        // 音频面板 Esc 只关面板（必须排在下面全局退出臂之前）
+        WM_KEYDOWN if wp.0 == 0x1B && hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed) => {
+            let _ = EVENTS.lock().unwrap().push(UiEvent::AudioEsc);
+            LRESULT(0)
         }
         WM_KEYDOWN if wp.0 == 0x1B => {
             PostQuitMessage(0);
@@ -6324,7 +7670,9 @@ mod gfx_tests {
             panel: false,
             panel_anim: None,
             panel_sigma: 0.0,
-        panel_bd_last: (1.0, 1.0),
+            panel_bd_last: (1.0, 1.0),
+            panel_anchor: (0.0, 0.0),
+            panel_bd_anchor: (0.0, 0.0),
             next_draw: Instant::now(),
             refresh: Duration::from_millis(5000),
             timing: DisplayTiming::new(60, crate::display::TimingSource::Fallback),
@@ -6664,23 +8012,94 @@ mod gfx_tests {
         }
     }
 
-    /// 锁步锚点钉在右下内缩 6px（修订六）：视觉层缩放任何一帧都不出窗——
-    /// 右缘 = w-6(1-k) ≤ w、底缘 = h 恒贴窗底、左缘 = (w-6)(1-k) ≥ 0。
-    /// 两层同锚点同缩放由 `WucRoot::set_pop_transform` 结构保证（同一组
-    /// Visual 属性写两层 sprite），这里只钉锚点本身别被顺手改走样。
+    /// 锁步锚点钉在按钮中线上（用户 2026-12-16）：面板中线对齐钮中线时锚点是底边正中
+    /// (w/2, h)；被工作区夹偏时投影跟着偏、全程夹进 [6, w−6]。锚点恒在窗内时视觉层
+    /// 缩放任何一帧都不出窗——左缘 = ax(1-k) ≥ 0、右缘 = ax(1-k)+w·k ≤ w、底缘 = h 恒贴窗底。
+    /// 两层同锚点同缩放由 `WucRoot::set_pop_transform` 结构保证（同一组 Visual 属性
+    /// 写两层 sprite），这里只钉投影与不出窗本身别被顺手改走样。
     #[test]
-    fn 面板锁步锚点在右下内缩不越窗界() {
-        let (ax, ay) = panel_pop_anchor(360.0, 460.0);
-        assert_eq!((ax, ay), (354.0, 460.0));
-        for i in 0..=100 {
-            let k = PANEL_POP_FROM + (1.0 - PANEL_POP_FROM) * i as f32 / 100.0;
-            let left = ax * (1.0 - k);
-            let top = ay * (1.0 - k);
-            let right = left + 360.0 * k;
-            let bottom = top + 460.0 * k;
-            assert!(left >= 0.0 && top >= 0.0 && right <= 360.0 && bottom <= 460.0, "k={k} 越窗");
-            assert!((bottom - 460.0).abs() < 1e-4, "底缘恒贴窗底 k={k}");
+    fn 面板锁步锚点在按钮中线且不越窗界() {
+        let (w, h) = (360.0f32, 460.0f32);
+        // 未被夹：面板左缘 = 钮中线 − w/2 → 锚点底边正中
+        let (ax, ay) = panel_pop_anchor(1000.0, 1000.0 - w / 2.0, w, h);
+        assert_eq!((ax, ay), (w / 2.0, h));
+        // 被工作区夹偏：钮中线跑到面板外侧 → 投影夹到 [6, w−6]，锚还在钮那侧
+        assert_eq!(panel_pop_anchor(500.0, 900.0, w, h).0, 6.0);
+        assert_eq!(panel_pop_anchor(2000.0, 900.0, w, h).0, w - 6.0);
+        for (bd_x, px) in [(1000.0, 820.0), (1000.0, 1000.0 - w / 2.0), (1000.0, 990.0)] {
+            let (ax, ay) = panel_pop_anchor(bd_x, px, w, h);
+            for i in 0..=100 {
+                let k = PANEL_POP_FROM + (1.0 - PANEL_POP_FROM) * i as f32 / 100.0;
+                let left = ax * (1.0 - k);
+                let top = ay * (1.0 - k);
+                let right = left + w * k;
+                let bottom = top + h * k;
+                assert!(left >= 0.0 && top >= 0.0 && right <= w && bottom <= h, "k={k} 越窗");
+                assert!((bottom - h).abs() < 1e-3, "底缘恒贴窗底 k={k}");
+            }
         }
+    }
+
+    /// 通知页对齐的是「此刻画面上的铃铛中线」：指针压在 Dock 上时条展开，右端槽会整体
+    /// 右移（本机 24px）。只按静止态几何摆面板就会偏在按钮左侧；展开态也必须正中对齐。
+    #[test]
+    fn 通知面板中线跟随悬停展开后的铃铛且夹在工作区() {
+        use minicard_cards::dock::Tokens;
+        use minicard_core::config::{Dock, DockItem};
+        use minicard_core::sysstatus::PowerState;
+
+        let mut d = Dock::default();
+        d.size = 48;
+        d.mag = 50;
+        d.cx = 960.0;
+        d.y = 975.0;
+        d.notify = true;
+        d.sys_audio = true;
+        d.sys_network = true;
+        d.sys_battery = true;
+        d.items = (0..17)
+            .map(|i| DockItem {
+                name: format!("app{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let mut cfg = Config::default();
+        cfg.dock = d.clone();
+        let power = PowerState {
+            has_battery: Some(true),
+            ..Default::default()
+        };
+        let tk = Tokens::dock_with_power(&d, &power);
+        let rest = tk.geo(&d, None, 0.0);
+        // 指针在右端状态格/铃铛上：live 抑制图标放大（px=None），但条宽仍按 ease 展开到最大。
+        let hot = tk.geo(&d, None, 1.0);
+        let screen_bell = |inside: f32| 960.0 - tk.w / 2.0 + inside;
+        let bell_rest = screen_bell(rest.bell_cx);
+        let bell_hot = screen_bell(hot.bell_cx);
+        assert!(
+            bell_hot - bell_rest > 1.0,
+            "悬停展开应把铃铛向右推：rest={bell_rest} hot={bell_hot}"
+        );
+        let w = NOTIFY_PANEL_W;
+        let h = NOTIFY_PANEL_H;
+        let work = Some((0.0, 1920.0));
+        for bell in [bell_rest, bell_hot, (bell_rest + bell_hot) / 2.0] {
+            let (_, _, _, _, used) = dock_panel_rect_at(&cfg, w, h, bell);
+            let x = center_panel_in_work(used, w, work);
+            assert!(
+                ((x + w / 2.0) - bell).abs() < 0.01,
+                "面板中线 {} 应等于按钮中线 {bell}",
+                x + w / 2.0
+            );
+        }
+        // 靠屏幕边时整宽夹回工作区，但缩放锚点仍投影回真实按钮中线、且不越窗。
+        let edge = 1900.0;
+        let x = center_panel_in_work(edge, w, work);
+        assert_eq!(x, 1920.0 - w);
+        let (ax, ay) = panel_pop_anchor(edge, x, w, h);
+        assert!((x + ax - edge).abs() < 0.01);
+        assert!(ax >= 6.0 && ax <= w - 6.0 && ay == h);
+        assert_eq!(center_panel_in_work(10.0, w, work), 0.0);
     }
 
     /// 缓动形状（用户选回来的一版）：两端零速度（不硬拐）、单调、偏「快出后稳」。
@@ -7021,6 +8440,12 @@ mod gfx_tests {
             ease: 1.0,
             bell_cx: 0.0,
             bell_rect: rect,
+            audio_rect: None,
+            net_rect: None,
+            bat_rect: None,
+            audio_cx: 0.0,
+            net_cx: 0.0,
+            bat_cx: 0.0,
         };
         // 点击反馈：指针已经离开（hover=None）、最后位置 520 —— 仍然钉在被点的 [1] 上
         let (cx, top) = bubble_geom(&geo, &tk, Some(1), None, 520.0);

@@ -21,6 +21,7 @@ pub mod notify;
 pub mod notify_launch;
 pub mod recycle;
 pub mod store;
+pub mod sysstatus;
 pub mod util;
 pub mod weather;
 

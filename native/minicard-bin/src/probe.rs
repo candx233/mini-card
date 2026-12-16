@@ -1118,6 +1118,20 @@ fn dock_sheet_at(
         None,
         drag.as_ref(),
         demo.as_ref().map(|_| &notify_draw),
+        // E2 探针占位：固定中性值画状态格（不读真实采样，截图可复现）
+        Some(&minicard_cards::dock::SysDraw {
+            volume: Some(0.6),
+            muted: false,
+            net: &minicard_core::sysstatus::NetState::Wifi { ssid: None },
+            power: &minicard_core::sysstatus::PowerState {
+                has_battery: Some(true),
+                percent: Some(72),
+                charging: false,
+                plugged: false,
+            },
+            hover: None,
+            audio_active: false,
+        }),
     )
 }
 

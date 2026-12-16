@@ -75,9 +75,10 @@ fn settings_scroll_max(h: f32) -> f32 {
     (792.0 + 16.0 - h).max(0.0)
 }
 
-/// Dock 页内容底 = 578.5（左右控制卡底；底部「Dock 上的应用」面板 0.1.6 已删）；视口从 y=30 开始。
+/// Dock 页内容底 = 左右控制卡底（`minicard_mainui::dock::CONTENT_BOTTOM`，E 段加三行状态开关后变高）；
+/// 视口从 y=30 开始。与 `desk.rs` 的滚动/渐隐共用同一常量，别两处各写一个数。
 fn dock_scroll_max(h: f32) -> f32 {
-    (578.5 - h).max(0.0)
+    (minicard_mainui::dock::CONTENT_BOTTOM - h).max(0.0)
 }
 
 fn default_refresh(kind: &CardKind) -> u64 {
@@ -1419,6 +1420,9 @@ impl NativeMain {
             || self.state.dock_layer_top != self.baseline.dock_layer_top
             || self.state.dock_hide_icons != self.baseline.dock_hide_icons
             || self.state.dock_notify != self.baseline.dock_notify
+            || self.state.dock_sys_audio != self.baseline.dock_sys_audio
+            || self.state.dock_sys_network != self.baseline.dock_sys_network
+            || self.state.dock_sys_battery != self.baseline.dock_sys_battery
             || self.state.dock_size != self.baseline.dock_size
             || self.state.dock_mag != self.baseline.dock_mag;
         let card_changed = self.state.show_on_desk != self.baseline.show_on_desk
@@ -1947,6 +1951,9 @@ impl NativeMain {
                 let _ = crate::dock::set_desktop_icons(self.state.dock_hide_icons);
             }
             dock::ID_NOTIFY => self.state.dock_notify = !self.state.dock_notify,
+            dock::ID_SYS_AUDIO => self.state.dock_sys_audio = !self.state.dock_sys_audio,
+            dock::ID_SYS_NETWORK => self.state.dock_sys_network = !self.state.dock_sys_network,
+            dock::ID_SYS_BATTERY => self.state.dock_sys_battery = !self.state.dock_sys_battery,
             appearance::ID_THEME_LIGHT => self.state.theme_dark = false,
             appearance::ID_THEME_DARK => self.state.theme_dark = true,
             appearance::ID_TEXT_LIGHT => self.state.text_light = true,

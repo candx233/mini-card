@@ -93,6 +93,10 @@ pub struct MainState {
     pub dock_layer_top: bool,
     pub dock_hide_icons: bool,
     pub dock_notify: bool,
+    /// Dock 状态区三开关（E 段，与 `config::Dock::sys_*` 一一对应）。
+    pub dock_sys_audio: bool,
+    pub dock_sys_network: bool,
+    pub dock_sys_battery: bool,
     pub dock_size: u32,
     pub dock_mag: u32,
     pub glass_thickness: u32,
@@ -179,6 +183,9 @@ impl MainState {
         s.dock_layer_top = cfg.dock.z == ZOrder::Top;
         s.dock_hide_icons = cfg.dock.hide_desktop_icons;
         s.dock_notify = cfg.dock.notify;
+        s.dock_sys_audio = cfg.dock.sys_audio;
+        s.dock_sys_network = cfg.dock.sys_network;
+        s.dock_sys_battery = cfg.dock.sys_battery;
         s.dock_size = cfg.dock.size as u32;
         s.dock_mag = cfg.dock.mag as u32;
 
@@ -243,6 +250,9 @@ impl MainState {
         };
         cfg.dock.hide_desktop_icons = self.dock_hide_icons;
         cfg.dock.notify = self.dock_notify;
+        cfg.dock.sys_audio = self.dock_sys_audio;
+        cfg.dock.sys_network = self.dock_sys_network;
+        cfg.dock.sys_battery = self.dock_sys_battery;
         cfg.dock.size = self.dock_size.clamp(32, 56) as u8;
         cfg.dock.mag = self.dock_mag.min(100) as u8;
 
@@ -334,6 +344,15 @@ impl MainState {
         if self.dock_notify != base.dock_notify {
             cfg.dock.notify = self.dock_notify;
         }
+        if self.dock_sys_audio != base.dock_sys_audio {
+            cfg.dock.sys_audio = self.dock_sys_audio;
+        }
+        if self.dock_sys_network != base.dock_sys_network {
+            cfg.dock.sys_network = self.dock_sys_network;
+        }
+        if self.dock_sys_battery != base.dock_sys_battery {
+            cfg.dock.sys_battery = self.dock_sys_battery;
+        }
         if self.dock_size != base.dock_size {
             cfg.dock.size = self.dock_size.clamp(32, 56) as u8;
         }
@@ -395,6 +414,9 @@ impl MainState {
             || self.dock_layer_top != base.dock_layer_top
             || self.dock_hide_icons != base.dock_hide_icons
             || self.dock_notify != base.dock_notify
+            || self.dock_sys_audio != base.dock_sys_audio
+            || self.dock_sys_network != base.dock_sys_network
+            || self.dock_sys_battery != base.dock_sys_battery
             || self.dock_size != base.dock_size
             || self.dock_mag != base.dock_mag
             || self.show_on_desk != base.show_on_desk
@@ -424,6 +446,9 @@ impl Default for MainState {
             dock_layer_top: false,
             dock_hide_icons: true,
             dock_notify: true,
+            dock_sys_audio: true,
+            dock_sys_network: true,
+            dock_sys_battery: true,
             dock_size: 48,
             dock_mag: 50,
             glass_thickness: 45,

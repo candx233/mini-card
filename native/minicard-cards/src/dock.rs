@@ -60,10 +60,32 @@ pub struct Tokens {
     pub bell: bool,
     /// 铃铛槽的额外占宽（0 = 无铃铛）
     pub bell_extra: f32,
+    /// 右端槽总占宽（状态区三格 + 铃铛，与 `Dock::right_extra` 同口径）；
+    /// 图标行居中区域 = 条宽 − 本值。三项全关、只铃铛时与改前（只有 bell_extra）一致。
+    pub right_extra: f32,
+    /// 解析后的可见状态格（电量含运行期 has_battery 结果，见 [`Tokens::dock_with_power`]）
+    pub sys_audio: bool,
+    pub sys_network: bool,
+    pub sys_battery: bool,
 }
 
 impl Tokens {
+    /// 旧口径入口：电量按「有电池」解析（探针/主界面预览占位用；
+    /// 桌面 live 走 [`Tokens::dock_with_power`] 按真实采样解析）。
     pub fn dock(d: &Dock) -> Self {
+        Self::dock_with_power(d, &minicard_core::sysstatus::PowerState {
+            has_battery: Some(true),
+            ..Default::default()
+        })
+    }
+
+    /// 按运行期电量结果解析可见状态格后建 Tokens（E2）：
+    /// 首次采样前 `has_battery=None` → 电量槽不占位（台式机首帧稳定）；
+    /// 采样失败时绘制侧沿用上次确认结果传进来，这里只做纯解析。
+    pub fn dock_with_power(
+        d: &Dock,
+        power: &minicard_core::sysstatus::PowerState,
+    ) -> Self {
         let side = d.side_reserve();
         // 空态：`Dock::bar_width()` 在 0 条目时只有 24（PAD 兜底）→ 撑到能放下提示文案的宽度。
         // 窗口尺寸也走这里（`live.rs` 用 `t.w/t.h` 建窗），所以条宽与窗口一起变宽。
@@ -73,12 +95,17 @@ impl Tokens {
             d.bar_width()
         };
         let bell_extra = if d.notify { d.bell_extra() } else { 0.0 };
-        let bar_w0 = base_bar + bell_extra;
+        let sys_audio = d.sys_audio;
+        let sys_network = d.sys_network;
+        let sys_battery = d.sys_battery && power.has_battery == Some(true);
+        let right_extra = d.sys_extra(power.has_battery) + bell_extra;
+        let bar_w0 = base_bar + right_extra;
         let w = bar_w0 + 2.0 * side;
-        // 悬停最大宽：图标行的最大宽 + 铃铛槽。传 `w - bell_extra` 让 `bar_width_max` 内部的
+        // 悬停最大宽：图标行的最大宽 + 右端槽。传 `w - right_extra` 让 `bar_width_max` 内部的
         // 侧向偏移仍等于 `side`（它按「窗口 − 基础条宽」反推 left padding）。
-        let base_max = d.bar_width_max((w - bell_extra).max(base_bar));
-        let bar_w_max = (base_max + bell_extra).max(bar_w0);
+        let base_max = d.bar_width_max((w - right_extra).max(base_bar));
+        let bar_w_max = base_max + right_extra;
+        let bar_w_max = bar_w_max.max(bar_w0);
         let bar_h = d.bar_height();
         Self {
             w,
@@ -92,6 +119,10 @@ impl Tokens {
             top: Dock::TOP_RESERVE,
             bell: d.notify,
             bell_extra,
+            right_extra,
+            sys_audio,
+            sys_network,
+            sys_battery,
         }
     }
 
@@ -120,6 +151,22 @@ pub struct Geo {
     pub bell_cx: f32,
     /// 铃铛槽（图标视觉框，与图标同高同底边）
     pub bell_rect: D2D_RECT_F,
+    /// 系统状态格的槽（`None` = 该格未启用/电量无电池不出现）；顺序口径见 [`SysCell`]
+    pub audio_rect: Option<D2D_RECT_F>,
+    pub net_rect: Option<D2D_RECT_F>,
+    pub bat_rect: Option<D2D_RECT_F>,
+    /// 状态格中心 x（bar 悬停缩放时跟着条走；`None` 格的字段无意义）
+    pub audio_cx: f32,
+    pub net_cx: f32,
+    pub bat_cx: f32,
+}
+
+/// 系统状态格（右端固定顺序：音频 → 网络 → 电量 → 铃铛）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysCell {
+    Audio,
+    Network,
+    Battery,
 }
 
 impl Tokens {
@@ -134,18 +181,63 @@ impl Tokens {
         };
         let bw = self.bar_w0 + (self.bar_w_max - self.bar_w0) * ease;
         let bx = (self.w - bw) / 2.0;
-        // 图标在「条去掉铃铛槽」的那块里居中；铃铛固定贴右端
-        let area_w = (bw - self.bell_extra).max(0.0);
+        // 图标在「条去掉右端槽」的那块里居中；右端槽固定贴右端（不参与 hover 放大）
+        let area_w = (bw - self.right_extra).max(0.0);
         let mut cx = d.row_centers(area_w, &ks);
         for c in cx.iter_mut() {
             *c += bx;
         }
-        let bell_cx = bx + bw - Dock::PAD - self.size / 2.0;
-        let bell_rect = D2D_RECT_F {
-            left: bell_cx - self.size / 2.0,
-            top: self.icon_bottom() - self.size,
-            right: bell_cx + self.size / 2.0,
-            bottom: self.icon_bottom(),
+        // 右端槽自左至右：[音频][网络][电量][铃铛]，整体贴右端 PAD。
+        // 第 i 个可见槽（0 起）中心 = 右缘 − PAD − 半槽 −（总数−1−i）×槽步距；
+        // 槽步距与 bell_extra 同口径（size + GAP + DIVIDER_EXTRA），
+        // 所以只有铃铛时与改前逐项一致。
+        let step = self.size + Dock::GAP + Dock::DIVIDER_EXTRA;
+        let mut slots: Vec<SysCell> = Vec::new();
+        if self.sys_audio {
+            slots.push(SysCell::Audio);
+        }
+        if self.sys_network {
+            slots.push(SysCell::Network);
+        }
+        if self.sys_battery {
+            slots.push(SysCell::Battery);
+        }
+        let total = slots.len() + self.bell as usize;
+        let slot_rect = |i: usize| -> (f32, D2D_RECT_F) {
+            let c = bx + bw - Dock::PAD - self.size / 2.0 - (total - 1 - i) as f32 * step;
+            (
+                c,
+                D2D_RECT_F {
+                    left: c - self.size / 2.0,
+                    top: self.icon_bottom() - self.size,
+                    right: c + self.size / 2.0,
+                    bottom: self.icon_bottom(),
+                },
+            )
+        };
+        let (mut audio_cx, mut net_cx, mut bat_cx) = (0.0, 0.0, 0.0);
+        let (mut audio_rect, mut net_rect, mut bat_rect) = (None, None, None);
+        for (i, cell) in slots.iter().enumerate() {
+            let (c, r) = slot_rect(i);
+            match cell {
+                SysCell::Audio => {
+                    audio_cx = c;
+                    audio_rect = Some(r);
+                }
+                SysCell::Network => {
+                    net_cx = c;
+                    net_rect = Some(r);
+                }
+                SysCell::Battery => {
+                    bat_cx = c;
+                    bat_rect = Some(r);
+                }
+            }
+        }
+        let (bell_cx, bell_rect) = if self.bell {
+            slot_rect(slots.len())
+        } else {
+            (0.0, D2D_RECT_F::default())
         };
         Geo {
             ks,
@@ -159,6 +251,12 @@ impl Tokens {
             ease,
             bell_cx,
             bell_rect,
+            audio_rect,
+            net_rect,
+            bat_rect,
+            audio_cx,
+            net_cx,
+            bat_cx,
         }
     }
 }
@@ -234,6 +332,65 @@ pub fn hit_bell(t: &Tokens, geo: &Geo, x: f32, y: f32) -> bool {
     }
     let r = geo.bell_rect;
     x >= r.left - 3.0 && x <= r.right + 3.0 && y >= r.top - 3.0 && y <= r.bottom + 3.0
+}
+
+/// 系统状态格命中（比视觉框上下左右各多认 3px，和铃铛同一宽容度）。
+/// 命中优先级由 live 保证：状态格 > 图标/铃铛（状态格矩形互不重叠，顺序无关）。
+pub fn hit_sys(t: &Tokens, geo: &Geo, x: f32, y: f32) -> Option<SysCell> {
+    let hit = |r: &D2D_RECT_F| {
+        x >= r.left - 3.0 && x <= r.right + 3.0 && y >= r.top - 3.0 && y <= r.bottom + 3.0
+    };
+    if t.sys_audio {
+        if let Some(r) = &geo.audio_rect {
+            if hit(r) {
+                return Some(SysCell::Audio);
+            }
+        }
+    }
+    if t.sys_network {
+        if let Some(r) = &geo.net_rect {
+            if hit(r) {
+                return Some(SysCell::Network);
+            }
+        }
+    }
+    if t.sys_battery {
+        if let Some(r) = &geo.bat_rect {
+            if hit(r) {
+                return Some(SysCell::Battery);
+            }
+        }
+    }
+    None
+}
+
+/// 系统状态区要画的东西（E2）。`None` 的字段走占位画法（主界面示意预览）：
+/// 音量未知画问号档、网络未知画中性图标、电量未知只画空电池框，不冒充真值。
+pub struct SysDraw<'a> {
+    /// 默认输出音量 0..1（`None` = 采样未到/示意）
+    pub volume: Option<f32>,
+    pub muted: bool,
+    pub net: &'a minicard_core::sysstatus::NetState,
+    pub power: &'a minicard_core::sysstatus::PowerState,
+    /// 指针压在哪个状态格上（hover 提亮；音频面板打开时由 `audio_active` 表达）
+    pub hover: Option<SysCell>,
+    /// 音频面板正开着（音频格描边加深，与铃铛的 bell_active 同一手法）
+    pub audio_active: bool,
+}
+
+/// 预览占位用的 SysDraw（固定中性值，不显示任何真实采样）。
+pub fn sys_draw_placeholder<'a>(
+    net: &'a minicard_core::sysstatus::NetState,
+    power: &'a minicard_core::sysstatus::PowerState,
+) -> SysDraw<'a> {
+    SysDraw {
+        volume: None,
+        muted: false,
+        net,
+        power,
+        hover: None,
+        audio_active: false,
+    }
 }
 
 /// 到达提醒命中（点 ticker = 打开通知面板 / 激活应用，由 live 决定）
@@ -707,6 +864,232 @@ fn paint_bell(
     Ok(())
 }
 
+/// 状态格的底面（与铃铛同一手法：36 圆角面 + 灰框，hover/打开加深）。
+fn paint_sys_face(
+    g: &Gfx,
+    pal: &Palette,
+    cx: f32,
+    cy: f32,
+    hover: bool,
+    active: bool,
+) -> Result<BellStyle> {
+    let face = 36.0;
+    let face_r = D2D_RECT_F {
+        left: cx - face / 2.0,
+        top: cy - face / 2.0,
+        right: cx + face / 2.0,
+        bottom: cy + face / 2.0,
+    };
+    let style = bell_style(pal, active, hover);
+    set_color(g, style.bg)?;
+    fill_round(g, face_r, 12.0)?;
+    set_color(g, style.ring)?;
+    stroke_round(g, face_r, 12.0, 1.0)?;
+    Ok(style)
+}
+
+/// 24×24 画布 → 以 (cx,cy) 为心缩到 19px 的变换（与铃铛同一尺度）。
+fn glyph_origin(cx: f32, cy: f32) -> (f32, f32, f32) {
+    let s = 19.0 / 24.0;
+    (cx - 12.0 * s, cy - 12.0 * s, s)
+}
+
+/// 音频字形（Lucide volume 系列几何，24 画布）：本体 `M11 5 6 9H2v6h4l5 4V5z`。
+/// 波浪弧 2026-12-16 用户选定「宽距三弧」：圆心左移 (11,12)、半径 4.5/8/11.5、±48°，
+/// 弧间距 ≈3.5 单位（旧版 2.5 单位在 20px 字形下糊成一片）；描边随字号缩放（2 单位）。
+/// Dock 音频格与音频面板静音钮共用这一份。
+pub fn paint_audio_glyph(
+    g: &Gfx,
+    pal: &Palette,
+    cx: f32,
+    cy: f32,
+    glyph_px: f32,
+    volume: Option<f32>,
+    muted: bool,
+) -> Result<()> {
+    let s = glyph_px / 24.0;
+    let (ox, oy) = (cx - 12.0 * s, cy - 12.0 * s);
+    let speaker = Path::polyline(&[(11.0, 5.0), (6.0, 9.0), (2.0, 9.0), (2.0, 15.0), (6.0, 15.0), (11.0, 19.0)])
+        .close()
+        .scale(ox, oy, s);
+    set_color(g, pal.fg)?;
+    fill_path(g, &speaker)?;
+    match volume {
+        None => {
+            // 采样未到/示意占位：只画喇叭本体 + 一个淡点，不冒充档位
+            let dot = Path::circle(16.5, 12.0, 1.2).scale(ox, oy, s);
+            set_color(g, with_alpha(pal.fg, 0.55))?;
+            fill_path(g, &dot)?;
+        }
+        Some(v) => {
+            let tier = minicard_core::sysstatus::volume_tier(v, muted);
+            if muted || tier == 0 {
+                // 静音：叉号用 danger（goal E2 与低电量同一红口径）
+                let x1 = Path::polyline(&[(16.0, 9.0), (22.0, 15.0)]).scale(ox, oy, s);
+                let x2 = Path::polyline(&[(22.0, 9.0), (16.0, 15.0)]).scale(ox, oy, s);
+                set_color(g, pal.danger)?;
+                stroke_path(g, &x1, 2.0 * s, true)?;
+                stroke_path(g, &x2, 2.0 * s, true)?;
+            } else {
+                set_color(g, pal.fg)?;
+                let radii: &[f32] = match tier {
+                    1 => &[4.5],
+                    2 => &[4.5, 8.0],
+                    _ => &[4.5, 8.0, 11.5],
+                };
+                for &r in radii {
+                    let arc = Path::new().arc(11.0, 12.0, r, -48.0, 96.0).scale(ox, oy, s);
+                    stroke_path(g, &arc, 2.0 * s, true)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn paint_audio_cell_glyph(
+    g: &Gfx,
+    pal: &Palette,
+    cx: f32,
+    cy: f32,
+    sd: &SysDraw,
+) -> Result<()> {
+    paint_audio_glyph(g, pal, cx, cy, 20.0, sd.volume, sd.muted)
+}
+
+fn paint_net_glyph(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &Palette,
+    cx: f32,
+    cy: f32,
+    net: &minicard_core::sysstatus::NetState,
+) -> Result<()> {
+    use minicard_core::sysstatus::NetState;
+    let (ox, oy, s) = glyph_origin(cx, cy);
+    match net {
+        NetState::Wifi { .. } => {
+            set_color(g, pal.fg)?;
+            for r in [4.0f32, 7.0, 10.0] {
+                let arc = Path::new().arc(12.0, 18.0, r, -140.0, 100.0).scale(ox, oy, s);
+                stroke_path(g, &arc, 1.8, true)?;
+            }
+            let dot = Path::circle(12.0, 18.0, 1.5).scale(ox, oy, s);
+            fill_path(g, &dot)?;
+        }
+        NetState::Offline => {
+            set_color(g, with_alpha(pal.fg, 0.45))?;
+            for r in [4.0f32, 7.0, 10.0] {
+                let arc = Path::new().arc(12.0, 18.0, r, -140.0, 100.0).scale(ox, oy, s);
+                stroke_path(g, &arc, 1.8, true)?;
+            }
+            let slash = Path::polyline(&[(4.5, 4.5), (19.5, 19.5)]).scale(ox, oy, s);
+            set_color(g, with_alpha(pal.fg, 0.8))?;
+            stroke_path(g, &slash, 1.8, true)?;
+        }
+        NetState::Ethernet { .. } => {
+            let body = Path::rounded_rect(5.0, 9.0, 14.0, 7.0, 2.0).scale(ox, oy, s);
+            set_color(g, pal.fg)?;
+            stroke_path(g, &body, 1.8, true)?;
+            for x in [9.0f32, 15.0] {
+                let pin = Path::polyline(&[(x, 9.0), (x, 5.0)]).scale(ox, oy, s);
+                stroke_path(g, &pin, 1.8, true)?;
+            }
+            let inner = Path::polyline(&[(8.5, 12.5), (15.5, 12.5)]).scale(ox, oy, s);
+            stroke_path(g, &inner, 1.6, true)?;
+        }
+        NetState::Unknown => {
+            let q = TextSpec {
+                s: "?".to_string(),
+                size: 14.0,
+                line_h: 18.0,
+                weight: 400,
+                wrap: false,
+                align: 2,
+                tabular: false,
+                spacing_em: 0.0,
+            };
+            draw_text(g, &q, cx - 9.0, cy - 9.0, 18.0, 18.0, Mode::Clip, with_alpha(pal.fg, 0.6), te)?;
+        }
+    }
+    Ok(())
+}
+
+fn paint_power_glyph(
+    g: &Gfx,
+    pal: &Palette,
+    cx: f32,
+    cy: f32,
+    power: &minicard_core::sysstatus::PowerState,
+) -> Result<()> {
+    let (ox, oy, s) = glyph_origin(cx, cy);
+    let low = minicard_core::sysstatus::is_low_battery(power);
+    let frame_color = if low {
+        pal.danger
+    } else if power.percent.is_none() {
+        with_alpha(pal.fg, 0.55)
+    } else {
+        pal.fg
+    };
+    let body = Path::rounded_rect(3.0, 8.5, 16.0, 7.0, 2.0).scale(ox, oy, s);
+    set_color(g, frame_color)?;
+    stroke_path(g, &body, 1.7, true)?;
+    let tip = Path::rounded_rect(20.0, 10.8, 1.6, 2.4, 0.8).scale(ox, oy, s);
+    fill_path(g, &tip)?;
+    if let Some(pct) = power.percent {
+        // 内芯宽 13.5（x 4.7..18.2），按百分比填充；0% 时不画芯（只剩空框）
+        let w = (pct as f32 / 100.0 * 13.5).max(0.0);
+        if w > 0.4 {
+            let core = Path::rounded_rect(4.7, 10.2, w, 3.6, 1.2).scale(ox, oy, s);
+            set_color(g, if low { pal.danger } else { pal.fg })?;
+            fill_path(g, &core)?;
+        }
+    }
+    if power.charging {
+        // 充电闪电（强调色小标，压在电池框上沿）
+        let bolt = Path::polyline(&[(12.8, 5.0), (10.6, 10.0), (12.1, 10.0), (11.4, 14.5), (14.2, 9.2), (12.6, 9.2)])
+            .close()
+            .scale(ox, oy, s);
+        set_color(g, pal.accent)?;
+        fill_path(g, &bolt)?;
+    }
+    Ok(())
+}
+
+/// 系统状态区三格（顺序与几何一致，不参与 hover 放大）。
+fn paint_sys(
+    g: &Gfx,
+    te: &TextEngine,
+    pal: &Palette,
+    t: &Tokens,
+    geo: &Geo,
+    sd: &SysDraw,
+) -> Result<()> {
+    let cy = t.icon_bottom() - t.size / 2.0;
+    if t.sys_audio {
+        if let Some(r) = &geo.audio_rect {
+            let cx = (r.left + r.right) / 2.0;
+            paint_sys_face(g, pal, cx, cy, sd.hover == Some(SysCell::Audio), sd.audio_active)?;
+            paint_audio_cell_glyph(g, pal, cx, cy, sd)?;
+        }
+    }
+    if t.sys_network {
+        if let Some(r) = &geo.net_rect {
+            let cx = (r.left + r.right) / 2.0;
+            paint_sys_face(g, pal, cx, cy, sd.hover == Some(SysCell::Network), false)?;
+            paint_net_glyph(g, te, pal, cx, cy, sd.net)?;
+        }
+    }
+    if t.sys_battery {
+        if let Some(r) = &geo.bat_rect {
+            let cx = (r.left + r.right) / 2.0;
+            paint_sys_face(g, pal, cx, cy, sd.hover == Some(SysCell::Battery), false)?;
+            paint_power_glyph(g, pal, cx, cy, sd.power)?;
+        }
+    }
+    Ok(())
+}
+
 /// 到达提醒：图标上方一张 340×74 的玻璃窄条（应用名/标题/正文三行）。
 fn paint_ticker(
     g: &Gfx,
@@ -790,10 +1173,11 @@ pub fn paint(
     bubble: Option<&Bubble>,
     drag: Option<&DragDraw>,
     notify: Option<&NotifyDraw>,
+    sys: Option<&SysDraw>,
 ) -> Result<()> {
     g.begin()?;
     // 内容画失败也要 end()：否则 swapchain 停在 BeginDraw 里，下一帧 Begin 直接失败/黑帧
-    let drawn = paint_inner(g, te, pal, t, d, geo, icons, running, glass, bubble, drag, notify);
+    let drawn = paint_inner(g, te, pal, t, d, geo, icons, running, glass, bubble, drag, notify, sys);
     let ended = g.end();
     drawn?;
     ended?;
@@ -817,6 +1201,7 @@ pub fn paint_inner(
     bubble: Option<&Bubble>,
     drag: Option<&DragDraw>,
     notify: Option<&NotifyDraw>,
+    sys: Option<&SysDraw>,
 ) -> Result<()> {
     let n = d.items.len().min(geo.cx.len());
     let bar = geo.bar;
@@ -1021,17 +1406,56 @@ pub fn paint_inner(
             let line = Path::polyline(&[(x, sep_y1), (x, sep_y2)]);
             stroke_path(g, &line, 1.0, false)?;
         }
-        // 铃铛与最后一个图标之间的分组线（与上面分组线同一口径）
-        if let Some(nd) = notify {
-            if t.bell && n > 0 {
-                let last_k = geo.ks.get(n - 1).copied().unwrap_or(1.0);
-                let last_r = geo.cx[n - 1] + t.size * last_k / 2.0;
-                let x = (last_r + geo.bell_rect.left) / 2.0 - 0.5;
+        // 右端槽之间的分组线（与上面图标分组线同一口径）：
+        // 最后一个图标 → 第一个可见右端槽（铃铛或状态格），槽间逐对画。
+        // notify=None（回退路径）时整组右端槽都不画——与旧「铃铛只在 notify 下出现」一致。
+        if notify.is_some() || sys.is_some() {
+            let mut right_rects: Vec<D2D_RECT_F> = Vec::new();
+            if t.sys_audio {
+                if let Some(r) = geo.audio_rect {
+                    right_rects.push(r);
+                }
+            }
+            if t.sys_network {
+                if let Some(r) = geo.net_rect {
+                    right_rects.push(r);
+                }
+            }
+            if t.sys_battery {
+                if let Some(r) = geo.bat_rect {
+                    right_rects.push(r);
+                }
+            }
+            let bell_shown = t.bell && notify.is_some();
+            if bell_shown {
+                right_rects.push(geo.bell_rect);
+            }
+            if n > 0 {
+                if let Some(first) = right_rects.first() {
+                    // 状态格/铃铛视觉框固定在槽内居中（slot 框 = size 宽，面 36 居中）：
+                    // 分组线取「图标行右缘 → 第一槽面左缘」中点，与旧铃铛口径一致
+                    // （旧代码用 bell_rect.left = 槽左缘；槽左缘与面左缘差 (size-36)/2，
+                    // 48 档差 6px——保持旧口径用 rect.left，不另发明）
+                    let last_k = geo.ks.get(n - 1).copied().unwrap_or(1.0);
+                    let last_r = geo.cx[n - 1] + t.size * last_k / 2.0;
+                    let x = (last_r + first.left) / 2.0 - 0.5;
+                    set_color(g, with_alpha(pal.fg, 0.26))?;
+                    let line = Path::polyline(&[(x, sep_y1), (x, sep_y2)]);
+                    stroke_path(g, &line, 1.0, false)?;
+                }
+            }
+            for w in right_rects.windows(2) {
+                let x = (w[0].right + w[1].left) / 2.0 - 0.5;
                 set_color(g, with_alpha(pal.fg, 0.26))?;
                 let line = Path::polyline(&[(x, sep_y1), (x, sep_y2)]);
                 stroke_path(g, &line, 1.0, false)?;
             }
+        }
+        if let Some(nd) = notify {
             paint_bell(g, te, pal, t, geo, nd)?;
+        }
+        if let Some(sd) = sys {
+            paint_sys(g, te, pal, t, geo, sd)?;
         }
 
         // 运行中指示点：恒 4px、恒在图标视觉底边下 5px（`--ki = 1/k` 抵掉放大）
@@ -1160,8 +1584,11 @@ mod tests {
         let mut d = Dock::default();
         d.size = 48;
         d.mag = 50;
-        // 浏览器真值基线与 Dock 通知无关：这些用例固定不带铃铛，铃铛几何单独测
+        // 浏览器真值基线与 Dock 通知/状态区无关：固定不带铃铛与状态格，逐项几何单独测
         d.notify = false;
+        d.sys_audio = false;
+        d.sys_network = false;
+        d.sys_battery = false;
         d.items = (0..n)
             .map(|i| DockItem {
                 name: format!("应用{i}"),
@@ -1223,6 +1650,78 @@ mod tests {
         assert_eq!(t.bar_w0, 1000.0);
         assert_eq!(t.w, 1068.0);
         assert_eq!(t.bell_extra, 0.0);
+    }
+
+    /// E2 状态区几何表：四档 × 开关组合，条宽 = 图标区 + 可见槽数 × (size+20)；
+    /// 三项全关（+铃铛开/关）与改前逐项一致；has_battery=None 时电量槽不占位。
+    #[test]
+    fn 状态区几何表四档全组合() {
+        for size in [32u8, 40, 48, 56] {
+            let base = 3.0 * (size as f32 + 12.0) + 24.0;
+            for (audio, net, bat, bell) in [
+                (false, false, false, false),
+                (false, false, false, true),
+                (true, true, true, true),
+                (true, false, true, false),
+                (false, true, false, true),
+                (true, true, false, false),
+            ] {
+                let mut d = dock_of(3, &[]);
+                d.size = size;
+                d.sys_audio = audio;
+                d.sys_network = net;
+                d.sys_battery = bat;
+                d.notify = bell;
+                let step = size as f32 + 20.0;
+                let slots = (audio as usize) + (net as usize) + (bat as usize) + (bell as usize);
+                let t = Tokens::dock(&d);
+                assert_eq!(t.right_extra, slots as f32 * step, "size={size} a={audio} n={net} b={bat} bell={bell}");
+                assert!((t.bar_w0 - (base + slots as f32 * step)).abs() < 0.01, "size={size}");
+                // 未知电池：电量槽不占位（其余不变）
+                let t2 = Tokens::dock_with_power(&d, &minicard_core::sysstatus::PowerState::default());
+                let slots2 = slots - (bat as usize);
+                assert_eq!(t2.right_extra, slots2 as f32 * step, "未知电池 size={size}");
+                assert!(!t2.sys_battery);
+                // 无电池确认：同样不占位
+                let t3 = Tokens::dock_with_power(&d, &minicard_core::sysstatus::PowerState {
+                    has_battery: Some(false),
+                    ..Default::default()
+                });
+                assert_eq!(t3.right_extra, slots2 as f32 * step);
+            }
+        }
+    }
+
+    /// E2 右端顺序：[音频][网络][电量][铃铛] 自左至右贴右端，图标行仍在剩余区居中不漂。
+    #[test]
+    fn 状态区顺序与贴右() {
+        let mut d = dock_bell();
+        d.sys_audio = true;
+        d.sys_network = true;
+        d.sys_battery = true;
+        let t = Tokens::dock(&d);
+        let g = t.geo(&d, None, 0.0);
+        let step = 48.0 + 20.0;
+        assert!(g.audio_cx < g.net_cx && g.net_cx < g.bat_cx && g.bat_cx < g.bell_cx, "顺序");
+        assert!((g.bell_cx - g.bat_cx - step).abs() < 0.01);
+        assert!((g.bat_cx - g.net_cx - step).abs() < 0.01);
+        assert!((g.net_cx - g.audio_cx - step).abs() < 0.01);
+        // 铃铛仍贴右端 PAD；音频槽左缘 = 条右缘 − PAD − right_extra + GAP+DIV(20)
+        assert!((g.bell_rect.right - (g.bar.right - 18.0)).abs() < 0.01);
+        let audio_l = g.audio_rect.unwrap().left;
+        assert!((audio_l - (g.bar.right - 18.0 - t.right_extra + 20.0)).abs() < 0.01);
+        // 图标行在「条 − right_extra」里居中：首图标心 = 条左 + item_center_x（静止态）
+        assert!((g.cx[0] - (g.bar.left + d.item_center_x(0))).abs() < 0.01);
+        // 命中：各格中心命中自己，槽间空隙不误判，图标区不误判成状态格
+        let cy = t.icon_bottom() - 24.0;
+        assert_eq!(hit_sys(&t, &g, g.audio_cx, cy), Some(SysCell::Audio));
+        assert_eq!(hit_sys(&t, &g, g.net_cx, cy), Some(SysCell::Network));
+        assert_eq!(hit_sys(&t, &g, g.bat_cx, cy), Some(SysCell::Battery));
+        let gap_x = (g.audio_cx + g.net_cx) / 2.0;
+        assert_eq!(hit_sys(&t, &g, gap_x, cy), None, "槽间空隙 20px 的中点不命中（两侧各 3px 宽容除外）");
+        assert_eq!(hit_sys(&t, &g, g.cx[0], cy), None);
+        assert!(hit_bell(&t, &g, g.bell_cx, cy));
+        assert_eq!(hit_sys(&t, &g, g.bell_cx, cy), None, "铃铛位置不命成状态格");
     }
 
     /// 静止态：图标中心 = `side + Dock::item_center_x`，条 = 窗心居中、宽 = bar_w0

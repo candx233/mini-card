@@ -30,6 +30,13 @@ pub const ID_HIDE_ICONS: u32 = 305;
 pub const ID_NOTIFY: u32 = 306;
 pub const ID_SIZE: u32 = 307;
 pub const ID_MAG: u32 = 308;
+/// 系统状态区三开关（E 段，与 `config::Dock::sys_*` 一一对应）。
+pub const ID_SYS_AUDIO: u32 = 309;
+pub const ID_SYS_NETWORK: u32 = 310;
+pub const ID_SYS_BATTERY: u32 = 311;
+/// Dock 页内容底（左右控制卡底）。E 段三行状态开关加在左卡通知行之后，
+/// 高度从 578.5 涨到 754.5；滚动条/渐隐/壳侧 `dock_scroll_max` 共用此常量。
+pub const CONTENT_BOTTOM: f32 = 754.5;
 pub const ID_ICON0: u32 = 340;
 /// 主界面 Dock 页最多画/命中/可点击的图标数。绘制、命中、native 点击共用这一张表；
 /// 24 个图标占 `340..364`，与 `ID_DOCK_ADD(300..308)`、设置页 500+ 不重叠。
@@ -198,12 +205,19 @@ pub fn preview_layout(
     size: u32,
     mag: u32,
     notify: bool,
+    sys_audio: bool,
+    sys_network: bool,
+    sys_battery: bool,
     stage: (f32, f32, f32, f32),
 ) -> DockPreview {
     let mut dock = cfg.clone();
     dock.size = size.clamp(32, 56) as u8;
     dock.mag = mag.min(100) as u8;
     dock.notify = notify;
+    dock.sys_audio = sys_audio;
+    dock.sys_network = sys_network;
+    dock.sys_battery = sys_battery;
+    // 预览电量格按「有电池」占位（示意图，不读真实 has_battery）：Tokens::dock 内部如此解析
     let t = minicard_cards::dock::Tokens::dock(&dock);
     // 预览是**静止态**：与桌面 Dock 静置（指针不在）那一帧同口径，不做放大
     let geo = t.geo(&dock, None, 0.0);
@@ -313,7 +327,16 @@ pub fn paint_content(
     fill(g, px, 98.8 + 142.0, dw, 193.2 - 142.0, 0.0, PANEL)?;
     g.pop_clip_round();
 
-    let lay = preview_layout(&data.dock, st.dock_size, st.dock_mag, st.dock_notify, stage);
+    let lay = preview_layout(
+        &data.dock,
+        st.dock_size,
+        st.dock_mag,
+        st.dock_notify,
+        st.dock_sys_audio,
+        st.dock_sys_network,
+        st.dock_sys_battery,
+        stage,
+    );
     // 浅色白纱：Dock 页是浅色稿；**避开 Dock 条**——条自己走真 Dock 的玻璃材质
     // （WUC 背板 + `pal.veil`），再垫一层白纱会双倍发白、模糊被冲淡，与桌面上的真条对不上。
     g.push_clip_round_hole(
@@ -366,6 +389,16 @@ pub fn paint_content(
     // 窗内 → 页内：等比缩放 + 平移。`set_anim_transform` 会把 ss 基础变换一起乘进去，
     // 文字也按有效设备像素重新栅格（缩小预览不会先把字糊掉再缩）。
     g.set_anim_transform((0.0, 0.0), lay.scale, 0.0, lay.origin);
+    // 状态格只画占位图标：不显示真实 SSID/音量/电量（视图层不碰采样数据，
+    // 也不新建绘制→壳反向通道；见 goal E4）
+    let ph_net = minicard_core::sysstatus::NetState::Wifi { ssid: None };
+    let ph_power = minicard_core::sysstatus::PowerState {
+        has_battery: Some(true),
+        percent: None,
+        charging: false,
+        plugged: false,
+    };
+    let sys_ph = minicard_cards::dock::sys_draw_placeholder(&ph_net, &ph_power);
     let drawn = minicard_cards::dock::paint_inner(
         g,
         te,
@@ -379,6 +412,7 @@ pub fn paint_content(
         None,
         None,
         if lay.dock.notify { Some(&notify) } else { None },
+        Some(&sys_ph),
     );
     g.reset_transform();
     g.pop_clip_round();
@@ -424,11 +458,25 @@ pub fn paint_content(
         theme::LH_HINT,
         MUTED2,
     )?;
+    text(
+        g,
+        te,
+        "示意图标，实际数据以桌面 Dock 为准",
+        theme::FS_HINT,
+        theme::LH_HINT,
+        400,
+        px + 16.0,
+        274.0,
+        280.0,
+        theme::LH_HINT,
+        MUTED2,
+    )?;
 
-    // 左控制卡（0.1.5：302..578.5；标题行 y 与分隔线全部按实测）
+    // 左控制卡（0.1.5：302..578.5；E 段三行状态开关后底边到 CONTENT_BOTTOM=754.5）
     let left_x = l.dock_left_x();
-    fill(g, left_x, 302.0, 424.0, 276.5, 14.0, PANEL)?;
-    stroke(g, left_x, 302.0, 424.0, 276.5, 14.0, LINE, 1.0)?;
+    let card_h = CONTENT_BOTTOM - 302.0;
+    fill(g, left_x, 302.0, 424.0, card_h, 14.0, PANEL)?;
+    stroke(g, left_x, 302.0, 424.0, card_h, 14.0, LINE, 1.0)?;
     let switch_x = left_x + 378.0;
     row(
         g,
@@ -543,17 +591,63 @@ pub fn paint_content(
         accent,
         switch_x,
         ID_NOTIFY,
+        Some(580.5),
+        hits,
+    )?;
+    // 系统状态区三格（E 段）：行距与上方开关同一节拍（55/行），最终排版归 B3
+    row(
+        g,
+        te,
+        st,
+        left_x + 16.0,
+        588.0,
+        "音频状态",
+        "右端显示音量格；点按打开声音面板调音量与设备",
+        st.dock_sys_audio,
+        accent,
+        switch_x,
+        ID_SYS_AUDIO,
+        Some(635.5),
+        hits,
+    )?;
+    row(
+        g,
+        te,
+        st,
+        left_x + 16.0,
+        643.0,
+        "网络状态",
+        "右端显示 Wi-Fi / 有线 / 未连接",
+        st.dock_sys_network,
+        accent,
+        switch_x,
+        ID_SYS_NETWORK,
+        Some(690.5),
+        hits,
+    )?;
+    row(
+        g,
+        te,
+        st,
+        left_x + 16.0,
+        698.0,
+        "电量状态",
+        "只在笔记本上出现；台式机自动隐藏",
+        st.dock_sys_battery,
+        accent,
+        switch_x,
+        ID_SYS_BATTERY,
         None,
         hits,
     )?;
 
-    // 右滑杆卡（与左卡同高 302..578.5；0.1.5 的控件 y 全部保留）
+    // 右滑杆卡（与左卡同高到 CONTENT_BOTTOM；0.1.5 的控件 y 全部保留）
     let rx2 = l.dock_right_x();
     let rw2 = l.dock_right_w();
     let track_x = rx2 + 24.0;
     let track_w = rw2 - 40.0;
-    fill(g, rx2, 302.0, rw2, 276.5, 14.0, PANEL)?;
-    stroke(g, rx2, 302.0, rw2, 276.5, 14.0, LINE, 1.0)?;
+    fill(g, rx2, 302.0, rw2, card_h, 14.0, PANEL)?;
+    stroke(g, rx2, 302.0, rw2, card_h, 14.0, LINE, 1.0)?;
     text(
         g,
         te,
@@ -736,6 +830,46 @@ pub fn paint_content(
         )?;
     }
 
+    // 系统状态区说明（E 段）：开关在左卡，数值只在桌面 Dock 上是真的
+    fill(g, rx2 + 16.0, 588.0, rw2 - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    text(
+        g,
+        te,
+        "系统状态格",
+        theme::FS_LABEL,
+        theme::LH_LABEL,
+        400,
+        track_x,
+        602.0,
+        200.0,
+        theme::LH_LABEL,
+        FG,
+    )?;
+    for (i, line) in [
+        "左边的三项开关决定 Dock 右端常驻哪些格子：",
+        "音频看音量档位，网络看 Wi-Fi / 有线 / 未连接，",
+        "电量看剩余百分比（无电池的机器不出现）。",
+        "点音频格可以调音量、静音并切换输出设备。",
+        "上面的预览只是示意图，不显示真实数值。",
+    ]
+    .iter()
+    .enumerate()
+    {
+        text(
+            g,
+            te,
+            line,
+            theme::FS_HINT,
+            theme::LH_HINT,
+            400,
+            track_x,
+            628.0 + i as f32 * 19.0,
+            track_w,
+            theme::LH_HINT,
+            MUTED2,
+        )?;
+    }
+
     Ok(())
 }
 
@@ -776,7 +910,7 @@ mod tests {
     #[test]
     fn 预览命中逐项落在自己下标上() {
         let d = dock_of(16);
-        let lay = preview_layout(&d, 48, 50, false, STAGE);
+        let lay = preview_layout(&d, 48, 50, false, false, false, false, STAGE);
         assert!(lay.scale < 1.0, "16 项在 878 宽的 stage 里必须缩放");
         assert_eq!(lay.geo.cx.len(), 16);
         for i in 0..16 {
@@ -793,7 +927,7 @@ mod tests {
     fn 预览条不越出舞台() {
         for n in [0usize, 1, 5, 16, 24] {
             let d = dock_of(n);
-            let lay = preview_layout(&d, 48, 50, false, STAGE);
+            let lay = preview_layout(&d, 48, 50, false, false, false, false, STAGE);
             assert!(lay.bar.left >= STAGE.0 - 0.01, "n={n} 左越界");
             assert!(lay.bar.right <= STAGE.0 + STAGE.2 + 0.01, "n={n} 右越界");
             assert!(lay.bar.top >= STAGE.1 && lay.bar.bottom <= STAGE.1 + STAGE.3);
@@ -808,7 +942,7 @@ mod tests {
     #[test]
     fn 滑杆覆盖只影响预览那份副本() {
         let d = dock_of(5);
-        let lay = preview_layout(&d, 56, 80, true, STAGE);
+        let lay = preview_layout(&d, 56, 80, true, true, true, true, STAGE);
         assert_eq!((lay.dock.size, lay.dock.mag), (56, 80));
         assert!(lay.dock.notify, "通知融合开关要即时反映到预览");
         assert_eq!(lay.t.size, 56.0);
@@ -822,7 +956,7 @@ mod tests {
     #[test]
     fn 空_dock_用桌面同一套空态几何() {
         let d = dock_of(0);
-        let lay = preview_layout(&d, 48, 50, false, STAGE);
+        let lay = preview_layout(&d, 48, 50, false, false, false, false, STAGE);
         assert!(lay.geo.cx.is_empty());
         assert_eq!(lay.scale, 1.0);
         assert!((lay.bar.right - lay.bar.left - minicard_cards::dock::EMPTY_MIN_W).abs() < 0.01);

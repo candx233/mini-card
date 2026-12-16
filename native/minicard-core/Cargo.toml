@@ -24,15 +24,28 @@ windows = { version = "0.62.2", default-features = false, features = [
   "Media_Control",
   "Storage_Streams",
   "UI_Notifications_Management",
+  "Win32_Devices_FunctionDiscovery",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
-  "Win32_System_Com",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_Networking_NetworkListManager",
+  "Win32_Networking_WinSock",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_NetworkManagement_WiFi",
+  "Win32_System_Com_StructuredStorage",
   "Win32_System_Ole",
+  "Win32_System_Power",
+  "Win32_System_Variant",
   "Win32_System_WinRT",
   "Win32_UI_Controls",
   "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
+# `#[implement]`（sysstatus 回调）展开按字面量引用 `windows_core`，必须有这个 crate 名（E0 台架同款结论）
+windows-core = "0.62.2"
 # Dock 常驻回收站条目的系统图标（空桶/满桶）编码成 PNG 走和大家同一套 `image` 缓存
 image = { version = "0.25", default-features = false, features = ["png"] }
 
