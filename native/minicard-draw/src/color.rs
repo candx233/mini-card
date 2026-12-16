@@ -154,7 +154,7 @@ impl Palette {
     /// 文字深浅（外观页「文字颜色」选择，0.1.7 D 段修订三）：只翻墨色，
     /// 玻璃纱色/alpha 不动。深字 = 深墨全套 token（fg 0.24/muted 0.35/
     /// 深琥珀 warn/深红 danger/黑描边/浅气泡），对 Lift 上提背板最坏底
-    /// （Y≈0.296）fg 对比度 ≈5.4；白字保持 `new()` 本体不动。
+    /// （Y≈0.342，修订五 0.34·C+0.62）fg 对比度 ≈6；白字保持 `new()` 本体不动。
     /// 调用顺序：先 `with_dark_text` 再 `with_accent`（accent_mix 按墨色方向提亮）。
     pub fn with_dark_text(mut self, dark_text: bool) -> Self {
         if !dark_text {
@@ -229,7 +229,7 @@ impl Palette {
     /// `accent_mix`（accent 66% + fg 34%，日历节日标签用）在混合后按墨色方向
     /// 步进提亮/压暗到图形级对比度 ≥3.0（步进上限 60%，保色相）：
     /// 白墨版往 fg 提亮到限亮最坏底（Y≈0.147）可读；深墨版往 fg 压暗到
-    /// 上提最坏底（Y≈0.296）可读。方向由当前 fg 亮度决定，故须在
+    /// 上提最坏底（Y≈0.342）可读。方向由当前 fg 亮度决定，故须在
     /// `with_dark_text` 之后调用。
     pub fn with_accent(mut self, rgb: [u8; 3]) -> Self {
         self.accent = srgb8(rgb[0], rgb[1], rgb[2]);
@@ -398,13 +398,13 @@ mod tests {
         assert_eq!((back.veil.r, back.veil.g, back.veil.b), (1.0, 1.0, 1.0));
     }
 
-    /// 深字版对 Lift 最坏底（纯黑 underlay 上提后 Y≈0.296、纱 α=0）：
+    /// 深字版对 Lift 最坏底（纯黑 underlay 上提后 Y≈0.342、纱 α=0）：
     /// fg/fill ≥4.5，muted ≥3.5，warn/danger/accent_mix ≥图形级，
     /// danger 对纯白底另验 ≥4.5。veil 不随文字翻转（深浅由玻璃档决定）。
     #[test]
     fn 深字最坏底对比度达标() {
         let min_y = minicard_shell::composition::LIFT_MIN_BG_Y;
-        let floor_srgb = [0.58f32, 0.58, 0.58];
+        let floor_srgb = [0.62f32, 0.62, 0.62]; // 修订五 Lift offset 0.62 → 地板 158
         assert!((min_y - relative_luminance(floor_srgb)).abs() < 0.01);
         let over = |c: D2D1_COLOR_F| -> f32 {
             let rgb = [
@@ -435,4 +435,3 @@ mod tests {
         assert!(g.veil.a > 0.13 && g.veil.a < 0.14, "α 应为玻璃45→0.135，实际 {}", g.veil.a);
     }
 }
-

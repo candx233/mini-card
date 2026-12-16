@@ -422,6 +422,10 @@ struct CardWin {
     panel_anim: Option<PanelAnim>,
     /// 面板玻璃当前的「起雾系数」（0..1，1 = 目标 σ）：和 `panel_fog_k` 比，变了才改合成器
     panel_sigma: f32,
+    /// 面板两层 sprite 已同步到的弹入 (缩放, 透明度)：动画期每帧和
+    /// `panel_pop_at` 比对，没变就不重复打合成器（见 `sync_panel_pop`）。
+    /// 建窗即整窗全透明度 1.0，占位 (1, 1) 与建窗的恒等变换一致。
+    panel_bd_last: (f32, f32),
     /// 下次重绘时刻（绝对 deadline：动画期按显示帧整步推进，静置按 refresh_ms）
     next_draw: Instant,
     /// 静置节拍（config 的 refresh_ms，钳到 200ms..60s）
@@ -1221,6 +1225,35 @@ fn panel_alpha_now(a: &PanelAnim, now: Instant) -> f32 {
     panel_pop_at(a, now).1
 }
 
+/// 弹入动画锚点（窗内 DIP）：右下角内缩 6px——任何缩放下右缘/底缘都不出窗
+/// （出窗就被窗口裁掉露硬边），视觉上从铃铛位置「长」出来。
+fn panel_pop_anchor(w: f32, h: f32) -> (f32, f32) {
+    (w - 6.0, h)
+}
+
+/// 把弹入变换锁步写进合成器（背板+内容两层同 Scale/Opacity，同一提交生效）。
+///
+/// 修订六（2026-12-16，用户实报「内容和玻璃板分层了」）：上一版让内容走 D2D
+/// 缩放、逐帧改背板矩形去追——合成器属性比 surface Present 晚一拍，背板边比
+/// 内容边落后约一帧，动画全程两层分层（实测差 10–17px）。改走视觉层变换后
+/// 内容绘制恒为满幅（`draw_one` 传 pop=1/1），两层只剩同一组 Visual 属性，
+/// 不存在谁追谁。`notify::paint` 的 pop 参数保留给探针离线序列用。
+/// 和 `panel_sigma` 同一口径：值没变（>0.002）就不打合成器；`Gfx` 还没重建
+/// 回来时不更新缓存，重建完下一帧会自动补上（别学 σ 那条无条件更新）。
+fn sync_panel_pop(win: &mut CardWin, scale: f32, alpha: f32) {
+    if (win.panel_bd_last.0 - scale).abs() <= 0.002
+        && (win.panel_bd_last.1 - alpha).abs() <= 0.002
+    {
+        return;
+    }
+    if let Some(g) = win.gfx.as_ref() {
+        g.set_pop_transform(panel_pop_anchor(win.w, win.h), scale, alpha);
+    } else {
+        return;
+    }
+    win.panel_bd_last = (scale, alpha);
+}
+
 /// 探针用：60fps 序列第 `frame` 帧的面板弹入 `(scale, alpha)`（与 live 动画同一套数学）。
 ///
 /// 带 `PANEL_PREROLL_S` 的预跑：live 的第一帧也是「已经走了一帧」的状态，探针序列要
@@ -1429,6 +1462,7 @@ fn spawn_notify_panel(
         panel: true,
         panel_anim: None,
         panel_sigma: 0.0,
+        panel_bd_last: (1.0, 1.0),
         next_draw: now,
         refresh: Duration::from_millis(1000),
         timing: crate::display::detect(hwnd),
@@ -1484,6 +1518,9 @@ fn panel_show(wins: &mut [CardWin], cfg: &Config) {
         if let Some(g) = win.gfx.as_ref() {
             g.set_backdrop_sigma(0.0);
         }
+        // 两层先锁步到弹入起点再 ShowWindow：否则合成器会先呈现一帧整窗
+        // 大小的旧画面（固定框先闪一下，内容的第一帧还没跟上）。
+        sync_panel_pop(win, panel_scale(0.0), PANEL_OPEN_ALPHA0);
     }
     // 起点透明度同理：隐藏 = `PANEL_OPEN_ALPHA0`（点下去就看得见，不是从全透明慢慢淡）、
     // 正在跑上一段 = 上一段此刻的值、静止开着 = 1
@@ -1827,6 +1864,7 @@ unsafe fn create_card_window(
         panel: false,
         panel_anim: None,
         panel_sigma: 0.0,
+        panel_bd_last: (1.0, 1.0),
         next_draw: Instant::now(),
         refresh: Duration::from_millis(card.refresh_ms.clamp(200, 60_000)),
         timing,
@@ -2225,6 +2263,7 @@ pub fn run(
                 panel: false,
                 panel_anim: None,
                 panel_sigma: 0.0,
+        panel_bd_last: (1.0, 1.0),
                 next_draw: Instant::now(),
                 refresh: Duration::from_millis(card.refresh_ms.clamp(200, 60_000)),
                 timing,
@@ -4157,6 +4196,14 @@ pub fn run(
                         }
                         win.panel_sigma = k;
                     }
+                    // 两层锁步变换（`panel_pop_at` 同一时刻同一把尺）：背板与
+                    // 内容同 Scale/Opacity、同一次合成提交，不再分层（修订六）。
+                    // 动画结束回 (1, 1)——收起跑完窗口已隐藏，无副作用。
+                    let (pop_scale, pop_alpha) = match win.panel_anim.as_ref() {
+                        Some(a) => panel_pop_at(a, now),
+                        None => (1.0, 1.0),
+                    };
+                    sync_panel_pop(win, pop_scale, pop_alpha);
                 }
                 // 上次绘制失败、连 Gfx 都没重建回来（典型是整块 D3D 设备丢了；完整 device-lost
                 // 恢复不在本版）：按 1s 节拍重试这一张，别留一张永远空白的卡。
@@ -4450,16 +4497,10 @@ fn draw_one(
             todo::animating(items, now)
         }
         (State::Notify { motion, show_body, per_app, clear_armed }, _) => {
-            // Dock 面板弹入：动画期间走缩放 + 整体透明度（缩放慢、淡入早收尾，见 panel_pop_u），
-            // 静止态给 (1, 1)，与 notify::paint 的旧路径逐位一致。
-            let (pop_scale, pop_alpha) = if win.panel {
-                match win.panel_anim.as_ref() {
-                    Some(a) => panel_pop_at(a, now),
-                    None => (1.0, 1.0),
-                }
-            } else {
-                (1.0, 1.0)
-            };
+            // Dock 面板弹入缩放/淡入走合成器视觉层锁步变换（帧循环
+            // `sync_panel_pop`），内容恒满幅绘制、恒传 (1, 1)——绘制层再缩放
+            // 只会和背板分层（修订六）。paint 的 pop 参数留给探针离线序列。
+            let (pop_scale, pop_alpha) = (1.0, 1.0);
             // 服务每 500ms 轮询一次；卡片按自身 refresh 节拍读快照（默认 1s，够及时也不白烧）
             let ns = if notify_enabled() {
                 Some(notify_service().snapshot())
@@ -6243,6 +6284,7 @@ mod gfx_tests {
             panel: false,
             panel_anim: None,
             panel_sigma: 0.0,
+        panel_bd_last: (1.0, 1.0),
             next_draw: Instant::now(),
             refresh: Duration::from_millis(5000),
             timing: DisplayTiming::new(60, crate::display::TimingSource::Fallback),
@@ -6579,6 +6621,25 @@ mod gfx_tests {
             let v = seg(0.0, 1.0, PANEL_OPEN_ALPHA0, i as f32 / 200.0);
             assert!(v.0 >= last.0 - 1e-6 && v.1 >= last.1 - 1e-6, "{v:?} < {last:?}");
             last = v;
+        }
+    }
+
+    /// 锁步锚点钉在右下内缩 6px（修订六）：视觉层缩放任何一帧都不出窗——
+    /// 右缘 = w-6(1-k) ≤ w、底缘 = h 恒贴窗底、左缘 = (w-6)(1-k) ≥ 0。
+    /// 两层同锚点同缩放由 `WucRoot::set_pop_transform` 结构保证（同一组
+    /// Visual 属性写两层 sprite），这里只钉锚点本身别被顺手改走样。
+    #[test]
+    fn 面板锁步锚点在右下内缩不越窗界() {
+        let (ax, ay) = panel_pop_anchor(360.0, 460.0);
+        assert_eq!((ax, ay), (354.0, 460.0));
+        for i in 0..=100 {
+            let k = PANEL_POP_FROM + (1.0 - PANEL_POP_FROM) * i as f32 / 100.0;
+            let left = ax * (1.0 - k);
+            let top = ay * (1.0 - k);
+            let right = left + 360.0 * k;
+            let bottom = top + 460.0 * k;
+            assert!(left >= 0.0 && top >= 0.0 && right <= 360.0 && bottom <= 460.0, "k={k} 越窗");
+            assert!((bottom - 460.0).abs() < 1e-4, "底缘恒贴窗底 k={k}");
         }
     }
 

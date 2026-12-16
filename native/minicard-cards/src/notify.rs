@@ -1649,7 +1649,9 @@ pub fn paint(
 
     unsafe {
         g.begin()?;
-        // Dock 面板弹入：只变换绘制内容（窗口/swapchain/玻璃切片都不动，所以不闪）。
+        // Dock 面板弹入（paint 内路径，探针离线序列在用）：内容走绘制层缩放。
+        // 产品 live 路径已改走合成器视觉层锁步变换（修订六，恒传 1/1），原因为
+        // 绘制层缩放与背板视觉属性不在同一提交、动画期必然分层。
         // 终态 `pop_scale=1, pop_alpha=1` 时整段跳过，和旧路径逐位一致。
         let popping = opts.pop_scale < 0.9999 || opts.pop_alpha < 0.9999;
         if popping {

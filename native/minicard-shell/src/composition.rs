@@ -13,7 +13,7 @@
 //!
 //! 0.1.7 D 段加了两种背板模式（玻璃深浅选择）：模糊后链尾挂一条有界色调曲线。
 //! 深玻璃 `Darken`：`C_out = 0.42·C^1.1` 压顶（D0 冻结），保白字；浅玻璃 `Lift`：
-//! `C_out = 0.20·C+0.58` 上提（背板全域 ≥148），保深字且呈白色感。Gamma 建链
+//! `C_out = 0.34·C+0.62` 上提（背板全域 158–245），保深字且呈白色感。Gamma 建链
 //! 失败 → ColorMatrix（5×4「行=输入通道」lay2 版）→ 普通模糊链，三级回落不黑窗。
 //!
 //! Win2D 之外没有现成的 effect description，这里手写了一个只描述 `CLSID_D2D1GaussianBlur`
@@ -223,7 +223,7 @@ pub enum BackdropMode {
     Standard,
     /// 深玻璃：模糊后限亮曲线 `0.42·C^1.1` 压顶（背板 ≤107），保白字。
     Darken,
-    /// 浅玻璃：模糊后上提曲线 `0.20·C+0.58`（背板 ≥148），保深字、呈白色感。
+    /// 浅玻璃：模糊后上提曲线 `0.34·C+0.62`（背板 158–245），保深字、呈白色感。
     Lift,
 }
 
@@ -246,13 +246,19 @@ pub const ADAPTIVE_EXPONENT: f32 = 1.1;
 /// 白字 token 对比度验收的统一最坏底（`docs/bench-d0-report.md` §3）。
 pub const ADAPTIVE_WORST_BG_Y: f32 = 0.147;
 
-/// 上提（Lift）曲线：`C_out = 0.20·C + 0.58`（sRGB 编码域）。
-/// 黑 underlay 地板 148（Y≈0.296）、白 underlay 天花板 199，保深墨字 ≥5.4:1，
+/// 上提（Lift）曲线：`C_out = 0.34·C + 0.62`（sRGB 编码域）。
+/// 黑 underlay 地板 158（Y≈0.342）、白 underlay 天花板 245，保深墨字 ≥5.4:1，
 /// 且背板整体在浅色区间 —— 「白色感」的来源（限亮曲线最高才 107，必然偏灰）。
-pub const LIFT_AMPLITUDE: f32 = 0.20;
-pub const LIFT_OFFSET: f32 = 0.58;
-/// 最坏底（纯黑 underlay、纱 α=0）经上提曲线后的 WCAG 相对亮度 Y≈0.296。
-pub const LIFT_MIN_BG_Y: f32 = 0.296;
+/// 修订五（2026-12-16，用户再报「浅档偏灰」）：旧 `0.20·C+0.58` 把全域压进
+/// 148–199 的窄带——天花板 199 让亮壁纸也显灰，斜率 0.20 又把壁纸颜色/纹理
+/// 洗掉八成，整块卡面只剩一坨均匀灰。改 0.34/0.62 后中调明显提亮、保留的
+/// 壁纸变化近翻倍（87 级），地板 Y 反而略升（0.296→0.342），深字对比度不降。
+/// 「只能这样」不成立的另一半：下限由纯黑 underlay 决定（深字 ≥4.5 需要
+/// Y≳0.26），所以再白就得继续抬 offset、压斜率换平整——那是旋钮不是墙。
+pub const LIFT_AMPLITUDE: f32 = 0.34;
+pub const LIFT_OFFSET: f32 = 0.62;
+/// 最坏底（纯黑 underlay、纱 α=0）经上提曲线后的 WCAG 相对亮度 Y≈0.342。
+pub const LIFT_MIN_BG_Y: f32 = 0.342;
 
 /// ColorMatrix 兜底矩阵（lay2：**5 行×4 列、行=输入通道** R/G/B/A/常数，
 /// 列=输出 R/G/B/A，行主序）。限亮版在 D0 台架实测白→107 与理论吻合；
@@ -585,7 +591,7 @@ fn build_factory(
         if mode == BackdropMode::Standard {
             return compositor.CreateEffectFactory(&blur_eff);
         }
-        // 自适应第一级：GammaTransfer（Darken=A0.42/p1.1/O0；Lift=A0.20/p1.0/O0.58；
+        // 自适应第一级：GammaTransfer（Darken=A0.42/p1.1/O0；Lift=A0.34/p1.0/O0.62；
         // alpha 恒等，ClampOutput=TRUE）
         let (amp, exp, off) = match mode {
             BackdropMode::Lift => (LIFT_AMPLITUDE, 1.0, LIFT_OFFSET),
@@ -842,6 +848,22 @@ impl WucRoot {
 
     /// 背板矩形（窗内 DIP 坐标）。Dock 每帧按条的几何调（条的宽度随 hover 变化）。
     pub fn set_backdrop_dip(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) -> Result<()> {
+        self.set_backdrop_dip_alpha(x, y, w, h, radius, 1.0)
+    }
+
+    /// 背板矩形 + 透明度（窗内 DIP 坐标）。通知面板弹入动画用：内容层在
+    /// swapchain 里缩放/淡入，背板是合成器侧独立的 sprite——不同步改它的
+    /// 矩形/透明度，动画期就会露出一整窗大小的固定框（内容缩在右下、背板
+    /// 纹丝不动）。透明度谁调用谁负责，静止态传 1.0 即旧行为。
+    pub fn set_backdrop_dip_alpha(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        opacity: f32,
+    ) -> Result<()> {
         let bd_v: Visual = self.backdrop.cast()?;
         let s = self.scale();
         let (x_px, y_px) = (x * s, y * s);
@@ -849,7 +871,7 @@ impl WucRoot {
         unsafe {
             bd_v.SetOffset(Vector3 { X: x_px, Y: y_px, Z: 0.0 })?;
             bd_v.SetSize(Vector2 { X: w_px, Y: h_px })?;
-            bd_v.SetOpacity(1.0)?;
+            bd_v.SetOpacity(opacity.clamp(0.0, 1.0))?;
             self.geo.SetSize(Vector2 { X: w_px, Y: h_px })?;
             self.geo
                 .SetCornerRadius(Vector2 { X: radius * s, Y: radius * s })?;
@@ -860,6 +882,44 @@ impl WucRoot {
     fn hide_backdrop(&self) -> Result<()> {
         let v: Visual = self.backdrop.cast()?;
         unsafe { v.SetOpacity(0.0)? };
+        Ok(())
+    }
+
+    /// 面板弹入锁步变换：背板 + 内容两层 sprite 同 Scale/CenterPoint/Opacity。
+    ///
+    /// 为什么不每帧改背板 Offset/Size 去「追」内容层的 D2D 缩放：合成器侧的
+    /// 属性提交比 swapchain surface 的 Present 晚一拍（2026-12-16 实测：背板
+    /// 边比内容边落后约一帧，动画期两层永远分层、内容不跟玻璃走）。两层同为
+    /// Visual 属性、在同一帧设置，就在同一笔提交里生效——晚一起晚、到一起到。
+    ///
+    /// 前提：两层 sprite 都是整窗大小、Offset=(0,0)（面板窗正是这种建法；
+    /// Dock 那种「背板只盖一条」的窗口不要调本方法）。锚点是窗内 DIP 坐标。
+    pub fn set_pop_transform(
+        &self,
+        anchor_dip: (f32, f32),
+        scale: f32,
+        opacity: f32,
+    ) -> Result<()> {
+        let s = self.scale();
+        let center = Vector3 {
+            X: anchor_dip.0 * s,
+            Y: anchor_dip.1 * s,
+            Z: 0.0,
+        };
+        let sc = Vector3 {
+            X: scale.clamp(0.0, 4.0),
+            Y: scale.clamp(0.0, 4.0),
+            Z: 1.0,
+        };
+        let op = opacity.clamp(0.0, 1.0);
+        unsafe {
+            for v in [&self.backdrop, &self.content] {
+                let vv: Visual = v.cast()?;
+                vv.SetCenterPoint(center)?;
+                vv.SetScale(sc)?;
+                vv.SetOpacity(op)?;
+            }
+        }
         Ok(())
     }
 
@@ -1005,8 +1065,10 @@ mod tests {
         assert_eq!(ADAPTIVE_AMPLITUDE, 0.42);
         assert_eq!(ADAPTIVE_EXPONENT, 1.1);
         assert!((ADAPTIVE_WORST_BG_Y - 0.147).abs() < 0.002);
-        assert_eq!(LIFT_AMPLITUDE, 0.20);
-        assert_eq!(LIFT_OFFSET, 0.58);
-        assert!((LIFT_MIN_BG_Y - 0.296).abs() < 0.002);
+        // 修订五（2026-12-16）：0.20/0.58 的 148–199 窄带被用户实测报灰，
+        // 改 0.34/0.62（158–245）。钉住新值防「顺手改回窄带」无声发生。
+        assert_eq!(LIFT_AMPLITUDE, 0.34);
+        assert_eq!(LIFT_OFFSET, 0.62);
+        assert!((LIFT_MIN_BG_Y - 0.342).abs() < 0.002);
     }
 }

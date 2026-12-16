@@ -419,6 +419,22 @@ impl Gfx {
         }
     }
 
+    /// 背板矩形 + 透明度（窗内 DIP）：需要单独控制背板矩形/不透明度的窗口用
+    /// （面板弹入锁步见 `set_pop_transform`，别再用改矩形去追内容)。
+    pub fn set_backdrop_dip_alpha(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, opacity: f32) {
+        if let Err(e) = self.comp.set_backdrop_dip_alpha(x, y, w, h, radius, opacity) {
+            crate::mlog!("set_backdrop_dip_alpha 失败: {e:?}");
+        }
+    }
+
+    /// 面板弹入锁步变换（两层同 Scale/CenterPoint/Opacity，见 composition.rs
+    /// `WucRoot::set_pop_transform`）：通知面板动画期每帧调用，内容/背板同提交。
+    pub fn set_pop_transform(&self, anchor_dip: (f32, f32), scale: f32, opacity: f32) {
+        if let Err(e) = self.comp.set_pop_transform(anchor_dip, scale, opacity) {
+            crate::mlog!("set_pop_transform 失败: {e:?}");
+        }
+    }
+
     /// 本窗口的当前背板模式（σ 重建沿用同一模式，见 `WucRoot::mode`）。
     pub fn backdrop_mode(&self) -> BackdropMode {
         self.comp.mode()
