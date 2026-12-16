@@ -1,7 +1,9 @@
 //! 颜色：CSS `oklch()` → sRGB，以及卡片调色板（fg / 白纱 / 描边 / 拖拽影 / 条）。
 //!
-//! 0.1.7 D2 起产品路径只有一套调色板：**白墨**（配 WUC 限亮背板），
-//! 玻璃深浅由外观页选择（`with_glass_dark`：默认白纱浅玻璃，可切黑纱深玻璃）。
+//! 0.1.7 D2 起产品路径只有一套调色板：墨色深浅（`with_dark_text`）与玻璃深浅
+//! （`with_glass_dark`）各自独立可选。浅玻璃 + 深字走 WUC `Frost` 霜白背板
+//! （修订六：以 dock 实测色为基线的低斜率霜白，最暗底 Y≈0.6655）；深玻璃仍 `Darken`。
+//! 下文「白纱/白字」段落是 D 段历史口径，读时以 `composition.rs` 的 `Frost` 常量为准。
 //! 背板由 GammaTransfer 压顶（每通道 ≤0.42），白纱再把卡面浅化——在深色壁纸上
 //! 是磨砂浅玻璃、在亮壁纸上是中灰玻璃。代价：纱越厚（α 越大）白字最坏对比度
 //! 越低（玻璃=100 时对纯白 underlay 约 2.65:1），这是用户取舍的观感优先口径，
@@ -113,6 +115,12 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// 当前调色板是否为深字（`with_dark_text(true)` 之后 fg 很暗）。
+    /// 材质分支用它区分白字/深字：例如通知面板的黑色 scrim 只该压在白字下面。
+    pub fn is_dark_ink(&self) -> bool {
+        color_luminance(self.fg) < 0.5
+    }
+
     /// glass: 0..100（config 的 glass_alpha）→ 白纱 alpha 0..0.30；
     /// blur 走固定 token。次级 token（muted/warn/fill）在最坏亮底
     /// （Y≈0.147、纱 α=0）下于单测里逐个验过，取值见下方各行注释。
@@ -153,8 +161,8 @@ impl Palette {
 
     /// 文字深浅（外观页「文字颜色」选择，0.1.7 D 段修订三）：只翻墨色，
     /// 玻璃纱色/alpha 不动。深字 = 深墨全套 token（fg 0.24/muted 0.35/
-    /// 深琥珀 warn/深红 danger/黑描边/浅气泡），对 Lift 上提背板最坏底
-    /// （Y≈0.342，修订五 0.34·C+0.62）fg 对比度 ≈6；白字保持 `new()` 本体不动。
+    /// 深琥珀 warn/深红 danger/黑描边/浅气泡），对霜白（Frost）最暗底
+    /// （Y≈0.6655，修订六）fg 对比度 ≈11.2；白字保持 `new()` 本体不动。
     /// 调用顺序：先 `with_dark_text` 再 `with_accent`（accent_mix 按墨色方向提亮）。
     pub fn with_dark_text(mut self, dark_text: bool) -> Self {
         if !dark_text {
@@ -229,7 +237,7 @@ impl Palette {
     /// `accent_mix`（accent 66% + fg 34%，日历节日标签用）在混合后按墨色方向
     /// 步进提亮/压暗到图形级对比度 ≥3.0（步进上限 60%，保色相）：
     /// 白墨版往 fg 提亮到限亮最坏底（Y≈0.147）可读；深墨版往 fg 压暗到
-    /// 上提最坏底（Y≈0.342）可读。方向由当前 fg 亮度决定，故须在
+    /// 霜白（Frost）最暗底（Y≈0.6655，修订六）可读。方向由当前 fg 亮度决定，故须在
     /// `with_dark_text` 之后调用。
     pub fn with_accent(mut self, rgb: [u8; 3]) -> Self {
         self.accent = srgb8(rgb[0], rgb[1], rgb[2]);
@@ -248,7 +256,7 @@ impl Palette {
                 let worst_y = minicard_shell::composition::ADAPTIVE_WORST_BG_Y;
                 y >= 3.0 * (worst_y + 0.05) - 0.05
             } else {
-                let min_y = minicard_shell::composition::LIFT_MIN_BG_Y;
+                let min_y = minicard_shell::composition::FROST_MIN_BG_Y;
                 y <= (min_y + 0.05) / 3.0 - 0.05
             };
             if ok {
@@ -398,13 +406,15 @@ mod tests {
         assert_eq!((back.veil.r, back.veil.g, back.veil.b), (1.0, 1.0, 1.0));
     }
 
-    /// 深字版对 Lift 最坏底（纯黑 underlay 上提后 Y≈0.342、纱 α=0）：
-    /// fg/fill ≥4.5，muted ≥3.5，warn/danger/accent_mix ≥图形级，
+    /// 深字版对霜白（Frost）最暗底（纯黑 underlay、纱 α=0 → RGB≈(208,213,222)，
+    /// Y≈0.6655）：fg/fill ≥4.5，muted ≥3.5，warn/danger/accent_mix ≥图形级，
     /// danger 对纯白底另验 ≥4.5。veil 不随文字翻转（深浅由玻璃档决定）。
+    /// 修订六前这里验的是 Lift 的 Y≈0.342 地板；霜白把地板抬高后深字对比度只增不减。
     #[test]
     fn 深字最坏底对比度达标() {
-        let min_y = minicard_shell::composition::LIFT_MIN_BG_Y;
-        let floor_srgb = [0.62f32, 0.62, 0.62]; // 修订五 Lift offset 0.62 → 地板 158
+        let min_y = minicard_shell::composition::FROST_MIN_BG_Y;
+        let offs = minicard_shell::composition::FROST_OFFSETS_8;
+        let floor_srgb = [offs[0] / 255.0, offs[1] / 255.0, offs[2] / 255.0];
         assert!((min_y - relative_luminance(floor_srgb)).abs() < 0.01);
         let over = |c: D2D1_COLOR_F| -> f32 {
             let rgb = [
@@ -433,5 +443,8 @@ mod tests {
         let g = Palette::new(45.0, false).with_glass_dark(true).with_dark_text(true);
         assert_eq!((g.veil.r, g.veil.g, g.veil.b), (0.0, 0.0, 0.0));
         assert!(g.veil.a > 0.13 && g.veil.a < 0.14, "α 应为玻璃45→0.135，实际 {}", g.veil.a);
+        // 霜白最暗底上的深字对比度实测口径（修订六）：正文 ≥10.5:1、次级 ≥7.0:1。
+        assert!(vs(color_luminance(p.fg)) >= 10.5, "fg on Frost {}", vs(color_luminance(p.fg)));
+        assert!(vs(color_luminance(p.muted)) >= 7.0, "muted on Frost {}", vs(color_luminance(p.muted)));
     }
 }

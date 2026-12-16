@@ -91,11 +91,12 @@ struct Args {
     gamma: f32,
     contrast: f32,
     rmode: u8,
-    /// probe 用：按浅色主题出图（验浅色字色/描边；live 走 config 的 theme）
+    /// probe 用：深字模式出图（验浅色字色/描边；live 走 config 的 text_light=false）
     theme_light: bool,
     /// probe 用：玻璃深浅切到深玻璃（黑纱），与 config 的 theme=Dark 同口径
     glass_dark: bool,
-    /// probe 用：浅玻璃（Lift 上提背板），与 config 的 theme=Light 同口径
+    /// probe 用：浅玻璃（配 --theme-light 深字走 Frost 霜白；配白字走 Lift 上提），
+    /// 与 config 的 theme=Light 同口径
     glass_light: bool,
     live: bool,
     live_topmost: bool,
@@ -756,8 +757,14 @@ fn main() -> Result<()> {
             Some("dock") => minicard_cards::dock::RADIUS,
             _ => tokens.radius,
         };
+        // 与产品 glass_backdrop_mode 同口径：浅玻璃 + 深字（--theme-light）= Frost 霜白；
+        // 浅玻璃 + 白字 = Lift 上提；其余（深玻璃）= Darken 限亮。
         let probe_mode = if args.glass_light {
-            gfx::BackdropMode::Lift
+            if args.theme_light {
+                gfx::BackdropMode::Frost
+            } else {
+                gfx::BackdropMode::Lift
+            }
         } else {
             gfx::BackdropMode::Darken
         };

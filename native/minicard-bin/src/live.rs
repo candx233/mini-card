@@ -1231,6 +1231,35 @@ fn panel_pop_anchor(w: f32, h: f32) -> (f32, f32) {
     (w - 6.0, h)
 }
 
+/// 弹入变换的中间帧容差：小于半个千分位的抖动不值得打一次合成器。
+const PANEL_POP_EPS: f32 = 0.002;
+
+/// 弹入变换的规范化目标：scale/alpha 已落到 1±1e-6 内一律吸附成**精确** (1.0, 1.0)。
+///
+/// 修订六补丁（2026-12-16，用户实报「通知卡黑字有一点不清楚」）：终态若带着
+/// `0.998x` 的残余 Scale 留在合成器里，WUC 会一直对 1× 栅格的交换链（含 v4 文字）
+/// 做双线性重采样。动画中间帧可以容差跳过，终态必须归一。
+fn panel_pop_target(scale: f32, alpha: f32) -> (f32, f32) {
+    if (scale - 1.0).abs() <= 1e-6 && (alpha - 1.0).abs() <= 1e-6 {
+        (1.0, 1.0)
+    } else {
+        (scale, alpha)
+    }
+}
+
+/// 这一拍要不要把目标写给合成器。`last` = 上一次实际写入合成器的值。
+///
+/// - 终态 `(1, 1)`：只有上次已经是精确 `(1, 1)` 才跳过（不看容差！否则最后一帧
+///   落到 0.998–1.0 之间的残余缩放会被容差吞掉，面板永远停在非恒等缩放下）。
+/// - 中间帧：与上次写入值差 > `PANEL_POP_EPS` 才写。
+fn panel_pop_should_apply(last: (f32, f32), next: (f32, f32)) -> bool {
+    let next = panel_pop_target(next.0, next.1);
+    if next == (1.0, 1.0) {
+        return last != (1.0, 1.0);
+    }
+    (last.0 - next.0).abs() > PANEL_POP_EPS || (last.1 - next.1).abs() > PANEL_POP_EPS
+}
+
 /// 把弹入变换锁步写进合成器（背板+内容两层同 Scale/Opacity，同一提交生效）。
 ///
 /// 修订六（2026-12-16，用户实报「内容和玻璃板分层了」）：上一版让内容走 D2D
@@ -1238,20 +1267,23 @@ fn panel_pop_anchor(w: f32, h: f32) -> (f32, f32) {
 /// 内容边落后约一帧，动画全程两层分层（实测差 10–17px）。改走视觉层变换后
 /// 内容绘制恒为满幅（`draw_one` 传 pop=1/1），两层只剩同一组 Visual 属性，
 /// 不存在谁追谁。`notify::paint` 的 pop 参数保留给探针离线序列用。
-/// 和 `panel_sigma` 同一口径：值没变（>0.002）就不打合成器；`Gfx` 还没重建
-/// 回来时不更新缓存，重建完下一帧会自动补上（别学 σ 那条无条件更新）。
+/// 动画中间帧按 `PANEL_POP_EPS` 跳过微小变化；**终态精确复位**走
+/// `Gfx::reset_pop_transform`（Scale=1/CenterPoint=0/Opacity=1），文字回到 1:1 上屏。
+/// `Gfx` 还没重建回来时不更新缓存，重建完下一帧会自动补上（别学 σ 那条无条件更新）。
 fn sync_panel_pop(win: &mut CardWin, scale: f32, alpha: f32) {
-    if (win.panel_bd_last.0 - scale).abs() <= 0.002
-        && (win.panel_bd_last.1 - alpha).abs() <= 0.002
-    {
+    let target = panel_pop_target(scale, alpha);
+    if !panel_pop_should_apply(win.panel_bd_last, target) {
         return;
     }
-    if let Some(g) = win.gfx.as_ref() {
-        g.set_pop_transform(panel_pop_anchor(win.w, win.h), scale, alpha);
+    let Some(g) = win.gfx.as_ref() else {
+        return;
+    };
+    if target == (1.0, 1.0) {
+        g.reset_pop_transform();
     } else {
-        return;
+        g.set_pop_transform(panel_pop_anchor(win.w, win.h), target.0, target.1);
     }
-    win.panel_bd_last = (scale, alpha);
+    win.panel_bd_last = target;
 }
 
 /// 探针用：60fps 序列第 `frame` 帧的面板弹入 `(scale, alpha)`（与 live 动画同一套数学）。
@@ -1437,7 +1469,7 @@ fn spawn_notify_panel(
         dpi,
         radius,
         ss_factor(),
-        glass_backdrop_mode(cfg.settings.theme),
+        glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
     )?;
     gfx.text_dx = 0.0;
     gfx.set_backdrop_sigma(blur);
@@ -1784,7 +1816,7 @@ unsafe fn create_card_window(
         dpi,
         card.kind,
         blur,
-        glass_backdrop_mode(cfg.settings.theme),
+        glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
     ) {
         Ok(g) => g,
         Err(e) => {
@@ -2186,7 +2218,7 @@ pub fn run(
                 dpi,
                 card.kind,
                 blur,
-                glass_backdrop_mode(cfg.settings.theme),
+                glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
             )?;
 
             // 玻璃缓存：建窗后由 reslice 一次切好（固定 pad + 1/6 降采样），
@@ -2335,7 +2367,7 @@ pub fn run(
                         minicard_cards::dock::RADIUS,
                         ss_factor(),
                         None,
-                        glass_backdrop_mode(cfg.settings.theme),
+                        glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
                     )?;
                     gfx.text_dx = 0.0;
                     gfx.set_backdrop_sigma(blur);
@@ -3268,9 +3300,13 @@ pub fn run(
                             .with_glass_dark(
                                 nc.settings.theme != minicard_core::config::Theme::Light,
                             );
-                        // 玻璃深浅变了：存量窗的背板曲线一并切（浅=上提 / 深=限亮）
-                        if nc.settings.theme != cfg.settings.theme {
-                            let m = glass_backdrop_mode(nc.settings.theme);
+                        // 玻璃深浅或文字深浅变了：存量窗（卡片/Dock/通知面板）的背板曲线一并切
+                        // （浅+深字=Frost 霜白 / 浅+白字=Lift 上提 / 深=Darken 限亮）。
+                        // 修订六前只看 theme，导致外观页把白字切深字后底层仍是旧的 Lift。
+                        if nc.settings.theme != cfg.settings.theme
+                            || nc.settings.text_light != cfg.settings.text_light
+                        {
+                            let m = glass_backdrop_mode(nc.settings.theme, nc.settings.text_light);
                             for w in wins.iter() {
                                 if let Some(g) = w.gfx.as_ref() {
                                     g.set_backdrop_mode(m);
@@ -3289,9 +3325,10 @@ pub fn run(
                             dw.last_sig = 0;
                         }
                         minicard_shell::mlog!(
-                            "config 热载：强调色 rgb{:?} / 玻璃深浅 {:?}",
+                            "config 热载：强调色 rgb{:?} / 玻璃深浅 {:?} / 文字浅色 {}",
                             nc.settings.accent,
-                            nc.settings.theme
+                            nc.settings.theme,
+                            nc.settings.text_light
                         );
                     }
                     glass_target = nc.settings.glass_alpha as f32;
@@ -4215,7 +4252,7 @@ pub fn run(
                         win.dpi,
                         win.kind,
                         blur,
-                        glass_backdrop_mode(cfg.settings.theme),
+                        glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
                     ) {
                         Ok(g) => win.gfx = Some(g),
                         Err(_) => {
@@ -4519,8 +4556,10 @@ fn draw_one(
                 show_body: *show_body,
                 per_app: *per_app,
                 clear_armed: clear_armed.is_some(),
-                // Dock 通知面板浮在壁纸上：压一层深色保对比度；桌面通知卡保持原样
-                scrim: if win.panel { 0.12 } else { 0.0 },
+                // Dock 通知面板：白字时压 12% 黑 scrim 保对比度；深字时必须去掉——
+                // 黑纱会把霜白背板再压暗 ≈12%（实测 220→194），既让面板比 dock 更灰，
+                // 又把背景拉向黑字、白白丢掉霜白给深字挣来的对比度。桌面通知卡两者都不压。
+                scrim: if win.panel && !pal.is_dark_ink() { 0.12 } else { 0.0 },
                 pop_scale,
                 pop_alpha,
             };
@@ -5174,12 +5213,15 @@ fn handle_display_changed(
     }
 }
 
-/// 玻璃深浅 → 背板曲线模式：浅玻璃（theme=Light）走上提 `Lift`，其余（Dark/System）走限亮 `Darken`。
-fn glass_backdrop_mode(theme: minicard_core::config::Theme) -> BackdropMode {
-    if theme == minicard_core::config::Theme::Light {
-        BackdropMode::Lift
-    } else {
-        BackdropMode::Darken
+/// 玻璃深浅 + 文字深浅 → 背板曲线模式（修订六起，全产品同一把尺）：
+/// - 深玻璃（Dark/System）→ 限亮 `Darken`（白字保底）；
+/// - 浅玻璃 + 深字 → `Frost` 霜白（dock 实测基线：更亮更匀、深字对比度最高）；
+/// - 浅玻璃 + 白字 → 沿用 `Lift` 上提（保持白字可读性，不被霜白进一步冲淡）。
+fn glass_backdrop_mode(theme: minicard_core::config::Theme, text_light: bool) -> BackdropMode {
+    match theme {
+        minicard_core::config::Theme::Light if !text_light => BackdropMode::Frost,
+        minicard_core::config::Theme::Light => BackdropMode::Lift,
+        _ => BackdropMode::Darken,
     }
 }
 
@@ -5284,7 +5326,7 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
             minicard_cards::dock::RADIUS,
             ss_factor(),
             None,
-            glass_backdrop_mode(cfg.settings.theme),
+            glass_backdrop_mode(cfg.settings.theme, cfg.settings.text_light),
         )?;
         g.set_backdrop_sigma(blur);
         let geo0 = dk.geo(&d, None, 0.0);
@@ -6827,6 +6869,84 @@ mod gfx_tests {
         assert!(!panel_pop_bypass(true, false), "静止的面板照常走遮挡闸门");
         assert!(!panel_pop_bypass(false, true), "桌面卡没有这层豁免");
         assert!(!panel_pop_bypass(false, false));
+    }
+
+    /// 修订六补丁回归：弹入终态必须精确回到恒等变换，不能被中间帧的 0.002 容差吞掉。
+    /// 旧实现里最后一帧落在 (0.998, 1.0) 附近时 `sync_panel_pop(1.0, 1.0)` 直接 return，
+    /// 面板永久停在残余 Scale 下被合成器双线性重采样（1× 黑字发虚）。
+    #[test]
+    fn 面板弹入终态精确归一转恒等变换() {
+        // 终态：就算上次只差 0.0018（在旧容差内）也必须再写一次，且写成精确 1.0。
+        for residual in [0.9975f32, 0.9982, 0.9990, 0.9998, 0.99999] {
+            assert!(
+                panel_pop_should_apply((residual, 1.0), (1.0, 1.0)),
+                "残余 Scale={residual} 时终态被吞"
+            );
+        }
+        // 已精确归一则不再重复打合成器。
+        assert!(!panel_pop_should_apply((1.0, 1.0), (1.0, 1.0)));
+        assert!(!panel_pop_should_apply((1.0, 1.0), (0.9999995, 1.0)));
+        // 贴近 1 的动画帧按终态归一。
+        assert_eq!(panel_pop_target(0.9999995, 1.0), (1.0, 1.0));
+        assert_eq!(panel_pop_target(1.0, 0.9999995), (1.0, 1.0));
+        // 中间帧容差仍生效：小于 0.002 的抖动不写，超过才写。
+        assert!(!panel_pop_should_apply((0.900, 1.0), (0.9015, 1.0)));
+        assert!(panel_pop_should_apply((0.900, 1.0), (0.9025, 1.0)));
+        assert!(!panel_pop_should_apply((0.900, 1.0), (0.900, 0.9985)));
+        assert!(panel_pop_should_apply((0.900, 1.0), (0.900, 0.9975)));
+
+        // 200Hz 实测机 + 60/120/144/240：从隐藏起点起逐帧按生产同一套 apply 策略模拟，
+        // 到点后帧循环传精确 (1.0, 1.0) 的那一拍必须写入，写入值必须是精确恒等。
+        for hz in [60u32, 120, 144, 200, 240] {
+            let t0 = Instant::now();
+            let anim = PanelAnim {
+                t0,
+                from: 0.0,
+                to: 1.0,
+                secs: panel_secs(0.0, 1.0),
+                alpha_from: PANEL_OPEN_ALPHA0,
+                anchored: true,
+            };
+            // panel_show 隐藏起点：先锁步到 (0.80, 0.18)。
+            let first = panel_pop_target(panel_scale(0.0), PANEL_OPEN_ALPHA0);
+            assert!(panel_pop_should_apply((1.0, 1.0), first));
+            let mut last = first;
+            let dt = Duration::from_secs_f64(1.0 / hz as f64);
+            let mut t = t0;
+            loop {
+                t += dt;
+                if t.duration_since(t0) >= Duration::from_secs_f32(PANEL_OPEN_S) {
+                    break;
+                }
+                let target = panel_pop_target(panel_pop_at(&anim, t).0, panel_pop_at(&anim, t).1);
+                if panel_pop_should_apply(last, target) {
+                    last = target;
+                }
+            }
+            let done = panel_pop_target(1.0, 1.0);
+            assert_eq!(done, (1.0, 1.0));
+            assert!(
+                panel_pop_should_apply(last, done),
+                "{hz}Hz：终态被容差吞掉（残余 Scale={} / alpha={}）",
+                last.0,
+                last.1
+            );
+            // 写完终态后下一拍不再重复。
+            assert!(!panel_pop_should_apply(done, done));
+        }
+    }
+
+    /// 修订六：浅玻璃+深字走 Frost 霜白（dock 基线）；浅玻璃+白字仍 Lift；深玻璃一律 Darken。
+    #[test]
+    fn 背板模式按玻璃与文字深浅选择() {
+        use minicard_core::config::Theme;
+        assert_eq!(glass_backdrop_mode(Theme::Light, false), BackdropMode::Frost);
+        assert_eq!(glass_backdrop_mode(Theme::Light, true), BackdropMode::Lift);
+        for theme in [Theme::Dark, Theme::System] {
+            for text_light in [true, false] {
+                assert_eq!(glass_backdrop_mode(theme, text_light), BackdropMode::Darken);
+            }
+        }
     }
 
     /// 铃铛弹簧：临界阻尼 → 收敛到目标、不过冲（hover 1.07 / 按下 0.90 都适用）。

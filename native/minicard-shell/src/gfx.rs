@@ -11,8 +11,8 @@ use windows_numerics::Matrix3x2;
 
 use crate::composition::WucRoot;
 
-/// 背板模式门面别名：产品建窗默认 `Darken`（深玻璃默认；浅玻璃走 `Lift`，见 `new_scaled_with_backdrop`），
-/// 探针要对照普通链时显式传 `Standard` 给 `*_mode` 入口。
+/// 背板模式门面别名：产品建窗默认 `Darken`（深玻璃）；浅玻璃按文字深浅走 `Frost`（深字）
+/// 或 `Lift`（白字），由调用方经 `*_mode` 入口显式传；探针要对照普通链时传 `Standard`。
 pub use crate::composition::BackdropMode;
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -432,6 +432,15 @@ impl Gfx {
     pub fn set_pop_transform(&self, anchor_dip: (f32, f32), scale: f32, opacity: f32) {
         if let Err(e) = self.comp.set_pop_transform(anchor_dip, scale, opacity) {
             crate::mlog!("set_pop_transform 失败: {e:?}");
+        }
+    }
+
+    /// 弹入/收起结束后的恒等复位（Scale=1/CenterPoint=0/Opacity=1，见
+    /// `WucRoot::reset_pop_transform`）。终态必须精确调用，不能吃 0.002 容差，
+    /// 否则通知面板会停在残余缩放下被合成器重采样、文字持续发虚。
+    pub fn reset_pop_transform(&self) {
+        if let Err(e) = self.comp.reset_pop_transform() {
+            crate::mlog!("reset_pop_transform 失败: {e:?}");
         }
     }
 

@@ -486,9 +486,12 @@ pub fn show_with_size(
     let Ok(hwnd) = hwnd else {
         return None;
     };
-    // 背板曲线跟玻璃深浅走：调色板的纱色即玻璃档（黑纱=深玻璃限亮 / 白纱=浅玻璃上提）
+    // 背板曲线跟玻璃深浅 + 文字深浅走（修订六，与桌面卡/Dock/主界面同一把尺）：
+    // 黑纱=深玻璃限亮；白纱+深字=霜白 Frost；白纱+白字=上提 Lift。
     let backdrop_mode = if pal.veil.r < 0.5 {
         BackdropMode::Darken
+    } else if pal.is_dark_ink() {
+        BackdropMode::Frost
     } else {
         BackdropMode::Lift
     };

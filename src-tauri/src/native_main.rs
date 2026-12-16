@@ -739,9 +739,12 @@ impl NativeMain {
             self.gfx.set_backdrop_sigma(sigma);
             self.backdrop_sigma.set(sigma);
         }
-        // 预览洞背板曲线跟玻璃深浅走（浅=上提 / 深=限亮），切档时换一支 brush
+        // 预览洞背板曲线与桌面卡/Dock 同一把尺（修订六）：深玻璃=限亮；浅玻璃+深字=霜白
+        // Frost；浅玻璃+白字=上提 Lift。切档或切文字深浅时换一支 brush。
         let want_mode = if self.state.theme_dark {
             BackdropMode::Darken
+        } else if !self.state.text_light {
+            BackdropMode::Frost
         } else {
             BackdropMode::Lift
         };
