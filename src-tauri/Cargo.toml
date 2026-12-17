@@ -1,8 +1,8 @@
 [package]
 name = "mini-card"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
-description = "mini-card main shell (Tauri 2 migration)"
+description = "mini-card Win32 shell (mailbox, tray, hotkeys, single-instance wake, updater)"
 license = "GPL-3.0-only"
 
 [dependencies]
@@ -14,19 +14,17 @@ minicard-shell = { path = "../native/minicard-shell" }
 # 托盘右键菜单（与 Dock 右键菜单共用同一份自绘窗口/绘制/模态）
 minicard-menu = { path = "../native/minicard-menu" }
 minicard-ui = { path = "../native/minicard-ui" }
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1.6"
 sysinfo = "0.39.6"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 ureq = "3.4.2"
 # 自更新用（见 src/update.rs）：ed25519 验签 / sha256 校验 / 解 zip
 sha2 = "0.10"
 ed25519-dalek = "2"
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-tauri-plugin-global-shortcut = "2.3.2"
 windows = { version = "0.62.2", default-features = false, features = ["Media_Control", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Controls",
   "Win32_UI_Input_Ime",
   "Win32_UI_Input_KeyboardAndMouse",
@@ -35,4 +33,4 @@ windows = { version = "0.62.2", default-features = false, features = ["Media_Con
 image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "bmp"] }
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+winres = "0.1.12"

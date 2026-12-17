@@ -2,7 +2,7 @@
 
 > Rust 原生自绘的 Windows 桌面玻璃卡片。
 
-**当前版本：`0.1.6` 。**
+**当前版本：`0.1.7` （纯 Win32 壳，零 Tauri / WebView2 依赖）。**
 
 有问题随时反馈哦，我会收集问题逐一修复的
 
@@ -47,4 +47,3 @@ MiSans 字体版权归小米科技有限责任公司所有，适用《MiSans 字
 [GPL-3.0](LICENSE)
 
 Copyright (c) 2026 candx233 (https://candx.cn)
-

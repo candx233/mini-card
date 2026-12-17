@@ -1,10 +1,10 @@
 #![windows_subsystem = "windows"]
 
-//! mini-card 外壳（Tauri 2）：托盘 / 单实例 / 全局热键 / 更新 / 数据 plumbing。
+//! mini-card 外壳（0.1.7 A1 起纯 Win32，无 Tauri）：托盘 / 单实例唤醒 / 全局热键 / 更新 / 数据 plumbing。
 //!
 //! 0.1.6 起运行时不再创建任何 WebView 窗口：主界面（`native_main`）、桌面卡片 / Dock
 //! （`minicard-bin` 子进程）与托盘右键菜单（`tray_menu_native`）全部是 Rust 原生 D2D 自绘。
-//! Tauri 只作为壳负责事件循环与系统集成；配置按所有权拆成
+//! 壳用自建 `GetMessageW` 泵与普通隐藏窗负责系统集成（`shell.rs`）；配置按所有权拆成
 //! `settings/window/cards/dock/runtime.toml`（`minicard_core::store`）——
 //! 壳只写前两个，卡片/Dock 的改动走 `inbox/` 意图交给绘制进程（docs/shell-plan-v1.md §3）。
 
@@ -13,7 +13,7 @@
 pub use minicard_core::{config, data};
 
 /// 发布防呆标记：`docs/verify/mc_pack_release.py` 在 exe 里搜 `APPDATAmini-card<版本>`，
-/// 确认编进 exe 的是本次版本（不是上一版产物）。版本取自 Cargo.toml（与 tauri.conf.json 同改）。
+/// 确认编进 exe 的是本次版本（不是上一版产物）。版本唯一来源 = `src-tauri/Cargo.toml`。
 /// 0.1.6 删掉 `web/` 后二进制里不再天然出现这段相邻字符串，所以显式留一个；
 /// main() 里用 `black_box` 引用一次，保证它不会被优化掉。
 pub(crate) const VERSION_MARK: &str = concat!("APPDATAmini-card", env!("CARGO_PKG_VERSION"));
@@ -78,73 +78,46 @@ mod native_embed {
 
 mod display;
 mod dock;
-// 旧 WebView 卡片/Dock 的拖动辅助线窗口：0.1.6 起本 crate 不再建任何 WebView 窗，
-// 原生卡片在 `minicard-bin` 里有自己的 guide；这里保留模块（不参与本 crate 运行路径），
-// 供 0.1.7 纯 Win32 壳复用。
-#[allow(dead_code)]
-mod guide;
+mod icons;
 mod media;
 mod native_main;
+mod shell;
 mod tray_menu_native;
 mod update;
 mod weather;
 
+/// FFI panic 注入（仅单测编译）：验证 panic 在 `extern "system"` 回调内部被 catch_unwind 拦住。
+/// release / debug 产品运行完全不编译线程局部存储；`hit` 是空内联。
+pub(crate) mod ffi_test {
+    #[cfg(test)]
+    std::thread_local! {
+        static ARMED: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub fn arm(tag: &'static str) {
+        ARMED.with(|a| *a.borrow_mut() = Some(tag));
+    }
+
+    #[inline(always)]
+    pub fn hit(_tag: &str) {
+        #[cfg(test)]
+        {
+            let armed = ARMED.with(|a| a.borrow_mut().take());
+            if armed == Some(_tag) {
+                panic!("injected FFI panic at {_tag}");
+            }
+        }
+    }
+}
+
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use config::{CardKind, Config, ZOrder};
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-/// 单实例锁：与 egui 版同一个锁名，迁移期两个版本互斥。
-fn ensure_single_instance() {
-    // 验收/取证专用：允许与正式实例并存（smoke.py / accept.py 一直用这个变量，
-    // 但之前没接线，用户开着正式版时隔离实例会直接 quiet exit）。
-    if std::env::var("MC_ALLOW_MULTI").as_deref() == Ok("1") {
-        return;
-    }
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
-
-    let name: Vec<u16> = "Local\\mini-card-instance"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // 自更新拉起的新进程：老进程正在退出，锁要先等一下再判定
-    let after_update = std::env::args().any(|a| a == update::ARG_AFTER_UPDATE);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        unsafe {
-            let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-            if h.is_null() {
-                return; // 创建失败：照旧放行
-            }
-            if GetLastError() != 183 {
-                return; // 新建成功 = 拿到锁（句柄故意不关：进程活着期间锁就在）
-            }
-            // ⚠️ 已存在时必须把这一次拿到的句柄关掉（2026-10-13 实测踩坑，症状是
-            // 「自更新完成后程序没了、要用户再双击一次」）：命名对象是「最后一个句柄关闭
-            // 才销毁」——循环里每次 CreateMutexW 都留一个自家句柄的话，旧进程退出后
-            // 对象照样活着（被自己吊着），这里就永远等不到「新建成功」，20s 后 exit(0)。
-            let _ = CloseHandle(h);
-        }
-        if !after_update || std::time::Instant::now() >= deadline {
-            std::process::exit(0);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-}
-
-/// 自然退出（窗口表空了）要不要拦：原生主窗还开着、或用户选了「关闭到托盘」时拦。
-///
-/// 原生主窗是自建 Win32 窗，不进 Tauri 的窗口表；只剩它时销毁托盘菜单窗也会让
-/// 框架送出 `ExitRequested { code: None }`，误杀整个应用。显式退出走 `app.exit(0)`
-/// （`code = Some`），不受影响。
-fn should_prevent_natural_exit(code_is_none: bool, close_to_tray: bool, native_open: bool) -> bool {
-    code_is_none && (close_to_tray || native_open)
-}
+// 单实例（互斥锁 + 命名管道唤醒 + --after-update 等锁）在 `shell::acquire_or_wake`。
 
 /// 原生卡的窗口句柄：类名固定、标题 `MiniCardLive · <Kind>`；按绘制进程 pid 复核，
 /// 防止旧进程残留窗同名。
@@ -247,17 +220,17 @@ fn locate_native(mut cfg: Config, id: &str) -> bool {
 
 /// 主界面「桌面卡片」页的「定位」：原生卡片走 `locate_native`（找绘制进程的窗口）。
 /// native_main 直接调用（不是 IPC 命令）——0.1.6 起没有 WebView 页面。
-fn card_locate(_app: AppHandle, id: String) -> bool {
+fn card_locate(id: String) -> bool {
     locate_native(Config::load(), &id)
 }
 
 /* ───────────── 全局热键：显示/隐藏全部卡片 ───────────── */
 
-/// 卡片当前是否显示（热键是运行时开关，不改 config 的 enabled）
-struct CardVis(AtomicBool);
+/// 卡片当前是否显示（热键是运行时开关，不改 config 的 enabled；A1 去 Tauri State 后静态原子）
+static CARD_VISIBLE: AtomicBool = AtomicBool::new(true);
 
 /// 原生自绘卡 / Dock 的显隐：它们全在 `minicard-bin` 子进程里画（0.1.2 起），
-/// 不进 Tauri 的窗口表，所以热键必须单独按「子进程 pid + 窗口类名」枚举。
+/// 不归壳页的消息泵所有，所以热键必须按「子进程 pid + 窗口类名」枚举绘制进程的窗口。
 /// 类名是本仓库自己的 `MiniCardNativeLive`（卡片与 Dock 共用，见 native/minicard-bin/src/live.rs），
 /// 比标题之类的隐式契约稳。
 fn toggle_native_card_windows(hide: bool) {
@@ -273,7 +246,8 @@ fn toggle_native_card_windows(hide: bool) {
         hide: bool,
     }
 
-    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+    unsafe fn cb_inner(hwnd: HWND, lp: LPARAM) -> BOOL {
+        crate::ffi_test::hit("main.toggle_cards_enum");
         let ctx = &*(lp as *const Ctx);
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
@@ -305,6 +279,15 @@ fn toggle_native_card_windows(hide: bool) {
         }
         1
     }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb_inner(hwnd, lp))) {
+            Ok(r) => r,
+            Err(_) => {
+                spawn_log("toggle_native_card_windows 枚举回调 panic 已拦截");
+                1
+            }
+        }
+    }
 
     let pid = match NATIVE_CHILD.lock().unwrap().as_ref() {
         Some(c) => c.id(),
@@ -316,81 +299,27 @@ fn toggle_native_card_windows(hide: bool) {
     }
 }
 
-fn toggle_cards(app: &AppHandle) {
-    let vis = app.state::<CardVis>();
-    let visible = vis.0.load(Ordering::SeqCst);
+fn toggle_cards() {
+    let visible = CARD_VISIBLE.load(Ordering::SeqCst);
     // 原生自绘卡 + Dock（在 minicard-bin 子进程里画）跟热键一起显隐
     toggle_native_card_windows(visible);
-    vis.0.store(!visible, Ordering::SeqCst);
+    CARD_VISIBLE.store(!visible, Ordering::SeqCst);
 }
 
-/// 注册热键：先注册 `new`，成功后才注销 `old`（`new` 为空 = 只注销旧键）。
-///
-/// 以前是先 `unregister_all` 再注册：新组合被别的程序占用时，旧键也没了，
-/// 界面却仍显示「开」。现在注册失败直接返回，旧键原样保留。
-fn apply_hotkey(app: &AppHandle, old: &str, new: &str) -> Result<(), String> {
-    let gs = app.global_shortcut();
-    let old = old.trim();
-    let new = new.trim();
-    if new.is_empty() {
-        if !old.is_empty() {
-            if let Ok(sc) = Shortcut::from_str(old) {
-                let _ = gs.unregister(sc);
-            }
-        }
-        return Ok(());
-    }
-    let sc = Shortcut::from_str(new).map_err(|e| format!("无法识别「{new}」：{e}"))?;
-    if !gs.is_registered(sc) {
-        gs.register(sc)
-            .map_err(|e| format!("注册失败（可能已被其它程序占用）：{e}"))?;
-    }
-    // 新键就位后才摘旧键；解析后是同一个键就不摘（重录同组合 / 大小写差异）。
-    if !old.is_empty() {
-        if let Ok(old_sc) = Shortcut::from_str(old) {
-            if old_sc != sc {
-                let _ = gs.unregister(old_sc);
-            }
-        }
-    }
-    Ok(())
+// ─── 全局热键：RegisterHotKey 状态机在 shell.rs；这里保留 native_main 的调用名 ───
+
+fn sync_hotkey() -> Result<(), String> {
+    shell::sync_hotkey()
 }
 
-/// 按 config 里的开关状态同步注册结果：关掉时不注册（键位保留在 config 里）。
-/// 启动、点开关都走这一个入口，避免各写一遍。
-fn sync_hotkey(app: &AppHandle) -> Result<(), String> {
-    let s = Config::load().settings;
-    if s.hotkey_on {
-        // 同步路径还没有任何已注册的键，旧键传空。
-        apply_hotkey(app, "", &s.hotkey)
-    } else {
-        apply_hotkey(app, &s.hotkey, "")
-    }
+/// 界面「重新录制」按下组合键后调这里（先注册成功才落盘）。
+fn hotkey_set(combo: String) -> Result<(), String> {
+    shell::hotkey_set(&combo)
 }
 
-/// 界面「重新录制」按下组合键后调这里
-fn hotkey_set(app: AppHandle, combo: String) -> Result<(), String> {
-    // 先注册成功才落盘（录制成功即视为启用）：占用/非法时 config 与旧键都不动。
-    let mut cfg = Config::load();
-    let old = cfg.settings.hotkey.clone();
-    apply_hotkey(&app, &old, &combo)?;
-    cfg.settings.hotkey = combo;
-    cfg.settings.hotkey_on = true;
-    cfg.save()?;
-    Ok(())
-}
-
-/// 设置页「全局热键」那个开关：注册/注销成功才落盘，失败时 config 保持原样。
-fn hotkey_enable(app: AppHandle, on: bool) -> Result<(), String> {
-    let mut cfg = Config::load();
-    if on {
-        apply_hotkey(&app, "", &cfg.settings.hotkey)?;
-    } else {
-        apply_hotkey(&app, &cfg.settings.hotkey, "")?;
-    }
-    cfg.settings.hotkey_on = on;
-    cfg.save()?;
-    Ok(())
+/// 设置页「全局热键」开关：注册/注销成功才落盘。
+fn hotkey_enable(on: bool) -> Result<(), String> {
+    shell::hotkey_enable(on)
 }
 
 // ─── 开机自启（HKCU\...\Run）：设置页那个开关以前只改 config，这里补上真实现 ───
@@ -562,42 +491,17 @@ fn persist_pending_update(info: &serde_json::Value) {
     }
 }
 
-/// 真查一次：有新版回 has_new=true（界面 toast + 可以自己点开 url）
-async fn check_update(app: AppHandle) -> Result<serde_json::Value, String> {
-    let cur = app.package_info().version.to_string();
-    let info = tauri::async_runtime::spawn_blocking(move || update::check(&cur))
-        .await
-        .map_err(|e| format!("检查更新失败：{e}"))??;
+/// 真查一次：有新版回 has_new=true（界面 toast + 可以自己点开 url）。
+/// 同步阻塞 HTTP；调用方（手动检查/8s 自动检查）都放到 `std::thread`，不占 UI 线程。
+fn check_update() -> Result<serde_json::Value, String> {
+    let cur = env!("CARGO_PKG_VERSION");
+    let info = update::check(cur)?;
     persist_pending_update(&info);
     Ok(info)
 }
 
-/// 自更新：下载 → ed25519 验签 → sha256 校验 → 解压 → 改名替换 → 启动新版 → 本进程退出。
-/// 阻塞 IO 全部在 spawn_blocking 里（同步命令里做网络 IO 会占死 tokio worker）。
-async fn update_install(app: AppHandle) -> Result<(), String> {
-    let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || update::install(&handle))
-        .await
-        .map_err(|e| format!("更新失败：{e}"))??;
-    // 更新已装好：清掉待更新标记，避免新版本第一次开主窗误报「发现新版本 v当前版本」
-    {
-        let mut cfg = Config::load();
-        if cfg.settings.pending_update.is_some() {
-            cfg.settings.pending_update = None;
-            let _ = cfg.save();
-        }
-    }
-    // 替换已就位、新版已拉起 → 退出本进程（新版在单实例锁上等着接管）
-    let h2 = app.clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || quit(&h2)).await;
-    Ok(())
-}
-
-/// 退出：原生主窗在 WM_CLOSE 里自己落盘几何，卡片 / Dock 拖动时就把位置写进 config，
-/// 这里只需要让 Tauri 走正常退出（RunEvent::Exit 里 stop_native_cards）。
-fn quit(app: &AppHandle) {
-    app.exit(0);
-}
+// 自更新安装（下载/验签/sha/解压/替换/拉起新版）在 update.rs + native_main 的更新线程；
+// 安装成功后的退出统一走 shell::request_exit()。
 
 /// 桌面锚点 = 含 SHELLDLL_DefView 的桌面壳窗口（Win11 24H2+ 就是 Progman）；0 = 待解析
 static ANCHOR: AtomicIsize = AtomicIsize::new(0);
@@ -634,7 +538,8 @@ fn find_desktop_anchor() -> *mut core::ffi::c_void {
     struct FindShell {
         hwnd: *mut core::ffi::c_void,
     }
-    unsafe extern "system" fn child_cb(h: *mut core::ffi::c_void, lparam: isize) -> i32 {
+    unsafe fn child_cb_inner(h: *mut core::ffi::c_void, lparam: isize) -> i32 {
+        crate::ffi_test::hit("main.anchor_child_enum");
         let mut buf = [0u16; 64];
         let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
         if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "SHELLDLL_DefView" {
@@ -644,7 +549,17 @@ fn find_desktop_anchor() -> *mut core::ffi::c_void {
         }
         1
     }
-    unsafe extern "system" fn top_cb(hwnd: *mut core::ffi::c_void, lparam: isize) -> i32 {
+    unsafe extern "system" fn child_cb(h: *mut core::ffi::c_void, lparam: isize) -> i32 {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child_cb_inner(h, lparam))) {
+            Ok(r) => r,
+            Err(_) => {
+                spawn_log("find_desktop_anchor child enum panic 已拦截");
+                1
+            }
+        }
+    }
+    unsafe fn top_cb_inner(hwnd: *mut core::ffi::c_void, lparam: isize) -> i32 {
+        crate::ffi_test::hit("main.anchor_top_enum");
         // 先按窗口类筛掉资源管理器（CabinetWClass）等同样带 SHELLDLL_DefView 子窗的普通窗口
         if !is_desktop_shell(hwnd) {
             return 1;
@@ -659,6 +574,15 @@ fn find_desktop_anchor() -> *mut core::ffi::c_void {
             return 0;
         }
         1
+    }
+    unsafe extern "system" fn top_cb(hwnd: *mut core::ffi::c_void, lparam: isize) -> i32 {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| top_cb_inner(hwnd, lparam))) {
+            Ok(r) => r,
+            Err(_) => {
+                spawn_log("find_desktop_anchor top enum panic 已拦截");
+                1
+            }
+        }
     }
 
     let mut shell = FindShell {
@@ -762,7 +686,7 @@ fn spawn_log(msg: &str) {
     }
 }
 
-fn ensure_native_cards(app: &AppHandle, cfg: &Config) {
+fn ensure_native_cards(cfg: &Config) {
     if NATIVE_CHILD.lock().unwrap().is_some() {
         return;
     }
@@ -771,7 +695,7 @@ fn ensure_native_cards(app: &AppHandle, cfg: &Config) {
             "找不到绘制进程，exe_dir={:?}",
             std::env::current_exe()
         ));
-        let _ = app.emit("native-cards-missing", ());
+        // 旧 native-cards-missing/error 两个事件没有消费者（主窗同进程直接读状态），仅记日志。
         return;
     };
     let mut cmd = std::process::Command::new(&exe);
@@ -794,7 +718,6 @@ fn ensure_native_cards(app: &AppHandle, cfg: &Config) {
         }
         Err(e) => {
             spawn_log(&format!("spawn 失败: {e}"));
-            let _ = app.emit("native-cards-error", e.to_string());
         }
     }
 }
@@ -837,7 +760,8 @@ fn post_to_render(pid: u32, msg: u32) -> usize {
         msg: u32,
         n: usize,
     }
-    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+    unsafe fn cb_inner(hwnd: HWND, lp: LPARAM) -> BOOL {
+        crate::ffi_test::hit("main.post_render_enum");
         let ctx = &mut *(lp as *mut Ctx);
         let mut wpid = 0u32;
         if GetWindowThreadProcessId(hwnd, &mut wpid) != 0
@@ -847,6 +771,15 @@ fn post_to_render(pid: u32, msg: u32) -> usize {
             ctx.n += 1;
         }
         1
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb_inner(hwnd, lp))) {
+            Ok(r) => r,
+            Err(_) => {
+                spawn_log("post_to_render 枚举回调 panic 已拦截");
+                0
+            }
+        }
     }
     let mut ctx = Ctx { pid, msg, n: 0 };
     unsafe {
@@ -916,7 +849,7 @@ pub(crate) fn stop_native_cards() {
 static NATIVE_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// config ↔ 原生绘制进程同步：活着的绘制进程按 config mtime 自己热载卡片增删，
 /// 这里只负责「进程没起来/已经退出时拉起」，并把启用卡 id 列表的变化记进日志。
-fn sync_cards(app: &AppHandle, cfg: &Config) {
+fn sync_cards(cfg: &Config) {
     let want: Vec<String> = cfg
         .cards
         .iter()
@@ -949,29 +882,25 @@ fn sync_cards(app: &AppHandle, cfg: &Config) {
         }
     };
     if dead {
-        ensure_native_cards(app, cfg);
+        ensure_native_cards(cfg);
     }
 }
 
 /// Dock 配置改动后的统一收尾（native_main 保存 Dock 设置后直接调用）。
 /// 0.1.6 起 Dock 只有原生一条路：窗口与绘制都在 `minicard-bin --live` 里，
 /// 它按 config mtime 自己热载；本进程只需刷新原生主窗，让 Dock 页预览跟着变。
-fn dock_after_change(_app: &AppHandle, _cfg: &Config) {
+fn dock_after_change(_cfg: &Config) {
     native_main::refresh();
 }
 
 /// Dock 配置同步入口（native_main 直接调用）。
 /// 原生 Dock 没有本进程的窗口需要同步：保留这个入口是为了 native_main 的调用链，
 /// 0.1.7 纯 Win32 壳若需要重启绘制进程，在这里加。
-fn sync_dock(_app: &AppHandle, _cfg: &Config) {}
+fn sync_dock(_cfg: &Config) {}
 
 /// 把主窗口叫回来。托盘左键单击、菜单「显示主窗口」共用这一条。
 /// 0.1.6 起主界面只有原生一条路：`native_main` 窗口常驻（关闭到托盘只是 hide），
 /// 不存在「窗口没打开」的状态，所以不需要按需重建。
-fn show_main(_app: &AppHandle) {
-    native_main::show();
-}
-
 /// 外壳日志（%TEMP%\minicard-mainwin.log）：只记关键事件与错误。
 /// 主窗建窗 / 托盘菜单 / Dock 等出支持问题时先看这里（原生主窗另有 minicard-native-main.log）。
 pub(crate) fn mlog(s: &str) {
@@ -989,251 +918,123 @@ pub(crate) fn mlog(s: &str) {
     }
 }
 
-fn build_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-
-    // 0.1.6：右键菜单是**原生自绘**（`tray_menu_native` + `native/minicard-menu`），
-    // 与 Dock 右键菜单同一套 D2D 绘制；`web/menu.html` 与 WebView 菜单已删除。
-    let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Mini Card")
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button,
-                button_state: MouseButtonState::Up,
-                rect,
-                ..
-            } = event
-            {
-                match button {
-                    // Windows 习惯：左键单击 = 直接开主界面
-                    MouseButton::Left => show_main(tray.app_handle()),
-                    // 右键 = 原生自绘菜单（图标上方 8px；连点不叠菜单，见 tray_menu_native）
-                    MouseButton::Right => tray_menu_native::toggle(tray.app_handle(), rect),
-                    _ => {}
-                }
-            }
-        });
-
-    // 托盘图标用 32px 精确帧（icons/tray.png）：exe 图标资源里 256px 帧被系统缩到托盘 16/20/24
-    // 会糊出一圈灰边，直接给一张按像素网格画的 32px 图最干净。
-    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))
-        .ok()
-        .or_else(|| app.default_window_icon().cloned())
-        .or_else(|| tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png")).ok());
-    if let Some(ic) = icon {
-        builder = builder.icon(ic);
-    }
-    let _ = builder.build(app);
-    Ok(())
-}
-
-/// 给窗口设精确尺寸的图标（单帧 ico → HICON）。
-/// Tauri 默认只给系统一个 16×16 的小图标（实测 ICON_SMALL=16×16），而任务栏在 100% DPI 下按
-/// 24px 绘制，explorer 把 16 拉伸到 24 就会发虚——这就是"任务栏 logo 糊"的根因。
-/// 这里按任务栏/Alt+Tab 实际绘制的尺寸各给一个精确 HICON，列表按 1:1 画，不再插值。
-/// 让任务栏重建按钮。explorer 不会因为之后的 WM_SETICON 去更新一个已存在的任务栏按钮：
-/// 实测把图标从 16px 换成 24px（并且换成平滑圆角的帧）之后，按钮上显示的仍是旧图标，
-/// 四角还留着上一版硬边帧的阶梯缺口。把窗口临时标成 WS_EX_TOOLWINDOW（任务栏移除按钮）
-/// 再标回来，按钮会重新创建并重取窗口当前的 HICON。
-/// 必须在窗口已显示、按钮已建好之后再调用，所以放到线程里延迟执行。
-pub(crate) unsafe fn refresh_taskbar_button(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
-    };
-    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW as isize);
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-}
-
-pub(crate) unsafe fn set_exact_window_icons(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconFromResourceEx, SendMessageW, ICON_BIG, ICON_SMALL, WM_SETICON,
-    };
-    const VER: u32 = 0x0003_0000; // 3.0 版图标资源
-    const LR_DEFAULTCOLOR: u32 = 0x0000_0000;
-    // 注意：CreateIconFromResourceEx 吃的是 RT_ICON 资源数据（不含 ICO 文件头），
-    // 直接喂整个 .ico 文件字节会返回 NULL（实测）。单帧 ico = 6 字节 ICONDIR + 16 字节 DIRENTRY = 22 字节头。
-    // 尺寸要对上 explorer 的绘制尺寸：量任务栏像素反推图标是 24px 画的（外框外沿到蓝块 11~12px、
-    // 描边 2px），给 20px 会被放大 1.2 倍反而更糊。所以 SMALL 用 24px，BIG 给 Alt+Tab 用 32px。
-    let small = &include_bytes!("../icons/icon24.ico")[22..]; // 任务栏按钮（实测绘制 24px）
-    let big = &include_bytes!("../icons/icon32.ico")[22..]; // Alt+Tab / 任务视图
-    let h_small = CreateIconFromResourceEx(
-        small.as_ptr(),
-        small.len() as u32,
-        1,
-        VER,
-        0,
-        0,
-        LR_DEFAULTCOLOR,
-    );
-    let h_big = CreateIconFromResourceEx(
-        big.as_ptr(),
-        big.len() as u32,
-        1,
-        VER,
-        0,
-        0,
-        LR_DEFAULTCOLOR,
-    );
-    if !h_small.is_null() {
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, h_small as isize);
-    }
-    if !h_big.is_null() {
-        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, h_big as isize);
-    }
-    // 等窗口显示、任务栏按钮建好之后，强制重建按钮让新图标生效
-    // HWND 是裸指针、不实现 Send，转成 isize 传进线程
-    let raw = hwnd as isize;
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        unsafe { refresh_taskbar_button(raw as windows_sys::Win32::Foundation::HWND) };
-    });
-}
-
 fn main() {
     // 从终端 / IDE 启动时，壳进程会带 `ELECTRON_RUN_AS_NODE=1`（VS Code、DSH 把 Electron
     // 当 node 用的开关），子进程（minicard-bin）会继承 → 被点开的 Electron 应用会安静秒退。
     // 原生 Dock 那条路在 minicard-bin 的 main 里也清了一遍。
     std::env::remove_var("ELECTRON_RUN_AS_NODE");
 
-    ensure_single_instance();
+    // ① 单实例 + 唤醒（A1）：已有实例时普通第二进程发命名管道请求后退出；--after-update
+    // 在互斥锁上最多等 20s 让旧进程退出。失败退出不跑下面任何初始化。
+    let Some(start_wake_server) = shell::acquire_or_wake() else {
+        return;
+    };
+    // ② 系统清理与单版本防呆：版本只来自 Cargo.toml。
     update::cleanup_old_exes(); // 清掉上一轮自更新留下的 mini-card.old*.exe
     std::hint::black_box(VERSION_MARK); // 发布防呆标记必须真的编进 exe（见 VERSION_MARK 注释）
+
+    // ③ 数据源预建：sampler 必须先于主窗（data_tick 一秒拍读共享快照）；天气 Arc 先建好交给轮询线程。
     let snap = data::spawn_sampler();
     let weather_snap: weather::SharedWeather = std::sync::Arc::new(std::sync::RwLock::new(None));
     let weather_seed = weather_snap.clone();
+    native_main::install_data_sources(snap, weather_snap);
 
-    let app = tauri::Builder::default()
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    // 按下才切，松开那次忽略
-                    if event.state == ShortcutState::Pressed {
-                        toggle_cards(app);
+    // ④ P0（shell-plan-v1 §3）：壳是 settings/window 唯一写者；角色必须在第一次 Config::load
+    // 之前声明，否则迁移会按 Standalone 把绘制进程的 cards/dock/runtime 也写了。
+    minicard_core::config::set_role(minicard_core::config::Role::Shell);
+    match Config::ensure_migrated() {
+        Ok(true) => mlog("配置已拆分为 settings/window/cards/dock/runtime.toml"),
+        Ok(false) => {}
+        Err(e) => mlog(&format!("配置迁移失败（按读到的内容继续跑）: {e}")),
+    }
+    // 启动时吃掉上一轮没来得及消费的遗留意图（绘制进程投的，改的是 settings/window）。
+    let mut cfg = Config::load();
+    match cfg.poll_inbox() {
+        Ok(0) => {}
+        Ok(n) => {
+            mlog(&format!("启动：应用 {n} 条遗留意图"));
+            cfg = Config::load(); // 意图已落盘：重读拿真值
+        }
+        Err(e) => mlog(&format!("启动：遗留意图应用失败 {e}")),
+    }
+    // 桌面图标显隐以**注册表**为准（用户可能从桌面右键「查看→显示桌面图标」改回去过）：
+    // 只把真值回写 config，不反向强推。
+    if let Some(hidden) = dock::desktop_icons_hidden() {
+        if hidden != cfg.dock.hide_desktop_icons {
+            let mut c = cfg.clone();
+            c.dock.hide_desktop_icons = hidden;
+            let _ = c.save();
+        }
+    }
+
+    // ⑤ 自建壳：先建普通隐藏壳窗（托盘/热键/唤醒消息的落点），再起命名管道监听线程。
+    let mailbox_ok = shell::create_mailbox();
+    if start_wake_server && mailbox_ok {
+        shell::start_wake_server();
+    } else if start_wake_server {
+        mlog("壳窗创建失败：单实例唤醒监听不启动（首实例仍继续，--after-update 第二实例将等超时）");
+    }
+
+    // ⑥ 原生主窗（DPI 意识由 winres 清单在进程启动时生效，早于这里的任何建窗）。
+    // 失败只记日志：没有 WebView 可回退；托盘仍可提供退出入口。
+    if !native_main::start() {
+        mlog("native_main::start 失败：主界面不可用（托盘/退出仍可用）");
+    }
+    // ⑦ 托盘：Shell_NotifyIconW + DPI 精确图标；失败只记日志，不把“无托盘”升级为崩溃。
+    if mailbox_ok {
+        shell::install_tray();
+    }
+
+    // ⑧ 按 config 拉起已启用的卡片 / Dock（minicard-bin --live 一个进程画全部；懒检保留，不新增监护线程）。
+    sync_cards(&cfg);
+
+    // ⑨ 天气：先贴上次落盘的值，再起 30 分钟轮询；媒体：1s 轮询 SMTC。
+    weather::spawn(weather_seed);
+    media::spawn();
+
+    // ⑩ 全局热键：UI 线程注册 config 里存的那一组（失败不拦启动，界面里能重录/开关）。
+    if let Err(e) = sync_hotkey() {
+        mlog(&format!("启动：同步全局热键失败（保留开关显示失败由设置页重试）：{e}"));
+    }
+
+    // ⑪ 开机自启：以 config 为准回写注册表（exe 换路径 / 注册表被手动删过都能自愈）。
+    if cfg.settings.autostart != autostart_enabled() {
+        let _ = autostart_apply(cfg.settings.autostart);
+    }
+
+    // ⑫ 软件更新：自动检查晚 8s，在工作线程做阻塞 HTTP；有新版写 config 并通知原生设置页。
+    if cfg.settings.update_auto {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            match check_update() {
+                Ok(info) => {
+                    if info.get("has_new").and_then(|x| x.as_bool()).unwrap_or(false) {
+                        native_main::report_update_available(&info);
                     }
-                })
-                .build(),
-        )
-        // 数据 plumbing：原生主窗/原生菜单都从 State 读快照与天气
-        .manage(snap)
-        .manage(weather_snap)
-        .manage(CardVis(AtomicBool::new(true)))
-        .setup(move |app| {
-            let handle = app.handle().clone();
-            // P0（docs/shell-plan-v1.md §3）：壳是 settings/window 的唯一写者；cards/dock/runtime
-            // 归绘制进程，壳对它们的改动一律写成 `inbox/` 意图。角色必须在第一次 Config::load
-            // 之前声明，否则迁移会按 Standalone 把绘制进程的文件也写了。
-            minicard_core::config::set_role(minicard_core::config::Role::Shell);
-            match Config::ensure_migrated() {
-                Ok(true) => mlog("配置已拆分为 settings/window/cards/dock/runtime.toml"),
-                Ok(false) => {}
-                Err(e) => mlog(&format!("配置迁移失败（按读到的内容继续跑）: {e}")),
-            }
-            // 启动时把上一轮没来得及消费的意图（绘制进程投的，改的是 settings/window）吃掉：
-            // 否则「壳已退出、意图还在 inbox」的那几条永远没人处理。
-            let mut cfg = Config::load();
-            match cfg.poll_inbox() {
-                Ok(0) => {}
-                Ok(n) => {
-                    mlog(&format!("启动：应用 {n} 条遗留意图"));
-                    cfg = Config::load();
                 }
-                Err(e) => mlog(&format!("启动：遗留意图应用失败 {e}")),
+                Err(_) => {} // 自动检查失败不打扰用户（界面里手动点会给出原因）
             }
-            // 桌面图标显隐以**注册表**为准（用户可能从桌面右键「查看→显示桌面图标」改回去过）：
-            // 只把真值回写 config，不反向强推 —— 别跟用户抢这一格
-            if let Some(hidden) = dock::desktop_icons_hidden() {
-                if hidden != cfg.dock.hide_desktop_icons {
-                    let mut c = cfg.clone();
-                    c.dock.hide_desktop_icons = hidden;
-                    let _ = c.save();
-                }
-            }
-            // 主窗只有原生一条路：失败只记日志（0.1.6 起没有 WebView 可回退）
-            if !native_main::start(&handle) {
-                mlog("native_main::start 失败：运行时没有 WebView 主窗可回退，主界面不可用");
-            }
-            build_tray(app)?;
+        });
+    }
 
-            // 按 config 拉起已启用的卡片 / Dock（minicard-bin --live 一个进程画全部）
-            sync_cards(&handle, &cfg);
-
-            // 天气：先贴上次落盘的值，再起 30 分钟轮询
-            weather::spawn(weather_seed);
-
-            // 媒体（音乐卡）：1s 轮询 SMTC；封面 Rust 缓存换曲才重读
-            media::spawn();
-
-            // 全局热键：注册 config 里存的那一组（失败不拦启动，界面里能重录）
-            let _ = sync_hotkey(&handle);
-
-            // 开机自启：以 config 为准回写注册表（exe 换路径 / 注册表被手动删过都能自愈）
-            if cfg.settings.autostart != autostart_enabled() {
-                let _ = autostart_apply(cfg.settings.autostart);
-            }
-
-            // 软件更新：开着「自动检查」就晚一点查一次，有新版推给原生设置页
-            if cfg.settings.update_auto {
-                let upd_handle = handle.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(8));
-                    let _ = tauri::async_runtime::block_on(async move {
-                        match check_update(upd_handle.clone()).await {
-                            Ok(info) => {
-                                persist_pending_update(&info);
-                                if info.get("has_new").and_then(|x| x.as_bool()).unwrap_or(false) {
-                                    let _ = upd_handle.emit("update_available", info);
-                                }
-                            }
-                            Err(_) => {} // 自动检查失败不打扰用户（界面里手动点会给出原因）
-                        }
-                    });
-                });
-            }
-            Ok(())
-        })
-        .build(tauri::generate_context!())
-        .expect("error while building mini-card");
-
-    app.run(|_app, event| {
-        // 主窗关闭（关闭到托盘）也会走 ExitRequested：这里不杀绘制进程
-        //（否则「桌面的卡跟着主界面一起消失」），只在真正要退出时收。
-        if let tauri::RunEvent::Exit = event {
-            stop_native_cards();
-        }
-        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-            // 原生主窗是自建 Win32 窗，不进 Tauri 的窗口表：窗口表空了也会送 code=None，
-            // 按「关闭到托盘」语义拒绝；托盘点「退出」走 app.exit(0)（code=Some），不受影响。
-            if should_prevent_natural_exit(
-                code.is_none(),
-                Config::load().settings.close_to_tray,
-                native_main::is_open(),
-            ) {
-                api.prevent_exit();
-            }
-        }
-    });
+    // ⑬ 自建消息泵：GetMessageW → Translate → Dispatch；WM_QUIT 先处理并作为进程退出码。
+    let code = shell::run_message_loop();
+    mlog(&format!("消息泵结束，退出码 {code}"));
+    // 统一退出已完成所有落盘/窗口清理、图标销毁与 PostQuitMessage。这里用
+    // TerminateProcess(GetCurrentProcess(), code) 直接交付退出码：实测本机 debug 构建里
+    // `std::process::exit(0)` 与 `ExitProcess(0x77)` 最后都被系统报成 0x87A（2170），
+    // 而 TerminateProcess(..., 0x77) 准确回报 0x77；GUI 壳退出后由内核回收剩余句柄/线程。
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            code as u32,
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::is_shell_class_name;
-    use super::should_prevent_natural_exit;
-
-    /// 自然退出只在「原生主窗还开着」或「关闭到托盘」时拦；显式退出（code=Some）永不拦。
-    #[test]
-    fn prevent_natural_exit_only_for_code_none_with_main_window_alive() {
-        // 托盘菜单回收：close_to_tray=false、原生主窗还开着 → 拦（P1-4）。
-        assert!(should_prevent_natural_exit(true, false, true));
-        // 关闭到托盘 + 原生主窗隐藏（hide，窗口还在）→ 拦（回归原行为）。
-        assert!(should_prevent_natural_exit(true, true, false));
-        assert!(should_prevent_natural_exit(true, true, true));
-        // 什么都没有了 → 放行（真该退的时候不留幽灵进程）。
-        assert!(!should_prevent_natural_exit(true, false, false));
-        // 显式退出（托盘「退出」/ 更新重启走 app.exit(0)）→ 永不拦。
-        assert!(!should_prevent_natural_exit(false, false, true));
-        assert!(!should_prevent_natural_exit(false, true, true));
-    }
 
     /// 桌面锚点的窗口类判据：只有 Progman / WorkerW 算桌面壳。
     /// 资源管理器的 CabinetWClass 窗口子窗里也有 SHELLDLL_DefView（文件视图），

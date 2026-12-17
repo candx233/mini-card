@@ -1,7 +1,7 @@
-//! 正式主窗：Tauri 进程内的 native DComp 主界面。
+//! 正式主窗：纯 Win32 壳 UI 线程内的原生 DComp/D2D 主界面。
 //!
 //! 与本地 UI 台架（`ui-spike`，不入库）的区别：这里不带 P0 样张，只跑 `minicard-mainui` 四页；
-//! 窗口生命周期/位置落盘/托盘唤回/Tauri 退出都走产品路径。
+//! 窗口生命周期/位置落盘/托盘唤回/统一退出（`shell::request_exit`）都走产品路径。
 //!
 //! 0.1.6 起主界面**只有原生一条路**：运行时不再创建任何 WebView 窗口。
 
@@ -22,7 +22,6 @@ use minicard_mainui::{
 use minicard_mainui::desk::Anim;
 use minicard_shell::gfx::{BackdropMode, Gfx};
 use minicard_ui::HitTable;
-use tauri::{AppHandle, Listener, Manager};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -32,15 +31,18 @@ use windows::Win32::Graphics::Gdi::{
     FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetDpiForWindow,
 };
-use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmGetOpenStatus, ImmReleaseContext};
+use windows::Win32::UI::Input::Ime::{
+    ImmGetContext, ImmGetOpenStatus, ImmReleaseContext, ImmSetCandidateWindow,
+    ImmSetCompositionWindow, CANDIDATEFORM, COMPOSITIONFORM, CFS_CANDIDATEPOS, CFS_POINT,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
-    VK_RETURN,
+    ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -155,7 +157,16 @@ fn cards_fingerprint(cards: &[CardInstance]) -> u64 {
     h.finish()
 }
 
-static APP: OnceLock<AppHandle> = OnceLock::new();
+/// 数据 plumbing（A1 去 Tauri State）：主进程启动时注入，与旧 `app.manage(...)` 同口径；
+/// 未注入或读锁失败时快照返回 default / 天气返回 None，不 panic。
+static SNAP: OnceLock<SharedSnap> = OnceLock::new();
+static WEATHER: OnceLock<crate::weather::SharedWeather> = OnceLock::new();
+
+pub fn install_data_sources(snap: SharedSnap, weather: crate::weather::SharedWeather) {
+    let _ = SNAP.set(snap);
+    let _ = WEATHER.set(weather);
+}
+
 static HWND_MAIN: AtomicIsize = AtomicIsize::new(0);
 static T0: OnceLock<Instant> = OnceLock::new();
 
@@ -173,13 +184,80 @@ fn log(s: &str) {
     }
 }
 
-/// 在 Tauri 主线程创建 native 主窗。失败返回 false（0.1.6 起没有 WebView 可回退，调用方只记日志）。
-pub fn start(app: &AppHandle) -> bool {
+/// `MC_PAINT_LOG` 只用于 debug 取证；release 完全忽略该环境变量。
+fn paint_log_enabled() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os("MC_PAINT_LOG").is_some()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// 热键注册/录制失败的用户可见提示（开关/录制状态已由调用方回滚，config 未动）。
+/// 只在用户主动操作（点开关/按录制组合）失败时弹一次；启动自愈同步失败只记日志不打扰。
+fn hotkey_error_dialog(detail: &str) {
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let text = wide(&format!(
+        "全局热键没有更改，仍保持原设置。\n\n{detail}\n\n请换一个组合，或关闭其它占用该热键的程序后重试。"
+    ));
+    let caption = wide("Mini Card · 全局热键");
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void,
+            text.as_ptr(),
+            caption.as_ptr(),
+            0x0000_0000 | 0x0000_0030 | 0x0001_0000, // MB_OK | MB_ICONWARNING | MB_SETFOREGROUND
+        );
+    }
+}
+
+/// 把主窗带到前台（托盘单击、单实例唤醒、菜单「显示主窗口」共用）。
+///
+/// `SetForegroundWindow` 受前台锁限制：后台第一实例被第二实例唤醒时，第二实例已尝试
+/// `AllowSetForegroundWindow(ASFW_ANY)`；这里再临时把 UI 线程输入队列附到当前前台线程
+/// （AttachThreadInput）后置前/激活，最后立刻解除，避免依赖「谁是当前前台进程」。
+fn bring_to_front(hwnd: HWND) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let this = GetCurrentThreadId();
+        let attached = fg_tid != 0
+            && fg_tid != this
+            && AttachThreadInput(this, fg_tid, true).as_bool();
+        let _ = ShowWindow(
+            hwnd,
+            if IsIconic(hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(this, fg_tid, false);
+        }
+    }
+}
+
+/// 在壳 UI 线程创建 native 主窗。失败返回 false（没有 WebView 可回退，调用方只记日志）。
+///
+/// DPI 意识已由 `build.rs` 的 winres 清单声明 PerMonitorV2（在创建任何窗口之前由系统生效），
+/// 这里不再调用 `SetProcessDpiAwarenessContext`（增补 13：二选一，不混用）。
+pub fn start() -> bool {
     if HWND_MAIN.load(Ordering::Relaxed) != 0 {
         return true;
     }
-    let _ = APP.set(app.clone());
-    install_update_listeners(app);
     // 启动清理（P1-3）：点通知时会把系统通知库拷到 `%TEMP%\minicard-wpn-*`，正常读完即删；
     // 进程被强杀时可能残留。绘制进程与主界面各清一次（只清 >1h 的，不碰正在用的）。
     let stale = minicard_core::notify_launch::cleanup_stale_temp(Duration::from_secs(3600));
@@ -187,7 +265,6 @@ pub fn start(app: &AppHandle) -> bool {
         log(&format!("启动清理：删掉 {stale} 个残留通知临时库"));
     }
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         match create_window() {
             Ok(hwnd) => {
                 HWND_MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -236,8 +313,7 @@ pub fn hide() {
     }
 }
 
-/// 切页（托盘/快捷键调用）。0.1.6 托盘菜单只有显示/退出两项，暂无调用方；
-/// 保留为 0.1.7 纯 Win32 壳的对外 API。
+/// 切页（对外 API，当前托盘菜单只有显示/退出两项，暂无调用方）。
 #[allow(dead_code)]
 pub fn show_page(page: Page) {
     let h = HWND_MAIN.load(Ordering::Relaxed);
@@ -268,8 +344,29 @@ pub fn refresh() {
     }
 }
 
-pub fn is_open() -> bool {
-    HWND_MAIN.load(Ordering::Relaxed) != 0
+/// 统一退出第③步（UI 线程）：提交编辑框、落盘状态/几何，再销毁主窗。
+///
+/// `WM_DESTROY` 只释放本窗状态，不 `PostQuitMessage`；退出消息由壳隐藏窗统一投递。
+pub fn shutdown_for_exit() {
+    let h = HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void;
+    if h.is_null() {
+        return;
+    }
+    let hwnd = HWND(h);
+    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        let p = ptr(hwnd);
+        if !p.is_null() {
+            unsafe {
+                let nm = &mut *p;
+                nm.close_edit(true);
+                nm.save_state();
+                nm.save_bounds_now();
+            }
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 }
 
 fn post_update() {
@@ -296,11 +393,8 @@ fn begin_update_check() {
         x.progress = 0.0;
     }
     post_update();
-    let Some(app) = APP.get().cloned() else {
-        return;
-    };
-    tauri::async_runtime::spawn(async move {
-        let res = crate::check_update(app).await;
+    std::thread::spawn(move || {
+        let res = crate::check_update();
         {
             let mut u = UPDATE.lock().unwrap();
             let x = u.get_or_insert_with(UpdateUi::default);
@@ -335,6 +429,34 @@ fn begin_update_check() {
     });
 }
 
+/// 把「有新版」的查询结果写进设置页共享态并唤醒主窗（自动检查线程/手动检查共用）。
+fn apply_update_available(x: &mut UpdateUi, v: &serde_json::Value) {
+    x.checking = false;
+    x.checked = true;
+    x.has_new = v.get("has_new").and_then(|x| x.as_bool()).unwrap_or(false);
+    x.can_update = v
+        .get("can_update")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    x.latest = v
+        .get("latest")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+}
+
+/// 启动后 8s 自动检查发现新版时由主线程调用（替代旧 `listen("update_available")`）。
+pub(crate) fn report_update_available(v: &serde_json::Value) {
+    {
+        let mut u = UPDATE.lock().unwrap();
+        let x = u.get_or_insert_with(UpdateUi::default);
+        apply_update_available(x, v);
+        x.error.clear();
+        x.phase = "发现新版本".into();
+    }
+    post_update();
+}
+
 fn begin_update_install() {
     {
         let mut u = UPDATE.lock().unwrap();
@@ -345,17 +467,38 @@ fn begin_update_install() {
         x.progress = 0.0;
     }
     post_update();
-    let Some(app) = APP.get().cloned() else {
-        return;
-    };
-    tauri::async_runtime::spawn(async move {
-        let res = crate::update_install(app).await;
+    std::thread::spawn(move || {
+        // 进度回调替代旧 Tauri 的 update_progress 事件：在阻塞 IO 线程里同步写共享态并
+        // PostMessage(WM_APP_UPDATE) 给主窗（UI 线程只读快照重绘，不被网络/解压占用）。
+        let progress = |_phase: &str, text: &str, got: u64, total: u64| {
+            let pct = if total > 0 {
+                (got as f64) * 100.0 / (total as f64)
+            } else {
+                0.0
+            };
+            {
+                let mut u = UPDATE.lock().unwrap();
+                let x = u.get_or_insert_with(UpdateUi::default);
+                x.checking = true;
+                x.phase = text.to_owned();
+                x.progress = ((pct * 10.0).round() / 10.0) as f32;
+            }
+            post_update();
+        };
+        let res = crate::update::install(&progress);
         match res {
             Ok(()) => {
-                // F0 台架钩子（仅 debug）：成功路径与 update_install 内的 quit() 竞速，
-                // 结果文件可能来不及写 —— 台架脚本以外部信号（进程/reqlog/sha）为准，此处只作辅助。
+                // 更新已装好、新版已拉起（--after-update 在新版里等旧进程释放单实例锁）：
+                // 先清待更新标记，再走统一退出入口（落盘 → 移除托盘/热键 → 销毁 → PostQuit）。
+                let mut cfg = Config::load();
+                if cfg.settings.pending_update.is_some() {
+                    cfg.settings.pending_update = None;
+                    let _ = cfg.save();
+                }
+                // F0 台架钩子（仅 debug）：成功结果文件；release 完全忽略该环境变量。
                 #[cfg(debug_assertions)]
                 update_result_write("OK");
+                crate::shell::request_exit();
             }
             Err(e) => {
                 #[cfg(debug_assertions)]
@@ -395,44 +538,6 @@ fn maybe_auto_update_install() {
     update_result_write("STARTED");
     log("F0 钩子：MC_UPDATE_AUTO_INSTALL=1 → 自动触发一次 begin_update_install()");
     begin_update_install();
-}
-
-fn install_update_listeners(app: &AppHandle) {
-    let a = app.clone();
-    let _ = a.listen("update_progress", move |ev| {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
-            let mut u = UPDATE.lock().unwrap();
-            let x = u.get_or_insert_with(UpdateUi::default);
-            x.checking = true;
-            x.phase = v
-                .get("text")
-                .and_then(|x| x.as_str())
-                .unwrap_or("正在更新…")
-                .to_string();
-            x.progress = v.get("pct").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-        }
-        post_update();
-    });
-    let a = app.clone();
-    let _ = a.listen("update_available", move |ev| {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
-            let mut u = UPDATE.lock().unwrap();
-            let x = u.get_or_insert_with(UpdateUi::default);
-            x.checking = false;
-            x.checked = true;
-            x.has_new = v.get("has_new").and_then(|x| x.as_bool()).unwrap_or(false);
-            x.can_update = v
-                .get("can_update")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
-            x.latest = v
-                .get("latest")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-        }
-        post_update();
-    });
 }
 
 struct EditCtx {
@@ -633,17 +738,21 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     );
     // 2× 超采样：主界面文字/开关/描边整体 2× 绘制再降采样，配合 SS 灰阶补偿，
     // 解决 1× 下小字笔画偏细、字缘发虚的问题（用户 2026-12-06 要求）。
-    // MC_MAINUI_SS=2 可回到 2× A/B；默认 1×：FreeType 栅格已经够实，省 4× 像素。
+    // 取证开关（仅 debug）：MC_MAINUI_SS=2 可回到 2× A/B；release 固定 1× 且不读环境。
+    #[cfg(debug_assertions)]
     let ss = std::env::var("MC_MAINUI_SS")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(1)
         .clamp(1, 2);
+    #[cfg(not(debug_assertions))]
+    let ss = 1u32;
     let mut gfx = Gfx::new_scaled(hwnd, cw, ch, dpi, WIN_RADIUS, ss)?;
     if cfg.main_maxed {
         let _ = gfx.set_radius(0.0);
     }
-    // 动效取证开关：MC_MAINUI_DUMP_SEQ=<目录> 时逐帧读回（只用于验收，默认关闭）。
+    // 动效取证开关（仅 debug）：MC_MAINUI_DUMP_SEQ=<目录> 时逐帧读回；release 不读 env。
+    #[cfg(debug_assertions)]
     if let Ok(dir) = std::env::var("MC_MAINUI_DUMP_SEQ") {
         gfx.dump_seq = Some(std::path::PathBuf::from(dir));
         let n = std::env::var("MC_MAINUI_DUMP_N")
@@ -656,8 +765,9 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     log("文字栅格：DWrite 排版 + CT 3x1→A8 + gasp 分档 + Skia 8 桶 gamma（五段式）");
     let state = MainState::from_config(&cfg);
     let mut state = state;
-    // 视觉回归钩子：固定首屏页（`MC_MAINUI_PAGE=appearance|settings|dock|desk`）。
+    // 视觉回归钩子（仅 debug）：固定首屏页（`MC_MAINUI_PAGE=appearance|settings|dock|desk`）。
     // 只影响首帧，不写 config；默认行为不变。
+    #[cfg(debug_assertions)]
     if let Ok(p) = std::env::var("MC_MAINUI_PAGE") {
         state.page = match p.to_ascii_lowercase().as_str() {
             "desk" => Page::Desk,
@@ -711,7 +821,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
     (*ptr).rebuild_preview();
     let _ = SetTimer(Some(hwnd), 2, 1000, None);
-    crate::set_exact_window_icons(hwnd.0 as windows_sys::Win32::Foundation::HWND);
+    crate::icons::set_exact_window_icons(hwnd.0 as windows_sys::Win32::Foundation::HWND);
     if cfg.main_maxed {
         let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
     } else {
@@ -795,7 +905,7 @@ impl NativeMain {
         paint_res?;
         end_res?;
         self.frame_count += 1;
-        if self.frame_count <= 8 || std::env::var_os("MC_PAINT_LOG").is_some() {
+        if self.frame_count <= 8 || paint_log_enabled() {
             log(&format!(
                 "paint #{} {:.2} ms（{}{}）",
                 self.frame_count,
@@ -867,18 +977,14 @@ impl NativeMain {
     }
 
     fn snapshot() -> DataSnapshot {
-        let Some(app) = APP.get() else {
-            return DataSnapshot::default();
-        };
-        let Some(st) = app.try_state::<SharedSnap>() else {
+        let Some(st) = SNAP.get() else {
             return DataSnapshot::default();
         };
         st.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     fn weather_snap() -> Option<WeatherSnap> {
-        let app = APP.get()?;
-        let st = app.try_state::<crate::weather::SharedWeather>()?;
+        let st = WEATHER.get()?;
         st.read().ok().and_then(|g| g.clone())
     }
 
@@ -1167,9 +1273,7 @@ impl NativeMain {
         }
         match cfg.save() {
             Ok(()) => {
-                if let Some(app) = APP.get() {
-                    crate::dock_after_change(app, &cfg);
-                }
+                crate::dock_after_change(&cfg);
                 self.config = cfg;
                 self.rebuild_preview();
                 let _ = self.paint();
@@ -1222,9 +1326,7 @@ impl NativeMain {
                 ));
                 // 绘制进程若已退出/还没起来，借 sync_cards 拉起：它启动后会吃 inbox，
                 // 迟到的意图按同 id 幂等生效，不用在壳这边重投（pending 也不提前解除）。
-                if let Some(app) = APP.get() {
-                    crate::sync_cards(app, &self.config);
-                }
+                crate::sync_cards(&self.config);
             }
             Err(e) => log(&format!("add-panel set {:?} ERR {e}", kind)),
         }
@@ -1320,11 +1422,9 @@ impl NativeMain {
     }
 
     fn refresh_weather_async(&self) {
-        let Some(app) = APP.get() else { return };
-        let Some(shared) = app.try_state::<crate::weather::SharedWeather>() else {
+        let Some(shared) = WEATHER.get().cloned() else {
             return;
         };
-        let shared = shared.inner().clone();
         std::thread::spawn(move || {
             let _ = minicard_core::weather::refresh_local(&shared);
         });
@@ -1335,7 +1435,6 @@ impl NativeMain {
         if q.is_empty() {
             return;
         }
-        let Some(app) = APP.get().cloned() else { return };
         log(&format!("city: 搜索 {q}…"));
         std::thread::spawn(move || {
             let places = minicard_core::weather::search(&q);
@@ -1346,8 +1445,7 @@ impl NativeMain {
             let mut cfg = Config::load();
             cfg.settings.weather_city = p.city.clone();
             let _ = cfg.save();
-            if let Some(shared) = app.try_state::<crate::weather::SharedWeather>() {
-                let shared = shared.inner().clone();
+            if let Some(shared) = WEATHER.get().cloned() {
                 let _ = minicard_core::weather::refresh_local(&shared);
             }
             refresh();
@@ -1387,18 +1485,16 @@ impl NativeMain {
         combo.push(key);
         let combo = combo.join("+");
         // 注册成功才算数：失败时保持录制前状态（旧键仍有效），并留在录制里等换个组合 / ESC。
-        let ok = match APP.get() {
-            Some(app) => match crate::hotkey_set(app.clone(), combo.clone()) {
-                Ok(()) => {
-                    log(&format!("hotkey: {combo}"));
-                    true
-                }
-                Err(e) => {
-                    log(&format!("hotkey ERR {e}（保持录制，ESC 取消）"));
-                    false
-                }
-            },
-            None => false,
+        let ok = match crate::hotkey_set(combo.clone()) {
+            Ok(()) => {
+                log(&format!("hotkey: {combo}"));
+                true
+            }
+            Err(e) => {
+                log(&format!("hotkey ERR {e}（保持录制，ESC 取消）"));
+                hotkey_error_dialog(&e);
+                false
+            }
         };
         if ok {
             self.state.hotkey = true;
@@ -1439,13 +1535,11 @@ impl NativeMain {
                 self.config = cfg;
                 self.rebuild_preview();
                 self.baseline = self.state.clone();
-                if let Some(app) = APP.get() {
-                    if dock_changed {
-                        crate::sync_dock(app, &self.config);
-                    }
-                    if card_changed {
-                        crate::sync_cards(app, &self.config);
-                    }
+                if dock_changed {
+                    crate::sync_dock(&self.config);
+                }
+                if card_changed {
+                    crate::sync_cards(&self.config);
                 }
             }
             Err(e) => log(&format!("save_state ERR {e}")),
@@ -1605,6 +1699,7 @@ impl NativeMain {
             let _ = ShowWindow(popup, SW_SHOW);
             let _ = SetForegroundWindow(popup);
             let _ = SetFocus(Some(edit));
+            Self::position_ime(edit);
             let ime = ImmGetContext(edit);
             let ime_open = ImmGetOpenStatus(ime).as_bool();
             let _ = ImmReleaseContext(edit, ime);
@@ -1613,6 +1708,41 @@ impl NativeMain {
             ));
         }
         let _ = self.paint();
+    }
+
+    /// IME 组合窗/候选窗贴住编辑框里的光标（增补 18）。
+    ///
+    /// Win11 微软拼音主路径是 TSF，但真 EDIT 控件仍会读 IMM 兼容位置；只用默认位置时
+    /// 候选框会飘到屏幕/窗口左上角。坐标都是 edit 客户区物理像素（与 GetCaretPos 同口径）。
+    fn position_ime(edit: HWND) {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCaretPos(&mut pt).is_err() {
+                pt = POINT { x: 2, y: 2 };
+            }
+            let dpi = GetDpiForWindow(edit).max(96) as f32;
+            let line_h = (15.0 * dpi / 96.0).round() as i32;
+            let ime = ImmGetContext(edit);
+            if !ime.is_invalid() {
+                let comp = COMPOSITIONFORM {
+                    dwStyle: CFS_POINT,
+                    ptCurrentPos: pt,
+                    rcArea: RECT::default(),
+                };
+                let _ = ImmSetCompositionWindow(ime, &comp);
+                let cand = CANDIDATEFORM {
+                    dwIndex: 0,
+                    dwStyle: CFS_CANDIDATEPOS,
+                    ptCurrentPos: POINT {
+                        x: pt.x,
+                        y: pt.y + line_h,
+                    },
+                    rcArea: RECT::default(),
+                };
+                let _ = ImmSetCandidateWindow(ime, &cand);
+                let _ = ImmReleaseContext(edit, ime);
+            }
+        }
     }
 
     fn close_edit(&mut self, commit: bool) {
@@ -1686,6 +1816,8 @@ impl NativeMain {
                 h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            // 主窗移动/DPI 改变后编辑框跟着挪：浮动 popup 是独立顶层窗，必须重投 IME 位置。
+            Self::position_ime(e.edit);
         }
     }
 
@@ -1865,10 +1997,8 @@ impl NativeMain {
             desk::ID_CARD | desk::ID_LOCATE => {
                 if let Some(card) = self.preview.selected_card() {
                     let id = card.id.clone();
-                    if let Some(app) = APP.get() {
-                        let ok = crate::card_locate(app.clone(), id);
-                        log(&format!("locate {ok}"));
-                    }
+                    let ok = crate::card_locate(id);
+                    log(&format!("locate {ok}"));
                 }
             }
             desk::ID_X => {
@@ -1984,13 +2114,13 @@ impl NativeMain {
             }
             settings::ID_HOTKEY => {
                 let want = !self.state.hotkey;
-                match APP.get() {
-                    // 注册/注销失败（占用等）就回弹：状态不改，config 也没落盘。
-                    Some(app) => match crate::hotkey_enable(app.clone(), want) {
-                        Ok(()) => self.state.hotkey = want,
-                        Err(e) => log(&format!("hotkey switch ERR {e}")),
-                    },
-                    None => self.state.hotkey = want,
+                // 注册/注销失败（占用等）就回弹：状态不改，config 也没落盘。
+                match crate::hotkey_enable(want) {
+                    Ok(()) => self.state.hotkey = want,
+                    Err(e) => {
+                        log(&format!("hotkey switch ERR {e}"));
+                        hotkey_error_dialog(&e);
+                    }
                 }
             }
             settings::ID_CITY_INPUT => {
@@ -2039,12 +2169,31 @@ impl NativeMain {
     }
 }
 
+/// FFI 边界守卫：所有 `extern "system"` 回调都把 panic 拦在函数体内（增补 16）。
 unsafe extern "system" fn edit_popup_wndproc(
     hwnd: HWND,
     msg: u32,
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        edit_popup_wndproc_inner(hwnd, msg, wp, lp)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            log(&format!("EDIT 浮窗 WndProc panic 已拦截（msg=0x{msg:04x}）"));
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn edit_popup_wndproc_inner(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    crate::ffi_test::hit("native.edit_popup");
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
@@ -2053,9 +2202,29 @@ unsafe extern "system" fn edit_subclass(
     msg: u32,
     wp: WPARAM,
     lp: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        edit_subclass_inner(hwnd, msg, wp, lp, id, data)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            log(&format!("EDIT 子类化回调 panic 已拦截（msg=0x{msg:04x}）"));
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn edit_subclass_inner(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    crate::ffi_test::hit("native.edit_subclass");
     if msg == WM_KEYDOWN {
         let vk = wp.0 as u32;
         if vk == VK_ESCAPE.0 as u32 || vk == VK_RETURN.0 as u32 {
@@ -2071,7 +2240,25 @@ unsafe extern "system" fn edit_subclass(
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
+/// 主界面 WndProc 的 FFI 守卫：catch_unwind 必须在 WndProc 内层，DispatchMessage 外层包不住。
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wndproc_inner(hwnd, msg, wp, lp)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            log(&format!("主窗 WndProc panic 已拦截（msg=0x{msg:04x}）"));
+            match msg {
+                WM_NCCALCSIZE | WM_NCHITTEST | WM_PAINT | WM_ERASEBKGND | WM_SIZE | WM_TIMER
+                | WM_CLOSE | WM_DESTROY => LRESULT(0),
+                _ => DefWindowProcW(hwnd, msg, wp, lp),
+            }
+        }
+    }
+}
+
+unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::ffi_test::hit("native.wndproc");
     let p = ptr(hwnd);
     match msg {
         WM_NCCALCSIZE => {
@@ -2394,15 +2581,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_APP_SHOW => {
-            let _ = ShowWindow(
-                hwnd,
-                if IsIconic(hwnd).as_bool() {
-                    SW_RESTORE
-                } else {
-                    SW_SHOW
-                },
-            );
-            let _ = SetForegroundWindow(hwnd);
+            bring_to_front(hwnd);
             if !p.is_null() {
                 let _ = (*p).paint();
             }
@@ -2506,8 +2685,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             if Config::load().settings.close_to_tray {
                 let _ = ShowWindow(hwnd, SW_HIDE);
-            } else if let Some(app) = APP.get() {
-                app.exit(0);
+            } else {
+                // 统一退出入口（异步投到壳窗）：不在此 WndProc 里忙等绘制进程。
+                crate::shell::request_exit();
             }
             LRESULT(0)
         }
@@ -2685,6 +2865,24 @@ mod tests {
             cards_fingerprint(&a),
             cards_fingerprint(&[]),
             "空集合不能和非空集合撞指纹"
+        );
+    }
+
+    /// 可注入 panic：主窗/EDIT 浮窗/EDIT 子类化三个 `extern "system"` 入口各自把 panic 拦在 FFI 内。
+    #[test]
+    fn injected_panics_in_native_callbacks_are_contained() {
+        let h = hwnd(0);
+        crate::ffi_test::arm("native.edit_popup");
+        assert_eq!(unsafe { edit_popup_wndproc(h, 0, WPARAM(0), LPARAM(0)) }, LRESULT(0));
+        crate::ffi_test::arm("native.edit_subclass");
+        assert_eq!(
+            unsafe { edit_subclass(h, WM_KEYDOWN, WPARAM(0x41), LPARAM(0), 0, 0) },
+            LRESULT(0)
+        );
+        crate::ffi_test::arm("native.wndproc");
+        assert_eq!(
+            unsafe { wndproc(h, WM_CLOSE, WPARAM(0), LPARAM(0)) },
+            LRESULT(0)
         );
     }
 }

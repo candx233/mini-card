@@ -12,7 +12,10 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter};
+
+/// 进度回调：`(phase, text, got, total)`。A1 起不再经 Tauri 事件总线；更新工作线程把
+/// 进度写进 `native_main` 的共享 `UpdateUi` 并 PostMessage 给主窗重绘。
+pub type ProgressSink<'a> = &'a (dyn Fn(&str, &str, u64, u64) + Send + Sync);
 
 const RELEASES_API: &str = "https://api.github.com/repos/candx233/mini-card/releases/latest";
 const REPO_API: &str = "https://api.github.com/repos/candx233/mini-card";
@@ -126,19 +129,8 @@ pub fn check(current: &str) -> Result<serde_json::Value, String> {
     }))
 }
 
-fn emit_progress(app: &AppHandle, phase: &str, text: &str, got: u64, total: u64) {
-    let pct = if total > 0 {
-        (got as f64) * 100.0 / (total as f64)
-    } else {
-        0.0
-    };
-    let _ = app.emit(
-        "update_progress",
-        serde_json::json!({
-            "phase": phase, "text": text, "got": got, "total": total,
-            "pct": (pct * 10.0).round() / 10.0,
-        }),
-    );
+fn emit_progress(progress: ProgressSink<'_>, phase: &str, text: &str, got: u64, total: u64) {
+    progress(phase, text, got, total);
 }
 
 // ─── 校验 ───
@@ -225,7 +217,12 @@ fn http_get_string(url: &str) -> Result<String, String> {
         .map_err(|e| format!("读取响应失败：{e}"))
 }
 
-fn download(url: &str, dest: &Path, expect: u64, app: &AppHandle) -> Result<u64, String> {
+fn download(
+    url: &str,
+    dest: &Path,
+    expect: u64,
+    progress: ProgressSink<'_>,
+) -> Result<u64, String> {
     let mut resp = agent(120)
         .get(url)
         .header("User-Agent", UA)
@@ -249,7 +246,7 @@ fn download(url: &str, dest: &Path, expect: u64, app: &AppHandle) -> Result<u64,
         got += n as u64;
         if got - last >= 512 * 1024 {
             last = got;
-            emit_progress(app, "download", "正在下载更新包…", got, total);
+            emit_progress(progress, "download", "正在下载更新包…", got, total);
         }
     }
     f.flush().ok();
@@ -363,9 +360,10 @@ fn swap_and_restart(exe: &Path, tmp: &Path) -> Result<(), String> {
 
 // ─── 主流程 ───
 
-pub fn install(app: &AppHandle) -> Result<(), String> {
-    let cur = app.package_info().version.to_string();
-    emit_progress(app, "check", "正在查询新版本…", 0, 0);
+pub fn install(progress: ProgressSink<'_>) -> Result<(), String> {
+    // 版本单一来源：src-tauri/Cargo.toml（编译期 CARGO_PKG_VERSION），不再读 Tauri package_info。
+    let cur = env!("CARGO_PKG_VERSION").to_owned();
+    emit_progress(progress, "check", "正在查询新版本…", 0, 0);
     let rel = fetch_latest_release()?;
     let tag = str_field(&rel, "tag_name");
     let ver = tag.trim_start_matches(['v', 'V']).to_owned();
@@ -391,7 +389,7 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
     let man_url = find("latest.json")
         .ok_or("这个版本没发布更新清单（latest.json），请到 Release 页手动下载")?;
 
-    emit_progress(app, "manifest", "正在校验更新包签名…", 0, 0);
+    emit_progress(progress, "manifest", "正在校验更新包签名…", 0, 0);
     let man_text = http_get_string(&man_url)?;
     let man: Manifest =
         serde_json::from_str(&man_text).map_err(|e| format!("更新清单解析失败：{e}"))?;
@@ -429,20 +427,20 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
     std::fs::create_dir_all(&tmp).map_err(|e| format!("建临时目录失败：{e}"))?;
     let zip_path = tmp.join("pkg.zip");
 
-    emit_progress(app, "download", "正在下载更新包…", 0, man.size);
-    let got = download(&zip_url, &zip_path, man.size, app)?;
+    emit_progress(progress, "download", "正在下载更新包…", 0, man.size);
+    let got = download(&zip_url, &zip_path, man.size, progress)?;
 
-    emit_progress(app, "verify", "正在校验下载的文件…", got, got.max(1));
+    emit_progress(progress, "verify", "正在校验下载的文件…", got, got.max(1));
     let sha = sha256_file(&zip_path)?;
     if sha.to_lowercase() != man.sha256.to_lowercase() {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err("校验失败：下载到的文件与清单的 sha256 不一致".to_owned());
     }
 
-    emit_progress(app, "extract", "正在解压…", 0, 0);
+    emit_progress(progress, "extract", "正在解压…", 0, 0);
     let (_new_exe, _txt) = extract(&zip_path, &tmp)?;
 
-    emit_progress(app, "swap", "正在替换并重启…", 0, 0);
+    emit_progress(progress, "swap", "正在替换并重启…", 0, 0);
     swap_and_restart(&exe, &tmp)?;
     let _ = std::fs::remove_file(&zip_path);
     Ok(())

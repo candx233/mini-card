@@ -60,23 +60,48 @@ pub fn clamp_into(rect: R4, work: R4, margin: i32) -> (i32, i32) {
 
 /// 所有显示器：(rcMonitor, rcWork)，物理 px
 pub fn monitors() -> Vec<(R4, R4)> {
-    unsafe extern "system" fn cb(hmon: HMONITOR, _hdc: HDC, _clip: *mut RECT, data: isize) -> i32 {
-        let out = &mut *(data as *mut Vec<(R4, R4)>);
-        if let Some(pair) = info(hmon) {
-            out.push(pair);
-        }
-        1
-    }
     let mut out: Vec<(R4, R4)> = Vec::new();
     unsafe {
         EnumDisplayMonitors(
             std::ptr::null_mut(),
             std::ptr::null(),
-            Some(cb),
+            Some(monitor_enum_cb),
             &mut out as *mut Vec<(R4, R4)> as isize,
         );
     }
     out
+}
+
+unsafe fn monitor_enum_cb_inner(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    data: isize,
+) -> i32 {
+    crate::ffi_test::hit("display.monitor_enum");
+    let out = &mut *(data as *mut Vec<(R4, R4)>);
+    if let Some(pair) = info(hmon) {
+        out.push(pair);
+    }
+    1
+}
+
+/// FFI 守卫（A1）：单个显示器信息异常不能把 panic 抛过 EnumDisplayMonitors 的系统回调边界。
+unsafe extern "system" fn monitor_enum_cb(
+    hmon: HMONITOR,
+    hdc: HDC,
+    clip: *mut RECT,
+    data: isize,
+) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        monitor_enum_cb_inner(hmon, hdc, clip, data)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::mlog("display::monitors 枚举回调 panic 已拦截");
+            1
+        }
+    }
 }
 
 pub fn nearest_work(rect: R4) -> Option<R4> {
@@ -115,6 +140,21 @@ mod tests {
         assert!(visible_enough((1880, 300, 2120, 420), &mons, 32));
         // 垂直方向同理：底部只露 20px
         assert!(!visible_enough((100, 1060, 340, 1180), &mons, 32));
+    }
+
+    /// 可注入 panic：EnumDisplayMonitors 回调内的 panic 被 catch_unwind 拦住并返回 1 继续枚举。
+    #[test]
+    fn injected_panic_in_monitor_enum_is_contained() {
+        crate::ffi_test::arm("display.monitor_enum");
+        let r = unsafe {
+            monitor_enum_cb(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(r, 1);
     }
 
     /// 双屏：副屏上摆得好好的卡绝不能被判「不可见」（「定位」曾经把副屏卡拽回主屏的根因）

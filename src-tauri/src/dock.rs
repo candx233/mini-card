@@ -471,13 +471,30 @@ fn top_level_of_class(class: &str) -> Vec<ws::Foundation::HWND> {
         .collect()
 }
 
+unsafe fn class_enum_cb_inner(
+    hwnd: ws::Foundation::HWND,
+    lparam: ws::Foundation::LPARAM,
+) -> windows_sys::core::BOOL {
+    crate::ffi_test::hit("dock.class_enum");
+    let out = &mut *(lparam as *mut Vec<ws::Foundation::HWND>);
+    out.push(hwnd);
+    1
+}
+
+/// FFI 守卫（A1）：EnumWindows 的调用栈是 system → user32 → 本回调；panic 必须在回调内拦。
 unsafe extern "system" fn class_enum_cb(
     hwnd: ws::Foundation::HWND,
     lparam: ws::Foundation::LPARAM,
 ) -> windows_sys::core::BOOL {
-    let out = &mut *(lparam as *mut Vec<ws::Foundation::HWND>);
-    out.push(hwnd);
-    1
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        class_enum_cb_inner(hwnd, lparam)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::mlog("dock::class_enum_cb panic 已拦截");
+            1
+        }
+    }
 }
 
 // ─── D 段：运行态（EnumWindows）+ 激活/最小化 ───
@@ -607,10 +624,11 @@ fn visible_windows() -> Vec<(isize, String)> {
     rows
 }
 
-unsafe extern "system" fn enum_win_cb(
+unsafe fn enum_win_cb_inner(
     hwnd: ws::Foundation::HWND,
     lparam: ws::Foundation::LPARAM,
 ) -> windows_sys::core::BOOL {
+    crate::ffi_test::hit("dock.enum_win");
     use ws::UI::WindowsAndMessaging as wam;
     let rows = &mut *(lparam as *mut Vec<(isize, String)>);
     if wam::IsWindowVisible(hwnd) == 0 {
@@ -655,6 +673,22 @@ unsafe extern "system" fn enum_win_cb(
         rows.push((hwnd as isize, exe.to_lowercase()));
     }
     1
+}
+
+/// FFI 守卫（A1）：窗口枚举途中任何 panic 都拦住并继续枚举，不跨 `extern "system"`。
+unsafe extern "system" fn enum_win_cb(
+    hwnd: ws::Foundation::HWND,
+    lparam: ws::Foundation::LPARAM,
+) -> windows_sys::core::BOOL {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        enum_win_cb_inner(hwnd, lparam)
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::mlog("dock::enum_win_cb panic 已拦截");
+            1
+        }
+    }
 }
 
 /// 顶层窗是不是 UWP 的宿主框（`ApplicationFrameWindow`）
@@ -734,4 +768,15 @@ mod tests {
         assert!(!item_running("", &set));
     }
 
+    /// 可注入 panic：两个 EnumWindows 类回调各自在回调内吞掉 panic，返回继续枚举。
+    #[test]
+    fn injected_panics_in_dock_enum_callbacks_are_contained() {
+        crate::ffi_test::arm("dock.class_enum");
+        assert_eq!(
+            unsafe { class_enum_cb(std::ptr::null_mut(), 0) },
+            1
+        );
+        crate::ffi_test::arm("dock.enum_win");
+        assert_eq!(unsafe { enum_win_cb(std::ptr::null_mut(), 0) }, 1);
+    }
 }
