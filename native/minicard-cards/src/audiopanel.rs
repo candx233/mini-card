@@ -34,6 +34,18 @@ const VIEW_ROWS: usize = 5;
 const THUMB_INSET: f32 = 10.0;
 /// 滚动条手柄高下限（内容再长也不至于拖不动）。
 const SCROLL_THUMB_MIN: f32 = 24.0;
+/// 头部右侧音量百分比保留的固定宽度：按最宽的「100%」留足，不随读数长短抖动。
+const HEADER_PCT_W: f32 = 80.0;
+/// 设备名与百分比之间的最小安全间距。
+const HEADER_GAP: f32 = 10.0;
+/// 头部当前输出设备名的字号档：默认 16px，最长设备名按宽度逐档缩到 11px，
+/// 仍放不下才末尾省略。宽度 = 面板宽 − 左右内边距 − 百分比保留区 − 间距。
+pub const DEVICE_NAME_MAX_SIZE: f32 = 16.0;
+pub const DEVICE_NAME_MIN_SIZE: f32 = 11.0;
+const DEVICE_NAME_LINE_H: f32 = 22.0;
+const DEVICE_NAME_WEIGHT: u16 = 600;
+const HEADER_TEXT_TOP: f32 = 12.0;
+pub const DEVICE_NAME_MAX_W: f32 = PANEL_W - 2.0 * PAD - HEADER_PCT_W - HEADER_GAP;
 
 /// 滚轮目标的平滑趋近（live 每拍调用）：τ≈70ms 临界阻尼式趋近，无过冲、静止自动停。
 /// `dt_s` 为帧间隔秒；返回新滚动量（已向 target 靠拢一拍）。
@@ -64,6 +76,29 @@ pub fn scrollbar_drag_scroll(
 ) -> f32 {
     let range = (view_h - thumb_h).max(1.0);
     (scroll0 + (y - y0) * (scroll_max / range)).clamp(0.0, scroll_max)
+}
+
+/// 按可用宽度给设备名挑字号（纯逻辑，宽度测量由调用方注入）：
+/// 从 [`DEVICE_NAME_MAX_SIZE`] 往下半磅一档缩到 [`DEVICE_NAME_MIN_SIZE`]；
+/// 先用「宽度 ∝ 字号」估一个候选档再逐档实测，最多十次测量。
+/// 返回能放下（或已到最小档）的最大字号；最小档仍超宽时由绘制端末尾省略兜底。
+pub fn fit_device_name_size(avail_w: f32, mut width_at: impl FnMut(f32) -> f32) -> f32 {
+    if avail_w <= 0.0 {
+        return DEVICE_NAME_MIN_SIZE;
+    }
+    let w_max = width_at(DEVICE_NAME_MAX_SIZE);
+    if w_max <= avail_w {
+        return DEVICE_NAME_MAX_SIZE;
+    }
+    // 半磅档位：估出来的字号向下取到 0.5 的整数倍，绝不比估算值更大（宁小勿撞）
+    let est = (DEVICE_NAME_MAX_SIZE * avail_w / w_max.max(1.0)).clamp(DEVICE_NAME_MIN_SIZE, DEVICE_NAME_MAX_SIZE);
+    let mut size = ((est * 2.0).floor() / 2.0).max(DEVICE_NAME_MIN_SIZE);
+    loop {
+        if width_at(size) <= avail_w || size <= DEVICE_NAME_MIN_SIZE + 0.001 {
+            return size;
+        }
+        size = (size - 0.5).max(DEVICE_NAME_MIN_SIZE);
+    }
 }
 
 /// 面板当前交互态（live 每帧喂进来；绘制只读不存）。
@@ -307,6 +342,45 @@ fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { a: c.a * a, ..c }
 }
 
+/// 头部右侧的大号百分比文案。静音只由喇叭叉号表达，**不改写音量值**：
+/// 点静音后仍然显示原来的数字（例如 60%），不再变成「已静音」。
+pub fn volume_label(volume: Option<f32>, muted: bool) -> String {
+    let _ = muted;
+    match volume {
+        Some(v) => format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32),
+        None => "—".to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_mode(
+    g: &Gfx,
+    te: &TextEngine,
+    s: &str,
+    size: f32,
+    lh: f32,
+    weight: u16,
+    x: f32,
+    y: f32,
+    w: f32,
+    align: u8,
+    color: D2D1_COLOR_F,
+    mode: Mode,
+) -> Result<()> {
+    let spec = TextSpec {
+        s: s.to_string(),
+        size,
+        line_h: lh,
+        weight,
+        wrap: false,
+        align,
+        tabular: false,
+        spacing_em: 0.0,
+    };
+    draw_text(g, &spec, x, y, w, lh, mode, color, te)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn text(
     g: &Gfx,
     te: &TextEngine,
@@ -320,17 +394,21 @@ fn text(
     align: u8,
     color: D2D1_COLOR_F,
 ) -> Result<()> {
-    let spec = TextSpec {
+    text_mode(g, te, s, size, lh, weight, x, y, w, align, color, Mode::Clip)
+}
+
+/// 设备名在指定字号下的行盒（与绘制同源，便于量宽与算基线）。
+fn device_name_spec(s: &str, size: f32) -> TextSpec {
+    TextSpec {
         s: s.to_string(),
         size,
-        line_h: lh,
-        weight,
+        line_h: DEVICE_NAME_LINE_H,
+        weight: DEVICE_NAME_WEIGHT,
         wrap: false,
-        align,
+        align: 0,
         tabular: false,
         spacing_em: 0.0,
-    };
-    draw_text(g, &spec, x, y, w, lh, Mode::Clip, color, te)
+    }
 }
 
 /// 静音钮里的小喇叭：与 Dock 音频格共用 `dock::paint_audio_glyph` 同一份新画法。
@@ -366,18 +444,28 @@ fn paint_inner(g: &Gfx, te: &TextEngine, pal: &Palette, audio: &AudioState, lay:
         ui.pending_volume.or(audio.volume)
     };
     let muted = ui.muted_override.unwrap_or(audio.muted);
-    // 头部：当前输出设备名（左）+ 大号百分比（右）
+    // 头部：当前输出设备名（左，字号放大到 16px 便于一眼看清当前设备）+ 大号百分比（右）。
+    // 文字与分隔线都用卡片的调色板 token（fg / muted / border）：
+    // 正文和百分比是 `fg`、小标题/忙碌提示是 `muted`，不再把 `fg` 调低透明度当次级文字，
+    // 否则压在浅玻璃上对比度明显低于卡片。
+    let pct = volume_label(shown_v, muted);
+    text(g, te, &pct, 20.0, 26.0, 600, PANEL_W - PAD - HEADER_PCT_W, 10.0, HEADER_PCT_W, 1, pal.fg)?;
+    // 设备名按长度自适应字号：在百分比保留区左侧的固定宽度里实测，从 16px 逐档缩到 11px；
+    // 缩到最小仍放不下的超长名末尾省略，绝不画进右侧百分比区域。
     let dev_name = audio.out_name.as_deref().unwrap_or("输出设备");
-    text(g, te, dev_name, 13.5, 19.0, 600, PAD, 14.0, 200.0, 0, pal.fg)?;
-    let pct = match shown_v {
-        Some(_) if muted => "已静音".to_string(),
-        Some(v) => format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32),
-        None => "—".to_string(),
-    };
-    let pct_color = if muted { pal.danger } else { pal.fg };
-    text(g, te, &pct, 20.0, 26.0, 600, PANEL_W - PAD - 110.0, 10.0, 110.0, 1, pct_color)?;
+    let name_size = fit_device_name_size(DEVICE_NAME_MAX_W, |size| {
+        te.measure(&device_name_spec(dev_name, size), 0.0).0
+    });
+    // 缩字号时垫高行盒顶，让基线和小字号保持同一水平线，不随字号变化上下跳
+    let baseline_at_max = te.ascent_of(&device_name_spec(dev_name, DEVICE_NAME_MAX_SIZE));
+    let baseline_now = te.ascent_of(&device_name_spec(dev_name, name_size));
+    let name_y = HEADER_TEXT_TOP + (baseline_at_max - baseline_now);
+    text_mode(
+        g, te, dev_name, name_size, DEVICE_NAME_LINE_H, DEVICE_NAME_WEIGHT,
+        PAD, name_y, DEVICE_NAME_MAX_W, 0, pal.fg, Mode::Ellipsis,
+    )?;
     if let Some(e) = &ui.error {
-        text(g, te, e, 11.0, 15.0, 400, PAD, 33.0, 200.0, 0, pal.danger)?;
+        text(g, te, e, 11.0, 15.0, 400, PAD, 35.0, 200.0, 0, pal.danger)?;
     }
 
     // 滑条：轨道底 + 已填段（强调色）+ 手柄（白芯描边）
@@ -414,8 +502,9 @@ fn paint_inner(g: &Gfx, te: &TextEngine, pal: &Palette, audio: &AudioState, lay:
     )?;
 
     // 分隔线（有错误提示时错误行占位，避免两条文本撞在一起）
+    // 与卡片内容分隔线同一口径：调色板 `border` 原样（fg 10% / 深字黑 10%），不再二次减淡。
     if ui.error.is_none() {
-        set_color(g, with_alpha(pal.border, 0.7))?;
+        set_color(g, pal.border)?;
         let line = Path::polyline(&[(PAD, 92.0), (PANEL_W - PAD, 92.0)]);
         stroke_path(g, &line, 1.0, false)?;
     }
@@ -424,14 +513,14 @@ fn paint_inner(g: &Gfx, te: &TextEngine, pal: &Palette, audio: &AudioState, lay:
         // 列表区（裁剪到视口；标签跟内容一起滚，坐标全部由 lay.scroll 推导）
         g.push_clip_round(lay.list_view, 0.0)?;
         let label_out_y = lay.list_view.top - lay.scroll;
-        text(g, te, "输出设备", 11.0, 15.0, 400, PAD, label_out_y, 160.0, 0, with_alpha(pal.fg, 0.55))?;
+        text(g, te, "输出设备", 11.0, 15.0, 400, PAD, label_out_y, 160.0, 0, pal.muted)?;
         paint_section_rows(g, te, pal, audio, lay, ui, false)?;
         if !audio.inputs.is_empty() {
             let label_in_y = label_out_y
                 + 18.0
                 + audio.outputs.len() as f32 * (ROW_H + ROW_GAP)
                 + 8.0;
-            text(g, te, "输入设备", 11.0, 15.0, 400, PAD, label_in_y, 160.0, 0, with_alpha(pal.fg, 0.55))?;
+            text(g, te, "输入设备", 11.0, 15.0, 400, PAD, label_in_y, 160.0, 0, pal.muted)?;
             paint_section_rows(g, te, pal, audio, lay, ui, true)?;
         }
         g.pop_clip_round();
@@ -443,7 +532,7 @@ fn paint_inner(g: &Gfx, te: &TextEngine, pal: &Palette, audio: &AudioState, lay:
         }
     } else {
         // 降级：只留当前设备名（在头部）+ 打开系统声音设置
-        text(g, te, "切换设备请到系统设置里选择", 11.5, 16.0, 400, PAD, lay.list_view.top + 6.0, PANEL_W - 2.0 * PAD, 0, with_alpha(pal.fg, 0.55))?;
+        text(g, te, "切换设备请到系统设置里选择", 11.5, 16.0, 400, PAD, lay.list_view.top + 6.0, PANEL_W - 2.0 * PAD, 0, pal.muted)?;
         if let Some(b) = lay.settings_btn {
             let hot = ui.hover == Hover::Settings;
             set_color(g, with_alpha(pal.fg, if hot { 0.22 } else { 0.12 }))?;
@@ -487,13 +576,13 @@ fn paint_section_rows(
             set_color(g, with_alpha(pal.fg, 0.10))?;
             fill_round(g, r, 8.0)?;
         }
-        text(
+        text_mode(
             g, te, &ep.name, 12.5, 18.0, 400,
             r.left + 10.0, r.top + 5.0, r.right - r.left - 52.0, 0,
-            if hot { pal.fg } else { with_alpha(pal.fg, 0.88) },
+            pal.fg, Mode::Ellipsis,
         )?;
         if pending {
-            text(g, te, "切换中…", 11.0, 15.0, 400, r.right - 84.0, r.top + 6.5, 74.0, 1, with_alpha(pal.fg, 0.55))?;
+            text(g, te, "切换中…", 11.0, 15.0, 400, r.right - 84.0, r.top + 6.5, 74.0, 1, pal.muted)?;
         } else if ep.is_default {
             text(g, te, "✓", 13.0, 18.0, 400, r.right - 40.0, r.top + 5.0, 30.0, 2, pal.accent)?;
         }
@@ -535,6 +624,42 @@ mod tests {
         assert!(big.scroll_max > 0.0, "13 个设备必须溢出（视口只露一屏）");
         // 一屏视口行数上限：视口高 ≤ 5 行 + 两标签
         assert!(big.list_view.bottom - big.list_view.top <= 5.0 * (ROW_H + ROW_GAP) + 18.0 + 26.0 + 0.01);
+    }
+
+    #[test]
+    fn 静音仍显示原来的音量数字() {
+        // 点静音只改变喇叭字形与系统静音态；右侧读数保持原数字，绝不改成「已静音」
+        assert_eq!(volume_label(Some(0.6), false), "60%");
+        assert_eq!(volume_label(Some(0.6), true), "60%");
+        assert_eq!(volume_label(Some(1.0), true), "100%");
+        assert_eq!(volume_label(Some(0.0), true), "0%");
+        assert_eq!(volume_label(None, true), "—");
+    }
+
+    #[test]
+    fn 设备名字号按可用宽度从小到大自适应() {
+        // 设备名区右缘 = 百分比保留区左缘 − 间距：两段文字天生不相交
+        assert_eq!(
+            PAD + DEVICE_NAME_MAX_W + HEADER_GAP + HEADER_PCT_W,
+            PANEL_W - PAD,
+            "设备名区 + 间距 + 百分比区必须正好填满头部内宽"
+        );
+        assert!(HEADER_GAP >= 8.0, "两段文字之间至少留 8px 呼吸区");
+        let avail = DEVICE_NAME_MAX_W;
+        // 16px 量出来 160px：放得下就不缩字号
+        assert_eq!(fit_device_name_size(avail, |s| s * 10.0), 16.0);
+        // 16px 量出来 240px：按比例估 14.53 → 取半磅档 14.5（217.5px ≤ 218px）
+        let fitted = fit_device_name_size(avail, |s| s * 15.0);
+        assert!((fitted - 14.5).abs() < 1e-4, "应缩到 14.5px，实得 {fitted}");
+        assert!(fitted * 15.0 <= avail + 0.001);
+        // 超长名字等比缩到下限 11px；仍超宽由绘制端 Mode::Ellipsis 收尾
+        assert_eq!(fit_device_name_size(avail, |s| s * 40.0), DEVICE_NAME_MIN_SIZE);
+        // 宽度非线性（缩到某档突然变宽）：逐档实测兜底，最终一定落在能放下的最大档
+        let chosen = fit_device_name_size(avail, |s| if s > 13.0 { s * 18.0 } else { s * 16.0 });
+        assert!(chosen <= 13.0, "13px 以上实测都会超宽，应退回 13px 或更小：{chosen}");
+        assert!(chosen * 16.0 <= avail + 0.001);
+        assert_eq!(fit_device_name_size(0.0, |s| s), DEVICE_NAME_MIN_SIZE);
+        assert_eq!(fit_device_name_size(-5.0, |s| s), DEVICE_NAME_MIN_SIZE);
     }
 
     #[test]

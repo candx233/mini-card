@@ -1131,6 +1131,8 @@ fn dock_sheet_at(
             },
             hover: None,
             audio_active: false,
+            net_active: false,
+            bat_active: false,
         }),
     )
 }

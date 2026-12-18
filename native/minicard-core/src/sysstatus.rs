@@ -42,9 +42,37 @@ use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_UNICAST,
 };
 use windows::Win32::NetworkManagement::WiFi::{
-    WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
-    WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, wlan_intf_opcode_current_connection,
-    wlan_interface_state_connected,
+    WlanCloseHandle, WlanConnect, WlanDeleteProfile, WlanDisconnect, WlanEnumInterfaces,
+    WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanQueryInterface,
+    WlanRegisterNotification, WlanScan, WlanSetProfile, DOT11_AUTH_ALGO_80211_OPEN,
+    DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_AUTH_ALGO_WPA_PSK,
+    DOT11_CIPHER_ALGO_CCMP, DOT11_CIPHER_ALGO_CCMP_256, DOT11_CIPHER_ALGO_GCMP,
+    DOT11_CIPHER_ALGO_GCMP_256, DOT11_CIPHER_ALGO_NONE, DOT11_CIPHER_ALGO_TKIP, DOT11_SSID,
+    L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
+    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_NOTIFICATION_DATA,
+    WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM,
+    WLAN_NOTIFICATION_SOURCE_NONE, WLAN_PROFILE_USER, WLAN_REASON_CODE_ASSOCIATION_TIMEOUT,
+    WLAN_REASON_CODE_DISCONNECT_TIMEOUT, WLAN_REASON_CODE_KEY_MISMATCH,
+    WLAN_REASON_CODE_MSMSEC_AUTH_START_TIMEOUT, WLAN_REASON_CODE_MSMSEC_AUTH_SUCCESS_TIMEOUT,
+    WLAN_REASON_CODE_MSMSEC_CAPABILITY_PROFILE_AUTH,
+    WLAN_REASON_CODE_MSMSEC_CAPABILITY_PROFILE_CIPHER,
+    WLAN_REASON_CODE_MSMSEC_G1_MISSING_GRP_KEY, WLAN_REASON_CODE_MSMSEC_G1_MISSING_KEY_DATA,
+    WLAN_REASON_CODE_MSMSEC_KEY_START_TIMEOUT, WLAN_REASON_CODE_MSMSEC_KEY_SUCCESS_TIMEOUT,
+    WLAN_REASON_CODE_MSMSEC_M2_MISSING_IE, WLAN_REASON_CODE_MSMSEC_M2_MISSING_KEY_DATA,
+    WLAN_REASON_CODE_MSMSEC_M3_MISSING_IE, WLAN_REASON_CODE_MSMSEC_M3_MISSING_KEY_DATA,
+    WLAN_REASON_CODE_MSMSEC_M3_TOO_MANY_RSNIE, WLAN_REASON_CODE_MSMSEC_PROFILE_KEY_LENGTH,
+    WLAN_REASON_CODE_MSMSEC_PROFILE_KEYMATERIAL_CHAR,
+    WLAN_REASON_CODE_MSMSEC_PROFILE_PASSPHRASE_CHAR, WLAN_REASON_CODE_MSMSEC_PROFILE_PSK_LENGTH,
+    WLAN_REASON_CODE_MSMSEC_PROFILE_UNSUPPORTED_AUTH,
+    WLAN_REASON_CODE_MSMSEC_PROFILE_UNSUPPORTED_CIPHER,
+    WLAN_REASON_CODE_MSMSEC_PSK_MISMATCH_SUSPECTED, WLAN_REASON_CODE_NETWORK_NOT_AVAILABLE,
+    WLAN_REASON_CODE_NO_VISIBLE_AP, WLAN_REASON_CODE_SECURITY_TIMEOUT,
+    WLAN_REASON_CODE_SUCCESS, WLAN_REASON_CODE_UNSUPPORTED_SECURITY_SET,
+    WLAN_REASON_CODE_UNSUPPORTED_SECURITY_SET_BY_OS, dot11_BSS_type_any,
+    dot11_BSS_type_infrastructure,
+    wlan_connection_mode_discovery_unsecure, wlan_connection_mode_profile,
+    wlan_intf_opcode_current_connection, wlan_interface_state_connected,
+    wlan_notification_acm_connection_attempt_fail, wlan_notification_acm_connection_complete,
 };
 use windows::Win32::Networking::NetworkListManager::{
     IEnumNetworkConnections, INetworkConnection, INetworkListManager, NetworkListManager,
@@ -99,6 +127,251 @@ pub struct PowerState {
     pub plugged: bool,
 }
 
+/// Wi-Fi 的认证方式（决定没有已保存配置时能否用「SSID + 密码」直接连）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiAuth {
+    Open,
+    WpaPsk,
+    Wpa2Psk,
+    Wpa3Sae,
+    /// 企业认证（802.1X）、WEP 等：只靠密码建不出配置，面板不假装能直接连。
+    Unsupported,
+}
+
+/// Wi-Fi 的组播/单播加密族（生成个人热点配置时用来选 AES / TKIP）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiCipher {
+    None,
+    Tkip,
+    Aes,
+    Other,
+}
+
+/// 一个可连接的无线网络（网络面板列表行）。字段都是本机内存快照，不落盘不进日志。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    /// 信号质量 0..100（WLAN API `wlanSignalQuality`）
+    pub signal: u8,
+    /// 需要认证/加密（列表里画锁；有配置走保存配置，没有配置且是个人认证时走密码输入）
+    pub secured: bool,
+    /// 当前正连接在这个网络上
+    pub connected: bool,
+    /// 本机已有该网络的配置（可以直接用 `wlan_connection_mode_profile` 发起连接）
+    pub has_profile: bool,
+    /// 已保存配置的 profile 名（WLAN API 的 `strProfileName`；可能被用户改名，不保证等于 SSID）
+    pub profile: Option<String>,
+    /// 认证算法（来自 WLAN 可用网络列表的默认认证方式）
+    pub auth: WifiAuth,
+    /// 加密算法（来自 WLAN 可用网络列表的默认加密方式）
+    pub cipher: WifiCipher,
+}
+
+/// 无线网络页数据：只有面板打开时才扫描，常规节拍不调用 WLAN 扫描。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WifiState {
+    /// 机器上存在 WLAN 接口（无无线网卡的台式机为 false）
+    pub supported: bool,
+    /// 至少完成过一次列表读取（空列表也是有效结果）
+    pub loaded: bool,
+    /// 可连接的 Wi-Fi（已去重：同名取最强信号并合并状态；已连接排最前，其余按信号降序）
+    pub networks: Vec<WifiNetwork>,
+    /// 扫描/枚举失败提示（固定文案，不含 SSID）
+    pub sample_error: Option<String>,
+    /// 最近一次连接尝试的失败提示（固定文案，不含 SSID；下一次刷新/连接时清掉）
+    pub action_error: Option<String>,
+}
+
+/// 连接一个 Wi-Fi 的方式（由「是否已有配置 / 是否需要认证」决定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiConnectKind {
+    /// 本机已有配置：走 profile 连接
+    SavedProfile,
+    /// 开放网络且无配置：走无安全发现连接
+    OpenDiscovery,
+    /// 需要密码但没有配置：面板不假装能连，提示到系统里连接
+    NeedPassword,
+}
+
+/// 纯逻辑：决定连接方式（也供界面判断该行是否可点击）。
+pub fn wifi_connect_kind(has_profile: bool, secured: bool) -> WifiConnectKind {
+    if has_profile {
+        WifiConnectKind::SavedProfile
+    } else if secured {
+        WifiConnectKind::NeedPassword
+    } else {
+        WifiConnectKind::OpenDiscovery
+    }
+}
+
+/// 一次 Wi-Fi 连接尝试的最长等待（秒）：超过它仍无 ACM 结果就按超时收尾并回滚本次新建的配置。
+/// 界面侧的「连接中…」等待比它多留 1 秒，保证能看到 worker 落下来的失败文案。
+pub const WIFI_CONNECT_TIMEOUT_SECS: u64 = 12;
+
+/// 没有已保存配置的加密网络，能否用「SSID + 密码」新建配置后直连。
+/// 只支持个人认证（WPA/WPA2-PSK、WPA3-SAE）；企业认证 / WEP 需要系统对话框。
+pub fn wifi_password_supported(auth: WifiAuth) -> bool {
+    matches!(auth, WifiAuth::WpaPsk | WifiAuth::Wpa2Psk | WifiAuth::Wpa3Sae)
+}
+
+/// 纯逻辑：把 WLAN API 的认证算法映射成面板口径。
+pub fn classify_wifi_auth(algorithm: i32, secured: bool) -> WifiAuth {
+    if !secured {
+        return WifiAuth::Open;
+    }
+    if algorithm == DOT11_AUTH_ALGO_80211_OPEN.0 {
+        // 安全位开着但默认算法是开放系统（例如仅靠 WEP/上层认证）：不按个人密码处理
+        WifiAuth::Unsupported
+    } else if algorithm == DOT11_AUTH_ALGO_WPA_PSK.0 {
+        WifiAuth::WpaPsk
+    } else if algorithm == DOT11_AUTH_ALGO_RSNA_PSK.0 {
+        WifiAuth::Wpa2Psk
+    } else if algorithm == DOT11_AUTH_ALGO_WPA3_SAE.0 {
+        WifiAuth::Wpa3Sae
+    } else {
+        WifiAuth::Unsupported
+    }
+}
+
+/// 纯逻辑：把 WLAN API 的加密算法映射成配置生成口径。
+pub fn classify_wifi_cipher(algorithm: i32) -> WifiCipher {
+    if algorithm == DOT11_CIPHER_ALGO_NONE.0 {
+        WifiCipher::None
+    } else if algorithm == DOT11_CIPHER_ALGO_TKIP.0 {
+        WifiCipher::Tkip
+    } else if algorithm == DOT11_CIPHER_ALGO_CCMP.0
+        || algorithm == DOT11_CIPHER_ALGO_GCMP.0
+        || algorithm == DOT11_CIPHER_ALGO_CCMP_256.0
+        || algorithm == DOT11_CIPHER_ALGO_GCMP_256.0
+    {
+        WifiCipher::Aes
+    } else {
+        WifiCipher::Other
+    }
+}
+
+/// 纯逻辑：Wi-Fi 密码格式校验（在发命令前就能给明确提示，不把密码带进日志或错误文案）。
+/// - 个人认证的密码短语：8–63 个可打印 ASCII（区分大小写）
+/// - 例外：64 位十六进制原始 PSK 也合法
+pub fn validate_wifi_password(password: &str, auth: WifiAuth) -> std::result::Result<(), &'static str> {
+    if !wifi_password_supported(auth) {
+        return Err("此网络加密方式暂不支持");
+    }
+    if !password.chars().all(|c| c.is_ascii() && !c.is_ascii_control()) {
+        return Err("仅支持英文、数字和符号");
+    }
+    let len = password.len();
+    if len == 64 && password.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    if len < 8 {
+        return Err("密码至少 8 位");
+    }
+    if len > 63 {
+        return Err("密码最多 63 位");
+    }
+    Ok(())
+}
+
+/// XML 文本节点转义（SSID / 密码里可能有 `&`、`<`、引号等字符）。
+fn xml_escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 纯逻辑：根据网络认证/加密方式生成 Windows WLAN 个人热点配置 XML。
+/// 只负责构造字符串；真正的 `WlanSetProfile` 在 worker 里调用。
+pub fn build_wifi_profile_xml(
+    ssid: &str,
+    password: &str,
+    auth: WifiAuth,
+    cipher: WifiCipher,
+) -> std::result::Result<String, &'static str> {
+    validate_wifi_password(password, auth)?;
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err("连接失败");
+    }
+    let (authentication, encryption) = match auth {
+        WifiAuth::Wpa2Psk => ("WPA2PSK", if cipher == WifiCipher::Tkip { "TKIP" } else { "AES" }),
+        WifiAuth::WpaPsk => ("WPAPSK", if cipher == WifiCipher::Tkip { "TKIP" } else { "AES" }),
+        WifiAuth::Wpa3Sae => ("WPA3SAE", "AES"),
+        _ => return Err("此网络加密方式暂不支持"),
+    };
+    let ssid_x = xml_escape_text(ssid);
+    let key_x = xml_escape_text(password);
+    Ok(format!(
+        concat!(
+            "<?xml version=\"1.0\"?>\n",
+            "<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\n",
+            "<name>{ssid}</name>\n",
+            "<SSIDConfig><SSID><name>{ssid}</name></SSID></SSIDConfig>\n",
+            "<connectionType>ESS</connectionType>\n",
+            "<connectionMode>auto</connectionMode>\n",
+            "<MSM><security><authEncryption>\n",
+            "<authentication>{auth}</authentication>\n",
+            "<encryption>{enc}</encryption>\n",
+            "<useOneX>false</useOneX>\n",
+            "</authEncryption><sharedKey>\n",
+            "<keyType>passPhrase</keyType>\n",
+            "<protected>false</protected>\n",
+            "<keyMaterial>{key}</keyMaterial>\n",
+            "</sharedKey></security></MSM>\n",
+            "</WLANProfile>\n"
+        ),
+        ssid = ssid_x,
+        auth = authentication,
+        enc = encryption,
+        key = key_x,
+    ))
+}
+
+/// 纯逻辑：把 WLAN 失败原因码归并成固定文案（不含 SSID、不含系统原始错误）。
+pub fn wifi_failure_message(reason: u32) -> &'static str {
+    match reason {
+        WLAN_REASON_CODE_SUCCESS => "连接失败，请重试",
+        WLAN_REASON_CODE_MSMSEC_AUTH_START_TIMEOUT
+        | WLAN_REASON_CODE_MSMSEC_AUTH_SUCCESS_TIMEOUT
+        | WLAN_REASON_CODE_MSMSEC_KEY_START_TIMEOUT
+        | WLAN_REASON_CODE_MSMSEC_KEY_SUCCESS_TIMEOUT
+        | WLAN_REASON_CODE_MSMSEC_M2_MISSING_IE
+        | WLAN_REASON_CODE_MSMSEC_M2_MISSING_KEY_DATA
+        | WLAN_REASON_CODE_MSMSEC_M3_MISSING_IE
+        | WLAN_REASON_CODE_MSMSEC_M3_MISSING_KEY_DATA
+        | WLAN_REASON_CODE_MSMSEC_M3_TOO_MANY_RSNIE
+        | WLAN_REASON_CODE_MSMSEC_G1_MISSING_GRP_KEY
+        | WLAN_REASON_CODE_MSMSEC_G1_MISSING_KEY_DATA
+        | WLAN_REASON_CODE_MSMSEC_PSK_MISMATCH_SUSPECTED
+        | WLAN_REASON_CODE_KEY_MISMATCH => "密码错误，请重试",
+        WLAN_REASON_CODE_MSMSEC_PROFILE_PSK_LENGTH
+        | WLAN_REASON_CODE_MSMSEC_PROFILE_KEY_LENGTH
+        | WLAN_REASON_CODE_MSMSEC_PROFILE_KEYMATERIAL_CHAR
+        | WLAN_REASON_CODE_MSMSEC_PROFILE_PASSPHRASE_CHAR => "密码格式不正确，请重试",
+        WLAN_REASON_CODE_MSMSEC_CAPABILITY_PROFILE_AUTH
+        | WLAN_REASON_CODE_MSMSEC_CAPABILITY_PROFILE_CIPHER
+        | WLAN_REASON_CODE_MSMSEC_PROFILE_UNSUPPORTED_AUTH
+        | WLAN_REASON_CODE_MSMSEC_PROFILE_UNSUPPORTED_CIPHER
+        | WLAN_REASON_CODE_UNSUPPORTED_SECURITY_SET
+        | WLAN_REASON_CODE_UNSUPPORTED_SECURITY_SET_BY_OS => "此网络加密方式暂不支持",
+        WLAN_REASON_CODE_ASSOCIATION_TIMEOUT
+        | WLAN_REASON_CODE_SECURITY_TIMEOUT
+        | WLAN_REASON_CODE_DISCONNECT_TIMEOUT => "连接超时，请重试",
+        WLAN_REASON_CODE_NETWORK_NOT_AVAILABLE | WLAN_REASON_CODE_NO_VISIBLE_AP => {
+            "网络不可用，请重试"
+        }
+        _ => "连接失败，请重试",
+    }
+}
+
 /// 音频子状态（快照的一部分）。
 #[derive(Debug, Clone, Default)]
 pub struct AudioState {
@@ -129,6 +402,8 @@ pub struct SysSnapshot {
     pub audio: AudioState,
     pub net: NetState,
     pub power: PowerState,
+    /// 无线网络页（WLAN 扫描结果；只在打开网络面板时刷新）
+    pub wifi: WifiState,
     /// 每次有效更新 +1（面板据此感知命令完成/外部变化）
     pub seq: u64,
     /// 最近一条命令的失败提示（固定文案，不带设备名）：「切换失败」/「音量设置失败」等
@@ -236,15 +511,35 @@ pub enum SysCmd {
     RefreshDevices,
     /// 立刻重采网络+电量（面板打开/手动刷新时用；常规 30s 轮询也在 worker 里）
     RefreshNetPower,
+    /// 扫描并重读可用 Wi-Fi 列表（网络面板打开时发）
+    RefreshWifi,
+    /// 连接指定 Wi-Fi（已有配置走 profile；开放网络走 discovery_unsecure）
+    ConnectWifi {
+        ssid: String,
+        profile: Option<String>,
+        secured: bool,
+    },
+    /// 用「SSID + 密码」为没有保存配置的个人认证网络新建配置并发起连接。
+    /// 密码只走命令通道到 worker，不进快照、不落盘、不写日志。
+    ConnectWifiWithPassword {
+        ssid: String,
+        password: String,
+        auth: WifiAuth,
+        cipher: WifiCipher,
+    },
+    /// 断开当前 Wi-Fi（保留系统里已保存的配置）。
+    DisconnectWifi,
     Shutdown,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum CbMsg {
     /// 音量/静音被外部改动（任务栏/媒体键）：回调已带新值，worker 直接入快照
     Volume { volume: f32, muted: bool },
     /// 默认设备变了 / 设备增删 / 状态变化 / 名字属性变了：去抖后重读
     DevicesDirty,
+    /// WLAN ACM 通知：只转发连接完成 / 尝试失败两种，带原因码和 SSID 供 worker 对账。
+    WifiResult { code: u32, reason: u32, ssid: String },
 }
 
 /// 绘制侧句柄：发命令 + 读快照。`Drop` 时尽力停 worker（正常退出走 [`SysHandle::shutdown`]）。
@@ -303,6 +598,37 @@ impl SysHandle {
 
     pub fn refresh_net_power(&self) {
         self.send(SysCmd::RefreshNetPower);
+    }
+
+    pub fn refresh_wifi(&self) {
+        self.send(SysCmd::RefreshWifi);
+    }
+
+    pub fn connect_wifi(&self, ssid: &str, profile: Option<&str>, secured: bool) {
+        self.send(SysCmd::ConnectWifi {
+            ssid: ssid.to_string(),
+            profile: profile.map(str::to_string),
+            secured,
+        });
+    }
+
+    pub fn connect_wifi_with_password(
+        &self,
+        ssid: &str,
+        password: &str,
+        auth: WifiAuth,
+        cipher: WifiCipher,
+    ) {
+        self.send(SysCmd::ConnectWifiWithPassword {
+            ssid: ssid.to_string(),
+            password: password.to_string(),
+            auth,
+            cipher,
+        });
+    }
+
+    pub fn disconnect_wifi(&self) {
+        self.send(SysCmd::DisconnectWifi);
     }
 
     /// 停 worker（注销回调→drop→CoUninitialize 在 worker 内按 E0 顺序做）并 join。
@@ -726,6 +1052,438 @@ fn sample_net() -> NetState {
     NetState::Unknown
 }
 
+/// 去重 + 排序（纯逻辑）：同名 SSID 合并为一行（取最高信号，连接/配置/加密状态取或），
+/// 已连接排最前，其余按信号从强到弱，再按名称稳定排序。
+pub fn normalize_wifi_networks(raw: Vec<WifiNetwork>) -> Vec<WifiNetwork> {
+    let mut out: Vec<WifiNetwork> = Vec::new();
+    for n in raw {
+        if n.ssid.is_empty() {
+            continue;
+        }
+        if let Some(e) = out.iter_mut().find(|e| e.ssid == n.ssid) {
+            e.signal = e.signal.max(n.signal);
+            if !e.secured && n.secured {
+                e.auth = n.auth;
+                e.cipher = n.cipher;
+            } else if e.auth == WifiAuth::Unsupported && n.auth != WifiAuth::Unsupported {
+                e.auth = n.auth;
+                e.cipher = n.cipher;
+            }
+            e.secured |= n.secured;
+            e.connected |= n.connected;
+            e.has_profile |= n.has_profile;
+            if e.profile.is_none() {
+                e.profile = n.profile;
+            }
+        } else {
+            out.push(n);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.signal.cmp(&a.signal))
+            .then_with(|| a.ssid.to_lowercase().cmp(&b.ssid.to_lowercase()))
+            .then_with(|| a.ssid.cmp(&b.ssid))
+    });
+    out
+}
+
+/// 从 WLAN 接口列表选一个用来扫网/连接的接口：优先已连接的，否则第一个。
+/// 调用方保证 `list_ptr` 是 `WlanEnumInterfaces` 返回的有效列表。
+unsafe fn pick_wlan_interface(list_ptr: *const WLAN_INTERFACE_INFO_LIST) -> Option<GUID> {
+    if list_ptr.is_null() {
+        return None;
+    }
+    let n = (*list_ptr).dwNumberOfItems;
+    let mut first: Option<GUID> = None;
+    for i in 0..n {
+        let info = &*(*list_ptr).InterfaceInfo.as_ptr().add(i as usize);
+        if first.is_none() {
+            first = Some(info.InterfaceGuid);
+        }
+        if info.isState == wlan_interface_state_connected {
+            return Some(info.InterfaceGuid);
+        }
+    }
+    first
+}
+
+/// 读一次可用 Wi-Fi 列表。`scan` = 先发 WlanScan 触发新扫描（结果异步返回，调用方随后追采）。
+/// 失败只给固定文案，不带任何 SSID / 错误码细节。
+fn sample_wifi(scan: bool) -> WifiState {
+    let mut st = WifiState::default();
+    unsafe {
+        let mut negotiated: u32 = 0;
+        let mut handle = windows::Win32::Foundation::HANDLE(std::ptr::null_mut());
+        if WlanOpenHandle(2, None, &mut negotiated, &mut handle) != 0 {
+            st.loaded = true;
+            st.sample_error = Some("WLAN 服务不可用".into());
+            return st;
+        }
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        let rc = WlanEnumInterfaces(handle, None, &mut list_ptr);
+        if rc != 0 || list_ptr.is_null() {
+            st.loaded = true;
+            st.sample_error = Some("无法读取 Wi-Fi 列表".into());
+            let _ = WlanCloseHandle(handle, None);
+            return st;
+        }
+        let Some(guid) = pick_wlan_interface(list_ptr) else {
+            // 没有 WLAN 接口：不是错误，是这台机器没有无线网卡
+            st.loaded = true;
+            WlanFreeMemory(list_ptr as *const c_void);
+            let _ = WlanCloseHandle(handle, None);
+            return st;
+        };
+        st.supported = true;
+        if scan {
+            // 扫描失败（位置权限/服务忙）不算整页失败：下面仍读系统缓存的可用列表
+            let _ = WlanScan(handle, &guid, None, None, None);
+        }
+        let mut avail_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+        let rc = WlanGetAvailableNetworkList(handle, &guid, 0, None, &mut avail_ptr);
+        if rc != 0 || avail_ptr.is_null() {
+            st.loaded = true;
+            st.sample_error = Some("无法读取 Wi-Fi 列表".into());
+        } else {
+            let cnt = (*avail_ptr).dwNumberOfItems;
+            let items = (*avail_ptr).Network.as_ptr();
+            let mut raw = Vec::new();
+            for i in 0..cnt {
+                let item = &*items.add(i as usize);
+                let len = (item.dot11Ssid.uSSIDLength as usize).min(32);
+                if len == 0 {
+                    continue;
+                }
+                let ssid = String::from_utf8_lossy(&item.dot11Ssid.ucSSID[..len]).into_owned();
+                if ssid.trim().is_empty() {
+                    continue;
+                }
+                let connected = item.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0;
+                let connectable = item.bNetworkConnectable.0 != 0;
+                if !connectable && !connected {
+                    continue;
+                }
+                let has_profile = item.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE != 0;
+                let profile = if has_profile {
+                    let name = wide_str(item.strProfileName.as_ptr());
+                    if name.is_empty() { None } else { Some(name) }
+                } else {
+                    None
+                };
+                let secured = item.bSecurityEnabled.0 != 0;
+                raw.push(WifiNetwork {
+                    ssid,
+                    signal: item.wlanSignalQuality.min(100) as u8,
+                    secured,
+                    connected,
+                    has_profile,
+                    profile,
+                    auth: classify_wifi_auth(item.dot11DefaultAuthAlgorithm.0, secured),
+                    cipher: classify_wifi_cipher(item.dot11DefaultCipherAlgorithm.0),
+                });
+            }
+            WlanFreeMemory(avail_ptr as *const c_void);
+            st.networks = normalize_wifi_networks(raw);
+            st.loaded = true;
+        }
+        WlanFreeMemory(list_ptr as *const c_void);
+        let _ = WlanCloseHandle(handle, None);
+    }
+    st
+}
+
+/// 发起 Wi-Fi 连接（同步只取 WlanConnect 的返回码；真正关联结果由后续追采的快照体现）。
+fn connect_wlan(ssid: &str, profile: Option<&str>, secured: bool) -> std::result::Result<(), &'static str> {
+    let kind = wifi_connect_kind(profile.is_some(), secured);
+    if kind == WifiConnectKind::NeedPassword {
+        return Err("该 Wi-Fi 需要密码");
+    }
+    if ssid.is_empty() || ssid.len() > 32 {
+        return Err("连接失败");
+    }
+    unsafe {
+        let mut negotiated: u32 = 0;
+        let mut handle = windows::Win32::Foundation::HANDLE(std::ptr::null_mut());
+        if WlanOpenHandle(2, None, &mut negotiated, &mut handle) != 0 {
+            return Err("连接失败");
+        }
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        let rc = WlanEnumInterfaces(handle, None, &mut list_ptr);
+        if rc != 0 || list_ptr.is_null() {
+            let _ = WlanCloseHandle(handle, None);
+            return Err("连接失败");
+        }
+        let Some(guid) = pick_wlan_interface(list_ptr) else {
+            WlanFreeMemory(list_ptr as *const c_void);
+            let _ = WlanCloseHandle(handle, None);
+            return Err("未检测到无线网卡");
+        };
+        WlanFreeMemory(list_ptr as *const c_void);
+
+        let mut raw_ssid = DOT11_SSID { uSSIDLength: 0, ucSSID: [0u8; 32] };
+        let bytes = ssid.as_bytes();
+        raw_ssid.uSSIDLength = bytes.len() as u32;
+        raw_ssid.ucSSID[..bytes.len()].copy_from_slice(bytes);
+        let profile_wide: Vec<u16> = profile
+            .unwrap_or("")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let (mode, str_profile, p_ssid, bss_type) = match kind {
+            WifiConnectKind::SavedProfile => (
+                wlan_connection_mode_profile,
+                PCWSTR(profile_wide.as_ptr()),
+                std::ptr::null_mut(),
+                dot11_BSS_type_any,
+            ),
+            _ => (
+                wlan_connection_mode_discovery_unsecure,
+                PCWSTR::null(),
+                &mut raw_ssid as *mut DOT11_SSID,
+                dot11_BSS_type_infrastructure,
+            ),
+        };
+        let params = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: mode,
+            strProfile: str_profile,
+            pDot11Ssid: p_ssid,
+            pDesiredBssidList: std::ptr::null_mut(),
+            dot11BssType: bss_type,
+            dwFlags: 0,
+        };
+        let rc = WlanConnect(handle, &guid, &params, None);
+        let _ = WlanCloseHandle(handle, None);
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err("连接失败")
+        }
+    }
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 打开 WLAN 客户端并选出要操作的接口（优先已连接的，否则第一个）。
+unsafe fn open_wifi_client(
+) -> std::result::Result<(windows::Win32::Foundation::HANDLE, GUID), &'static str> {
+    let mut negotiated: u32 = 0;
+    let mut handle = windows::Win32::Foundation::HANDLE(std::ptr::null_mut());
+    if WlanOpenHandle(2, None, &mut negotiated, &mut handle) != 0 {
+        return Err("WLAN 服务不可用");
+    }
+    let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+    let rc = WlanEnumInterfaces(handle, None, &mut list_ptr);
+    if rc != 0 || list_ptr.is_null() {
+        let _ = WlanCloseHandle(handle, None);
+        return Err("无法读取 Wi-Fi 列表");
+    }
+    let picked = pick_wlan_interface(list_ptr);
+    WlanFreeMemory(list_ptr as *const c_void);
+    match picked {
+        Some(guid) => Ok((handle, guid)),
+        None => {
+            let _ = WlanCloseHandle(handle, None);
+            Err("未检测到无线网卡")
+        }
+    }
+}
+
+/// 用「SSID + 密码」给没有保存配置的个人认证网络新建配置并立即连接。
+/// 若 WlanSetProfile 成功但 WlanConnect 立刻失败，回滚刚建的配置；异步认证失败由
+/// worker 收到 ACM 通知后回滚（见 [`delete_wifi_profile`]）。
+fn connect_wlan_with_password(
+    ssid: &str,
+    password: &str,
+    auth: WifiAuth,
+    cipher: WifiCipher,
+) -> std::result::Result<(), &'static str> {
+    let xml = build_wifi_profile_xml(ssid, password, auth, cipher)?;
+    unsafe {
+        let (handle, guid) = open_wifi_client().map_err(|_| "连接失败")?;
+        let xml_w = wide_z(&xml);
+        let profile_w = wide_z(ssid);
+        let mut reason: u32 = 0;
+        let rc = WlanSetProfile(
+            handle,
+            &guid,
+            WLAN_PROFILE_USER,
+            PCWSTR(xml_w.as_ptr()),
+            PCWSTR::null(),
+            true,
+            None,
+            &mut reason,
+        );
+        if rc != 0 {
+            let _ = WlanCloseHandle(handle, None);
+            return Err(match wifi_failure_message(reason) {
+                "密码错误，请重试" | "密码格式不正确，请重试" => "密码格式不正确，请重试",
+                "此网络加密方式暂不支持" => "此网络加密方式暂不支持",
+                _ => "连接失败，请重试",
+            });
+        }
+        let params = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: wlan_connection_mode_profile,
+            strProfile: PCWSTR(profile_w.as_ptr()),
+            pDot11Ssid: std::ptr::null_mut(),
+            pDesiredBssidList: std::ptr::null_mut(),
+            dot11BssType: dot11_BSS_type_any,
+            dwFlags: 0,
+        };
+        let rc = WlanConnect(handle, &guid, &params, None);
+        if rc != 0 {
+            let _ = WlanDeleteProfile(handle, &guid, PCWSTR(profile_w.as_ptr()), None);
+            let _ = WlanCloseHandle(handle, None);
+            return Err("连接失败，请重试");
+        }
+        let _ = WlanCloseHandle(handle, None);
+    }
+    Ok(())
+}
+
+/// 删除本面板刚建出来的 profile（认证失败 / 超时回滚用，不动用户原有配置）。
+fn delete_wifi_profile(profile: &str) -> bool {
+    if profile.is_empty() {
+        return false;
+    }
+    unsafe {
+        let Ok((handle, guid)) = open_wifi_client() else {
+            return false;
+        };
+        let name_w = wide_z(profile);
+        let rc = WlanDeleteProfile(handle, &guid, PCWSTR(name_w.as_ptr()), None);
+        let _ = WlanCloseHandle(handle, None);
+        rc == 0
+    }
+}
+
+/// 断开当前 Wi-Fi（保存的配置保留，之后仍可点行重连）。
+fn disconnect_wlan() -> std::result::Result<(), &'static str> {
+    unsafe {
+        let (handle, guid) = open_wifi_client()?;
+        let rc = WlanDisconnect(handle, &guid, None);
+        let _ = WlanCloseHandle(handle, None);
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err("断开失败，请重试")
+        }
+    }
+}
+
+/// WLAN ACM 通知回调的上下文：只带一个发送端，回调里只做拷贝 + 发送，不做任何阻塞。
+struct WlanNotifyCtx {
+    tx: mpsc::Sender<CbMsg>,
+}
+
+unsafe extern "system" fn wlan_notify_cb(data: *mut L2_NOTIFICATION_DATA, ctx: *mut c_void) {
+    if data.is_null() || ctx.is_null() {
+        return;
+    }
+    let d = &*data;
+    let code = d.NotificationCode;
+    let complete = wlan_notification_acm_connection_complete.0 as u32;
+    let failed = wlan_notification_acm_connection_attempt_fail.0 as u32;
+    if code != complete && code != failed {
+        return;
+    }
+    let mut reason: u32 = 0;
+    let mut ssid = String::new();
+    if !d.pData.is_null()
+        && d.dwDataSize as usize >= std::mem::size_of::<WLAN_CONNECTION_NOTIFICATION_DATA>()
+    {
+        let n = &*(d.pData as *const WLAN_CONNECTION_NOTIFICATION_DATA);
+        reason = n.wlanReasonCode;
+        let len = (n.dot11Ssid.uSSIDLength as usize).min(32);
+        ssid = String::from_utf8_lossy(&n.dot11Ssid.ucSSID[..len]).into_owned();
+    }
+    let tx = &(*ctx.cast::<WlanNotifyCtx>()).tx;
+    let _ = tx.send(CbMsg::WifiResult { code, reason, ssid });
+}
+
+/// 常驻 WLAN 通知订阅（只订 ACM：连接完成 / 尝试失败），worker 退出时注销并关句柄。
+struct WlanNotify {
+    handle: windows::Win32::Foundation::HANDLE,
+    ctx: *mut WlanNotifyCtx,
+}
+
+impl WlanNotify {
+    fn start(tx: mpsc::Sender<CbMsg>) -> Option<Self> {
+        unsafe {
+            let mut negotiated: u32 = 0;
+            let mut handle = windows::Win32::Foundation::HANDLE(std::ptr::null_mut());
+            if WlanOpenHandle(2, None, &mut negotiated, &mut handle) != 0 {
+                return None;
+            }
+            let ctx = Box::into_raw(Box::new(WlanNotifyCtx { tx }));
+            let rc = WlanRegisterNotification(
+                handle,
+                WLAN_NOTIFICATION_SOURCE_ACM,
+                true,
+                Some(wlan_notify_cb),
+                Some(ctx as *const c_void),
+                None,
+                None,
+            );
+            if rc != 0 {
+                drop(Box::from_raw(ctx));
+                let _ = WlanCloseHandle(handle, None);
+                return None;
+            }
+            Some(Self { handle, ctx })
+        }
+    }
+
+    fn stop(self) {
+        unsafe {
+            let _ = WlanRegisterNotification(
+                self.handle,
+                WLAN_NOTIFICATION_SOURCE_NONE,
+                true,
+                None,
+                None,
+                None,
+                None,
+            );
+            let _ = WlanCloseHandle(self.handle, None);
+            drop(Box::from_raw(self.ctx));
+        }
+    }
+}
+
+/// worker 里正在等待结果的一次 Wi-Fi 连接尝试。
+struct WifiAttempt {
+    target: String,
+    /// 密码直连时本面板新建的 profile 名；失败/超时要删掉，避免留下坏配置
+    created_profile: Option<String>,
+    started: Instant,
+}
+
+/// 连接失败/成功/超时后的落定追采：关联失败后 Windows 往往还会自动重连回原网络，
+/// 多追几拍让列表的 connected 标记与顶部连接方式尽快跟上，不留旧状态。
+fn wifi_settle_followups(t: Instant) -> (Vec<Instant>, Vec<Instant>) {
+    let net = vec![
+        t + Duration::from_millis(300),
+        t + Duration::from_millis(800),
+        t + Duration::from_millis(1800),
+        t + Duration::from_millis(3200),
+        t + Duration::from_millis(5000),
+        t + Duration::from_millis(7500),
+    ];
+    let wifi = vec![
+        t + Duration::from_millis(500),
+        t + Duration::from_millis(1200),
+        t + Duration::from_millis(2500),
+        t + Duration::from_millis(4200),
+        t + Duration::from_millis(6500),
+        t + Duration::from_millis(9000),
+    ];
+    (net, wifi)
+}
+
 // ------------------------------------------------------------------ worker
 
 fn endpoints_of(
@@ -896,6 +1654,17 @@ impl Worker {
                 s.power = smooth_power(s.power, p);
             }
             s.net = net;
+        });
+    }
+
+    /// 重读 Wi-Fi 列表（只动列表相关字段；`action_error` 由命令发送时维护）。
+    fn refresh_wifi(&self, snap: &Arc<Mutex<SysSnapshot>>, scan: bool) {
+        let wifi = sample_wifi(scan);
+        self.snap_update(snap, |s| {
+            s.wifi.supported = wifi.supported;
+            s.wifi.loaded = wifi.loaded;
+            s.wifi.networks = wifi.networks;
+            s.wifi.sample_error = wifi.sample_error;
         });
     }
 
@@ -1080,9 +1849,15 @@ fn worker_main(
     w.refresh_defaults(&snap, &cb_tx);
     w.refresh_net_power(&snap);
 
+    // WLAN ACM 通知订阅（连接完成 / 尝试失败）；没有无线服务时订阅失败也不影响主链路。
+    let mut wlan_notify = WlanNotify::start(cb_tx.clone());
     let mut last_net_power = Instant::now();
     let mut last_vol_poll = Instant::now();
     let mut dirty_since: Option<Instant> = None;
+    // 打开 Wi-Fi 页 / 发起连接后的追采时刻（WlanScan 与关联都是异步的，靠后续几次重读落定）
+    let mut wifi_followups: Vec<Instant> = Vec::new();
+    let mut net_followups: Vec<Instant> = Vec::new();
+    let mut wifi_attempt: Option<WifiAttempt> = None;
 
     loop {
         let mut shutdown = false;
@@ -1102,6 +1877,96 @@ fn worker_main(
                 w.refresh_net_power(&snap);
                 last_net_power = Instant::now();
             }
+            Ok(SysCmd::RefreshWifi) => {
+                w.snap_update(&snap, |s| s.wifi.action_error = None);
+                w.refresh_wifi(&snap, true);
+                let t = Instant::now();
+                wifi_followups = vec![
+                    t + Duration::from_millis(800),
+                    t + Duration::from_millis(1800),
+                    t + Duration::from_millis(3400),
+                    t + Duration::from_millis(5200),
+                ];
+            }
+            Ok(SysCmd::ConnectWifi { ssid, profile, secured }) => {
+                let res = connect_wlan(&ssid, profile.as_deref(), secured);
+                w.snap_update(&snap, |s| {
+                    s.wifi.action_error = res.as_ref().err().map(|e| e.to_string());
+                });
+                if res.is_ok() {
+                    let t = Instant::now();
+                    wifi_attempt = Some(WifiAttempt {
+                        target: ssid.clone(),
+                        created_profile: None,
+                        started: t,
+                    });
+                    // 关联 + DHCP 通常 1–4s：多追几次，让面板尽快看到新的连接类型/SSID
+                    net_followups = vec![
+                        t + Duration::from_millis(350),
+                        t + Duration::from_millis(1000),
+                        t + Duration::from_millis(2200),
+                        t + Duration::from_millis(4500),
+                    ];
+                    wifi_followups = vec![
+                        t + Duration::from_millis(900),
+                        t + Duration::from_millis(2200),
+                        t + Duration::from_millis(4200),
+                    ];
+                } else {
+                    wifi_attempt = None;
+                }
+            }
+            Ok(SysCmd::ConnectWifiWithPassword { ssid, password, auth, cipher }) => {
+                let res = connect_wlan_with_password(&ssid, &password, auth, cipher);
+                // 密码只在这里用完即丢：不写日志、不进快照、不回传 UI 错误文案
+                drop(password);
+                w.snap_update(&snap, |s| {
+                    s.wifi.action_error = res.as_ref().err().map(|e| e.to_string());
+                });
+                if res.is_ok() {
+                    let t = Instant::now();
+                    wifi_attempt = Some(WifiAttempt {
+                        target: ssid.clone(),
+                        created_profile: Some(ssid.clone()),
+                        started: t,
+                    });
+                    net_followups = vec![
+                        t + Duration::from_millis(350),
+                        t + Duration::from_millis(1000),
+                        t + Duration::from_millis(2200),
+                        t + Duration::from_millis(4500),
+                    ];
+                    wifi_followups = vec![
+                        t + Duration::from_millis(900),
+                        t + Duration::from_millis(2200),
+                        t + Duration::from_millis(4200),
+                    ];
+                } else {
+                    wifi_attempt = None;
+                }
+            }
+            Ok(SysCmd::DisconnectWifi) => {
+                let res = disconnect_wlan();
+                wifi_attempt = None;
+                let ok = res.is_ok();
+                w.snap_update(&snap, |s| {
+                    s.wifi.action_error = res.as_ref().err().map(|e| e.to_string());
+                });
+                if ok {
+                    let t = Instant::now();
+                    net_followups = vec![
+                        t + Duration::from_millis(200),
+                        t + Duration::from_millis(650),
+                        t + Duration::from_millis(1400),
+                        t + Duration::from_millis(2600),
+                    ];
+                    wifi_followups = vec![
+                        t + Duration::from_millis(500),
+                        t + Duration::from_millis(1400),
+                        t + Duration::from_millis(2800),
+                    ];
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => shutdown = true,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -1120,6 +1985,45 @@ fn worker_main(
                 CbMsg::DevicesDirty => {
                     if dirty_since.is_none() {
                         dirty_since = Some(Instant::now());
+                    }
+                }
+                CbMsg::WifiResult { code, reason, ssid } => {
+                    let complete = wlan_notification_acm_connection_complete.0 as u32;
+                    let failed = wlan_notification_acm_connection_attempt_fail.0 as u32;
+                    let success = code == complete && reason == WLAN_REASON_CODE_SUCCESS;
+                    if success {
+                        // 成功通知可能来自本面板发起的连接，也可能是尝试失败后 Windows 自动重连回原网络；
+                        // 两种情况都要清掉旧错误并追采列表/连接方式，避免列表的 connected 标记停在旧状态。
+                        if wifi_attempt
+                            .as_ref()
+                            .is_some_and(|a| a.target == ssid || ssid.is_empty())
+                        {
+                            wifi_attempt = None;
+                        }
+                        w.snap_update(&snap, |s| s.wifi.action_error = None);
+                        let (nf, wf) = wifi_settle_followups(Instant::now());
+                        net_followups = nf;
+                        wifi_followups = wf;
+                    } else if code == failed || code == complete {
+                        let ours = wifi_attempt
+                            .as_ref()
+                            .is_some_and(|a| a.target == ssid || ssid.is_empty());
+                        if !ours {
+                            continue;
+                        }
+                        let attempt = wifi_attempt.take();
+                        let created = attempt.and_then(|a| a.created_profile);
+                        // 先落错误让面板立刻收掉「连接中…」，再回滚本次新建的坏配置并重读列表
+                        w.snap_update(&snap, |s| {
+                            s.wifi.action_error = Some(wifi_failure_message(reason).into());
+                        });
+                        if let Some(prof) = created {
+                            let _ = delete_wifi_profile(&prof);
+                            w.refresh_wifi(&snap, false);
+                        }
+                        let (nf, wf) = wifi_settle_followups(Instant::now());
+                        net_followups = nf;
+                        wifi_followups = wf;
                     }
                 }
             }
@@ -1152,11 +2056,43 @@ fn worker_main(
             last_net_power = Instant::now();
             w.refresh_net_power(&snap);
         }
+        // 网络面板打开后的 Wi-Fi 追采 / 连接后的网络态追采
+        let due_now = Instant::now();
+        while wifi_followups.first().is_some_and(|t| *t <= due_now) {
+            wifi_followups.remove(0);
+            w.refresh_wifi(&snap, false);
+        }
+        if net_followups.iter().any(|t| *t <= due_now) {
+            net_followups.retain(|t| *t > due_now);
+            w.refresh_net_power(&snap);
+            last_net_power = Instant::now();
+        }
+        // 没等到 ACM 通知（或通知订阅不可用）时兜底：超时清掉状态，并回滚本次新建的配置
+        if wifi_attempt
+            .as_ref()
+            .is_some_and(|a| a.started.elapsed() > Duration::from_secs(WIFI_CONNECT_TIMEOUT_SECS))
+        {
+            if let Some(attempt) = wifi_attempt.take() {
+                w.snap_update(&snap, |s| {
+                    s.wifi.action_error = Some("连接超时，请重试".into());
+                });
+                if let Some(prof) = attempt.created_profile {
+                    let _ = delete_wifi_profile(&prof);
+                    w.refresh_wifi(&snap, false);
+                }
+                let (nf, wf) = wifi_settle_followups(Instant::now());
+                net_followups = nf;
+                wifi_followups = wf;
+            }
+        }
         if shutdown {
             break;
         }
     }
 
+    if let Some(n) = wlan_notify.take() {
+        n.stop();
+    }
     w.shutdown();
     if com_ok {
         unsafe { CoUninitialize() };
@@ -1270,6 +2206,115 @@ mod tests {
         assert!(is_virtual_adapter("Microsoft Wi-Fi Direct Virtual Adapter", "Wi-Fi Direct"));
         assert!(!is_virtual_adapter("Intel(R) Wi-Fi 6E AX211 160MHz", "WLAN"));
         assert!(!is_virtual_adapter("Realtek PCIe GbE Family Controller", "以太网"));
+    }
+
+    #[test]
+    fn wifi_list_dedup_and_order() {
+        let n = |ssid: &str, signal: u8, secured: bool, connected: bool, has_profile: bool| WifiNetwork {
+            ssid: ssid.into(),
+            signal,
+            secured,
+            connected,
+            has_profile,
+            profile: if has_profile { Some(format!("profile-{ssid}")) } else { None },
+            auth: if secured { WifiAuth::Wpa2Psk } else { WifiAuth::Open },
+            cipher: if secured { WifiCipher::Aes } else { WifiCipher::None },
+        };
+        let out = normalize_wifi_networks(vec![
+            n("Cafe", 40, false, false, false),
+            n("Home", 30, true, false, true),
+            n("Home", 82, true, true, true),
+            n("", 99, false, false, false),
+            n("Office", 65, true, false, true),
+            n("Cafe", 55, true, false, false),
+        ]);
+        let names: Vec<&str> = out.iter().map(|w| w.ssid.as_str()).collect();
+        assert_eq!(names, vec!["Home", "Office", "Cafe"], "已连接最前，其余按信号降序");
+        let home = &out[0];
+        assert!(home.connected && home.has_profile && home.secured);
+        assert_eq!(home.profile.as_deref(), Some("profile-Home"));
+        assert_eq!(home.signal, 82, "同名取最强信号");
+        let cafe = &out[2];
+        assert_eq!(cafe.signal, 55);
+        assert!(cafe.secured, "同名合并时安全标记取或，避免把加密网络显示成开放");
+        assert!(out.iter().all(|w| !w.ssid.is_empty()), "空 SSID 不列出");
+    }
+
+    #[test]
+    fn wifi_connect_kind_by_profile_and_security() {
+        assert_eq!(wifi_connect_kind(true, true), WifiConnectKind::SavedProfile);
+        assert_eq!(wifi_connect_kind(true, false), WifiConnectKind::SavedProfile);
+        assert_eq!(wifi_connect_kind(false, false), WifiConnectKind::OpenDiscovery);
+        assert_eq!(wifi_connect_kind(false, true), WifiConnectKind::NeedPassword);
+    }
+
+    #[test]
+    fn wifi_auth_and_cipher_are_classified_for_profile_generation() {
+        assert_eq!(classify_wifi_auth(DOT11_AUTH_ALGO_80211_OPEN.0, false), WifiAuth::Open);
+        assert_eq!(classify_wifi_auth(DOT11_AUTH_ALGO_80211_OPEN.0, true), WifiAuth::Unsupported);
+        assert_eq!(classify_wifi_auth(DOT11_AUTH_ALGO_WPA_PSK.0, true), WifiAuth::WpaPsk);
+        assert_eq!(classify_wifi_auth(DOT11_AUTH_ALGO_RSNA_PSK.0, true), WifiAuth::Wpa2Psk);
+        assert_eq!(classify_wifi_auth(DOT11_AUTH_ALGO_WPA3_SAE.0, true), WifiAuth::Wpa3Sae);
+        assert_eq!(classify_wifi_auth(6, true), WifiAuth::Unsupported, "WPA2-Enterprise 不能只靠密码");
+        assert_eq!(classify_wifi_auth(3, true), WifiAuth::Unsupported, "WPA-Enterprise 不冒充个人热点");
+        assert_eq!(classify_wifi_cipher(DOT11_CIPHER_ALGO_NONE.0), WifiCipher::None);
+        assert_eq!(classify_wifi_cipher(DOT11_CIPHER_ALGO_TKIP.0), WifiCipher::Tkip);
+        assert_eq!(classify_wifi_cipher(DOT11_CIPHER_ALGO_CCMP.0), WifiCipher::Aes);
+        assert_eq!(classify_wifi_cipher(DOT11_CIPHER_ALGO_GCMP_256.0), WifiCipher::Aes);
+        assert_eq!(classify_wifi_cipher(999), WifiCipher::Other);
+        assert!(wifi_password_supported(WifiAuth::Wpa2Psk));
+        assert!(wifi_password_supported(WifiAuth::Wpa3Sae));
+        assert!(!wifi_password_supported(WifiAuth::Unsupported));
+        assert!(!wifi_password_supported(WifiAuth::Open));
+    }
+
+    #[test]
+    fn wifi_password_validation_rules() {
+        assert_eq!(validate_wifi_password("1234567", WifiAuth::Wpa2Psk), Err("密码至少 8 位"));
+        assert_eq!(validate_wifi_password("12345678", WifiAuth::Wpa2Psk), Ok(()));
+        assert_eq!(validate_wifi_password(&"a".repeat(63), WifiAuth::Wpa2Psk), Ok(()));
+        assert_eq!(validate_wifi_password(&"z".repeat(64), WifiAuth::Wpa2Psk), Err("密码最多 63 位"));
+        assert_eq!(validate_wifi_password(&"0123456789abcdef".repeat(4), WifiAuth::Wpa2Psk), Ok(()), "64 位十六进制原始密钥合法");
+        assert_eq!(validate_wifi_password("密码12345678", WifiAuth::Wpa2Psk), Err("仅支持英文、数字和符号"));
+        assert_eq!(validate_wifi_password("abc\ndefgh", WifiAuth::Wpa2Psk), Err("仅支持英文、数字和符号"));
+        assert_eq!(validate_wifi_password("12345678", WifiAuth::Unsupported), Err("此网络加密方式暂不支持"));
+        assert_eq!(validate_wifi_password("with space 123", WifiAuth::Wpa2Psk), Ok(()), "密码短语可以含空格");
+        assert_eq!(validate_wifi_password("a&b<c>\"d'567", WifiAuth::Wpa3Sae), Ok(()));
+    }
+
+    #[test]
+    fn wifi_profile_xml_picks_schema_auth_and_escapes_text() {
+        let xml = build_wifi_profile_xml("Home&5G", "a&b<c>d\"e'f", WifiAuth::Wpa2Psk, WifiCipher::Aes).unwrap();
+        assert!(xml.contains("<authentication>WPA2PSK</authentication>"));
+        assert!(xml.contains("<encryption>AES</encryption>"));
+        assert!(xml.contains("<name>Home&amp;5G</name>"), "SSID 必须 XML 转义：{xml}");
+        assert!(xml.contains("<keyMaterial>a&amp;b&lt;c&gt;d&quot;e&apos;f</keyMaterial>"));
+        assert!(xml.contains("<SSID><name>Home&amp;5G</name></SSID>"));
+        assert!(!xml.contains("Home&5G"), "原文不能直接漏进 XML");
+        let wpa3 = build_wifi_profile_xml("Home", "password1", WifiAuth::Wpa3Sae, WifiCipher::Aes).unwrap();
+        assert!(wpa3.contains("<authentication>WPA3SAE</authentication>"));
+        assert!(wpa3.contains("<encryption>AES</encryption>"));
+        let wpa_tkip = build_wifi_profile_xml("Old", "password1", WifiAuth::WpaPsk, WifiCipher::Tkip).unwrap();
+        assert!(wpa_tkip.contains("<authentication>WPAPSK</authentication>"));
+        assert!(wpa_tkip.contains("<encryption>TKIP</encryption>"));
+        let wpa2_tkip = build_wifi_profile_xml("Old2", "password1", WifiAuth::Wpa2Psk, WifiCipher::Tkip).unwrap();
+        assert!(wpa2_tkip.contains("<authentication>WPA2PSK</authentication>"));
+        assert!(wpa2_tkip.contains("<encryption>TKIP</encryption>"));
+        assert!(build_wifi_profile_xml("Ent", "password1", WifiAuth::Unsupported, WifiCipher::Aes).is_err());
+        assert!(build_wifi_profile_xml("Home", "short", WifiAuth::Wpa2Psk, WifiCipher::Aes).is_err());
+    }
+
+    #[test]
+    fn wifi_failure_reasons_are_friendly_fixed_text() {
+        assert_eq!(wifi_failure_message(WLAN_REASON_CODE_MSMSEC_AUTH_START_TIMEOUT), "密码错误，请重试");
+        assert_eq!(wifi_failure_message(WLAN_REASON_CODE_MSMSEC_PSK_MISMATCH_SUSPECTED), "密码错误，请重试");
+        assert_eq!(wifi_failure_message(WLAN_REASON_CODE_KEY_MISMATCH), "密码错误，请重试");
+        assert_eq!(wifi_failure_message(WLAN_REASON_CODE_ASSOCIATION_TIMEOUT), "连接超时，请重试");
+        assert_eq!(wifi_failure_message(WLAN_REASON_CODE_NO_VISIBLE_AP), "网络不可用，请重试");
+        assert_eq!(wifi_failure_message(WLAN_REASON_CODE_MSMSEC_PROFILE_UNSUPPORTED_AUTH), "此网络加密方式暂不支持");
+        assert_eq!(wifi_failure_message(WLAN_REASON_CODE_MSMSEC_AUTH_SUCCESS_TIMEOUT), "密码错误，请重试");
+        assert_eq!(wifi_failure_message(0), "连接失败，请重试");
+        assert_eq!(wifi_failure_message(123456789), "连接失败，请重试");
     }
 
     /// 真机冒烟（默认不跑）：`cargo test -p minicard-core sysstatus_real -- --ignored --nocapture`

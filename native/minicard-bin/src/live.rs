@@ -24,7 +24,8 @@ use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, ReleaseCapture, SetCapture, SetFocus, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU,
+    keybd_event, GetKeyState, ReleaseCapture, SetCapture, SetFocus, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -223,6 +224,18 @@ enum UiEvent {
     /// 音频面板 Esc / 失焦（收起并归还焦点）
     AudioEsc,
     AudioFocusLost,
+    /// 网络 / 电量面板（共用一扇窗，同一套窗口消息走 Aux* 分支）
+    AuxDown { x: f32, y: f32 },
+    AuxMove { x: f32, y: f32 },
+    AuxUp,
+    AuxWheel { delta: i32 },
+    AuxEsc,
+    AuxFocusLost,
+    /// 网络页密码输入：WM_CHAR 可打印字符 / 退格 / 回车 / Ctrl+V
+    AuxChar(u32),
+    AuxBackspace,
+    AuxEnter,
+    AuxPaste,
     /// 显示器增删 / DPI 变化（WM_DISPLAYCHANGE / WM_DPICHANGED）：0.1.3 保底重采样
     DisplayChanged,
     /// 关机/退出：把内存态同步落盘（参数只进日志，说明是谁要求的）
@@ -534,6 +547,33 @@ struct DockWin {
     bubble_a: f32,
     flash: Option<Flash>,
     flash_ms: f32,
+}
+
+/// 与 `Dock::items` 的 reorder 同一口径：把 `from` 处的元素挪到最终下标 `to`。
+///
+/// Dock 的若干逐条状态（图标位图、运行点、角标…）都按同一下标与 `cfg.dock.items`
+/// 绑定；`cfg` 里挪了一条，这些数组就必须跟着挪，否则下一帧会用新名字去配旧图标。
+fn move_vec_item<T>(v: &mut Vec<T>, from: usize, to: usize) -> bool {
+    if from >= v.len() {
+        return false;
+    }
+    let item = v.remove(from);
+    let at = to.min(v.len());
+    v.insert(at, item);
+    true
+}
+
+/// 按 `move_vec_item(from → to)` 的同一置换，算出旧下标 `i` 的新下标。
+fn index_after_move(i: usize, from: usize, to: usize) -> usize {
+    if i == from {
+        to
+    } else if from < to {
+        if i > from && i <= to { i - 1 } else { i }
+    } else if from > to {
+        if i >= to && i < from { i + 1 } else { i }
+    } else {
+        i
+    }
 }
 
 /// 点击反馈气泡（「启动中… / 已启动 / 已切到前台 …」）。
@@ -2189,7 +2229,8 @@ impl AudioPanel {
         // 打开前的焦点窗口（收起时归还）：当前前台就是面板自己时别覆盖（重复 show 会把
         // prev_fg 记成面板自己，收起时把焦点还给已隐藏的窗 = 焦点丢失）
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
-        if fg != APANEL_HWND.load(Ordering::Relaxed) {
+        // 焦点若还在任一弹层自己身上（刚收起/切页的过渡拍），不要把「上一个前台」记成弹层
+        if fg != APANEL_HWND.load(Ordering::Relaxed) && fg != AUX_HWND.load(Ordering::Relaxed) {
             self.prev_fg = fg;
         }
         self.rebuild(x, y, w_px, h_px, cfg, blur);
@@ -2379,16 +2420,30 @@ impl AudioPanel {
         }
         self.anim = None;
         if opening {
-            // 展开到位：变换的精确复位与 σ 回配置值已由上面同步块处理（u=1 时 fog=1）
-            self.fog_k = 1.0;
+            // 展开到位：σ 精确回配置值。到点判定是 p≥0.999，可能比 440ms 早一帧；
+            // 上面这一拍算出的 fog 还差最后一点（200Hz 到点时 fog≈0.9915），
+            // 不能只把缓存写成 1.0 就当作已经写入合成器。
+            if (self.last_sigma - blur).abs() > 0.0 {
+                if let Some(g) = self.gfx.as_ref() {
+                    g.set_backdrop_sigma(blur);
+                }
+                self.last_sigma = blur;
+            }
         } else {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
-            // 藏窗后变换回恒等，下一段开合从干净状态起（新开还会重建整窗，这里是兜底）
-            self.sync_ap_pop(1.0, 1.0);
-            self.fog_k = 1.0;
         }
+        self.fog_k = 1.0;
+        // 开、收到点都必须无条件把合成器变换精确归一回恒等（Scale=1/CenterPoint=0/Opacity=1）。
+        //
+        // 到点判定是 p≥0.999：200Hz 实测机到点那一拍 p≈0.99925、scale≈0.99985，
+        // `panel_pop_target` 的 1e-6 吸附接不住；而最后一拍与上一拍差 <0.002 又被
+        // `panel_pop_should_apply` 的中间帧容差跳过——不复位的话 `pop_last` 会停在
+        // 约 0.9985×，合成器此后一直对 1× 栅格的交换链（文字）做双线性重采样，
+        // 小字号发虚，和通知面板修订六补上的「残余 Scale」是同一个病。
+        // `sync_ap_pop(1,1)` 在缓存已是精确恒等时是空操作，可以每段到点都调。
+        self.sync_ap_pop(1.0, 1.0);
         minicard_shell::mlog!(
             "音频面板：{}完成",
             if opening { "展开" } else { "收起" }
@@ -2679,6 +2734,1056 @@ impl AudioPanel {
 
 /// 查一次「有没有新通知」：只在总开关打开时读服务；启动时先记下当前最新 id（旧通知不弹）。
 /// 返回 true = 这一次真的弹出/更新了一条到达提醒（Dock 据此让铃铛摆一下）。
+// ─────────────────────────────────────────────────────────────────────────────
+// 网络 / 电量页面：与音频面板同源的独立弹层窗口（布局/绘制在 netpanel / powerpanel）。
+// 两页共用一扇常驻隐藏窗（同一时刻只会开一页）：点 Dock 网络格或电量格打开对应页，
+// 与音频面板/通知面板三方互斥；Esc、失焦、再点本格或点 Dock 其它位置收起并归还焦点。
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuxKind {
+    Network,
+    Battery,
+}
+
+impl AuxKind {
+    fn code(self) -> u8 {
+        match self {
+            AuxKind::Network => 1,
+            AuxKind::Battery => 2,
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            AuxKind::Network => minicard_cards::netpanel::PANEL_W,
+            AuxKind::Battery => minicard_cards::powerpanel::PANEL_W,
+        }
+    }
+}
+
+enum AuxLayout {
+    Net(minicard_cards::netpanel::Layout),
+    Power,
+}
+
+impl AuxLayout {
+    fn height(&self) -> f32 {
+        match self {
+            AuxLayout::Net(l) => l.h,
+            AuxLayout::Power => minicard_cards::powerpanel::PANEL_H,
+        }
+    }
+}
+
+static AUX_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 当前打开的是哪一页：0 无 / 1 网络 / 2 电量（wndproc 只需知道是不是自己这扇窗）。
+static AUX_OPEN_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// 网络页滚动条拖动中（捕获中）：wndproc 据此把 MOVE 转发成 AuxMove。
+static AUX_CAPTURED: AtomicBool = AtomicBool::new(false);
+
+#[allow(clippy::too_many_arguments)]
+fn aux_create(
+    cls: PCWSTR,
+    hinst: windows::Win32::Foundation::HMODULE,
+    cfg: &Config,
+    blur: f32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    dpi_sys: f32,
+) -> Result<(HWND, Gfx, f32)> {
+    // 与音频面板完全相同的窗样式：临时前台弹层、置顶、NOREDIRECTIONBITMAP。
+    let ex = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST;
+    let title: Vec<u16> = "MiniCardLive · DockStatusPanel"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex,
+            cls,
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            x,
+            y,
+            w.max(1),
+            h.max(1),
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )?
+    };
+    let dpi = {
+        let d = unsafe { GetDpiForWindow(hwnd) };
+        if d == 0 { dpi_sys as u32 } else { d }
+    } as f32;
+    let mut gfx = Gfx::new_scaled_mode(
+        hwnd,
+        (w as f32 * 1.0).round() as u32,
+        (h as f32 * 1.0).round() as u32,
+        dpi,
+        minicard_cards::netpanel::RADIUS,
+        ss_factor(),
+        glass_backdrop_mode(cfg.settings.theme),
+    )?;
+    gfx.text_dx = 0.0;
+    gfx.set_backdrop_sigma(blur);
+    Ok((hwnd, gfx, dpi))
+}
+
+struct AuxPanel {
+    kind: AuxKind,
+    hwnd: HWND,
+    gfx: Option<Gfx>,
+    cls: PCWSTR,
+    hinst: windows::Win32::Foundation::HMODULE,
+    dpi: f32,
+    /// 当前窗高（逻辑 px；宽由 kind 决定）
+    h: f32,
+    x_px: i32,
+    y_px: i32,
+    open: bool,
+    prev_fg: isize,
+    /// 网络列表滚动：显示值/目标/拖动基点（与音频面板同一套趋近与跟手公式）
+    scroll: f32,
+    scroll_target: f32,
+    sb_drag: Option<(f32, f32)>,
+    last_tick: Instant,
+    hover: minicard_cards::netpanel::Hover,
+    /// 正在连接的目标 Wi-Fi：(SSID, 发起时快照序号, 发起时刻)。成功/失败/超时后清掉
+    pending_wifi: Option<(String, u64, Instant)>,
+    /// 已发「断开」，等快照落定：(SSID, 发起时刻)
+    pending_disconnect: Option<(String, Instant)>,
+    /// 密码视图输入态（Some = 正在输入密码；明文只在内存，收起/提交即释放）
+    password: Option<minicard_cards::netpanel::PasswordEdit>,
+    /// 密码视图对应的目标网络（连接方式/认证算法从快照拷贝，提交时一起发给 worker）
+    password_target: Option<minicard_core::sysstatus::WifiNetwork>,
+    /// 已发「刷新扫描」，短暂显示「刷新中…」
+    refresh_sent: Option<Instant>,
+    /// 密码输入光标闪烁状态
+    caret_on: bool,
+    caret_at: Instant,
+    last_seq: u64,
+    layout: AuxLayout,
+    snap: Option<minicard_core::sysstatus::SysSnapshot>,
+    anim: Option<PanelAnim>,
+    pop_last: (f32, f32),
+    anchor: (f32, f32),
+    fog_k: f32,
+    last_sigma: f32,
+    relayout_deferred: bool,
+    paint_pending: bool,
+    timing: DisplayTiming,
+}
+
+impl AuxPanel {
+    fn spawn(
+        cls: PCWSTR,
+        hinst: windows::Win32::Foundation::HMODULE,
+        cfg: &Config,
+        blur: f32,
+        dpi_sys: f32,
+    ) -> Result<Self> {
+        use minicard_cards::netpanel;
+        let lay0 = AuxLayout::Net(netpanel::Layout::compute(
+            &minicard_core::sysstatus::WifiState::default(),
+            0.0,
+            false,
+        ));
+        let h0 = lay0.height();
+        let s0 = dpi_sys / 96.0;
+        let pw = (netpanel::PANEL_W * s0).round() as i32;
+        let ph = (h0 * s0).round() as i32;
+        let (hwnd, gfx, dpi) = aux_create(cls, hinst, cfg, blur, 0, 0, pw, ph, dpi_sys)?;
+        AUX_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        Ok(Self {
+            kind: AuxKind::Network,
+            hwnd,
+            gfx: Some(gfx),
+            cls,
+            hinst,
+            dpi,
+            h: h0,
+            x_px: 0,
+            y_px: 0,
+            open: false,
+            prev_fg: 0,
+            scroll: 0.0,
+            scroll_target: 0.0,
+            sb_drag: None,
+            last_tick: Instant::now(),
+            hover: netpanel::Hover::None,
+            pending_wifi: None,
+            pending_disconnect: None,
+            password: None,
+            password_target: None,
+            refresh_sent: None,
+            caret_on: true,
+            caret_at: Instant::now(),
+            last_seq: 0,
+            layout: lay0,
+            snap: None,
+            anim: None,
+            pop_last: (1.0, 1.0),
+            anchor: (netpanel::PANEL_W - 6.0, h0),
+            fog_k: 1.0,
+            last_sigma: blur,
+            relayout_deferred: false,
+            paint_pending: false,
+            timing: crate::display::detect(hwnd),
+        })
+    }
+
+    fn scale(&self) -> f32 {
+        self.dpi / 96.0
+    }
+
+    fn compute_layout(&self, kind: AuxKind, snap: &minicard_core::sysstatus::SysSnapshot) -> AuxLayout {
+        match kind {
+            AuxKind::Network => {
+                AuxLayout::Net(minicard_cards::netpanel::Layout::compute(
+                    &snap.wifi,
+                    self.scroll,
+                    self.password.is_some(),
+                ))
+            }
+            AuxKind::Battery => AuxLayout::Power,
+        }
+    }
+
+    /// 整窗新建到指定 rect（与 AudioPanel::rebuild 同一防御口径：新窗出生即最终位置）。
+    fn rebuild(&mut self, x: i32, y: i32, w_px: i32, h_px: i32, cfg: &Config, blur: f32) -> bool {
+        let Ok((hwnd, gfx, dpi)) = aux_create(self.cls, self.hinst, cfg, blur, x, y, w_px, h_px, self.dpi)
+        else {
+            minicard_shell::mlog!("状态面板：重建窗口失败，保留旧窗");
+            return false;
+        };
+        if let Some(old) = &self.gfx {
+            old.detach();
+        }
+        self.gfx = None;
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+        self.hwnd = hwnd;
+        self.gfx = Some(gfx);
+        self.dpi = dpi;
+        self.x_px = x;
+        self.y_px = y;
+        self.last_sigma = blur;
+        self.fog_k = 1.0;
+        self.pop_last = (1.0, 1.0);
+        self.paint_pending = true;
+        self.timing = crate::display::detect(self.hwnd);
+        self.sb_drag = None;
+        self.hover = minicard_cards::netpanel::Hover::None;
+        self.relayout_deferred = false;
+        AUX_CAPTURED.store(false, Ordering::Relaxed);
+        AUX_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        true
+    }
+
+    /// 按新快照重算布局；高度变了就整窗新建并保持底边不动（页面底贴 Dock 上方）。
+    fn relayout(&mut self, snap: &minicard_core::sysstatus::SysSnapshot, blur: f32, cfg: &Config) {
+        let lay = self.compute_layout(self.kind, snap);
+        let new_h = lay.height();
+        // 开合动画中不换窗（会打断缩放/透明度）；落定后由 tick 补做
+        if self.open && self.anim.is_some() && (new_h - self.h).abs() >= 0.5 {
+            self.relayout_deferred = true;
+            return;
+        }
+        if let AuxLayout::Net(l) = &lay {
+            // 密码视图没有列表：保留进入前的滚动量，取消后原样回到列表位置
+            if l.form.is_none() {
+                self.scroll = l.scroll;
+                self.scroll_target = self.scroll_target.clamp(0.0, l.scroll_max);
+            }
+        }
+        self.layout = lay;
+        if (new_h - self.h).abs() < 0.5 || !self.open {
+            self.h = new_h;
+            self.relayout_deferred = false;
+            return;
+        }
+        self.relayout_deferred = false;
+        let s = self.scale();
+        let w_px = (self.kind.width() * s).round() as i32;
+        let h_px = (new_h * s).round() as i32;
+        let old_bottom = self.y_px + (self.h * s).round() as i32;
+        let new_y = old_bottom - h_px;
+        self.h = new_h;
+        self.anchor.1 = new_h;
+        if self.rebuild(self.x_px, new_y, w_px, h_px, cfg, blur) {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            activate_audio_panel(self.hwnd);
+            apply_z(self.hwnd, minicard_core::config::ZOrder::Top);
+        }
+    }
+
+    /// 打开指定页：锚在对应状态格上方，弹出动画/玻璃起雾与音频面板同一条曲线。
+    fn show(
+        &mut self,
+        kind: AuxKind,
+        anchor_cx_px: i32,
+        bar_top_px: i32,
+        work: (i32, i32, i32, i32),
+        cfg: &Config,
+        blur: f32,
+    ) {
+        sys_init();
+        self.kind = kind;
+        // 打开即取新鲜数据：网络页发 Wi-Fi 扫描 + 立刻重采网络/电量；电量页立刻重采一次电量
+        let before_seq = sys_snapshot().map(|s| s.seq).unwrap_or(0);
+        let _ = sys_with(|h| {
+            h.refresh_net_power();
+            if kind == AuxKind::Network {
+                h.refresh_wifi();
+            }
+        });
+        let wait_until = Instant::now() + Duration::from_millis(140);
+        let snap = loop {
+            let s = sys_snapshot().unwrap_or_default();
+            let ready = match kind {
+                AuxKind::Network => s.wifi.loaded && (s.seq != before_seq || Instant::now() >= wait_until),
+                AuxKind::Battery => s.seq != before_seq,
+            };
+            if ready || Instant::now() >= wait_until {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        self.snap = Some(snap.clone());
+        self.last_seq = snap.seq;
+        self.scroll = 0.0;
+        self.scroll_target = 0.0;
+        self.sb_drag = None;
+        self.pending_wifi = None;
+        self.pending_disconnect = None;
+        self.password = None;
+        self.password_target = None;
+        self.refresh_sent = None;
+        self.caret_on = true;
+        self.caret_at = Instant::now();
+        self.hover = minicard_cards::netpanel::Hover::None;
+        let lay = self.compute_layout(kind, &snap);
+        self.h = lay.height();
+        self.layout = lay;
+        let s = self.dpi / 96.0;
+        let w_px = (kind.width() * s).round() as i32;
+        let h_px = (self.h * s).round() as i32;
+        let gap_px = (minicard_cards::dock::PANEL_GAP * s).round() as i32;
+        let x = (anchor_cx_px - w_px / 2).clamp(work.0, (work.2 - w_px).max(work.0));
+        let y = (bar_top_px - gap_px - h_px).max(work.1);
+        let anchor_x = ((anchor_cx_px - x) as f32 / s).clamp(6.0, kind.width() - 6.0);
+        self.anchor = (anchor_x, self.h);
+        let now = Instant::now();
+        let was_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let (cur, alpha_from) = if !was_visible {
+            (0.0, PANEL_OPEN_ALPHA0)
+        } else {
+            match self.anim.as_ref() {
+                Some(a) => (panel_anim_progress(a, now), panel_alpha_now(a, now)),
+                None => (1.0, 1.0),
+            }
+        };
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        if fg != AUX_HWND.load(Ordering::Relaxed) && fg != APANEL_HWND.load(Ordering::Relaxed) {
+            self.prev_fg = fg;
+        }
+        self.rebuild(x, y, w_px, h_px, cfg, blur);
+        if cur < 0.999 {
+            self.anim = Some(PanelAnim {
+                t0: now,
+                from: cur,
+                to: 1.0,
+                secs: panel_secs(cur, 1.0),
+                alpha_from,
+                anchored: false,
+            });
+            self.sync_aux_pop(panel_scale(cur), alpha_from);
+            if !was_visible {
+                if let Some(g) = self.gfx.as_ref() {
+                    g.set_backdrop_sigma(0.0);
+                }
+                self.last_sigma = 0.0;
+                self.fog_k = 0.0;
+            }
+        } else {
+            self.anim = None;
+        }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+        }
+        activate_audio_panel(self.hwnd);
+        apply_z(self.hwnd, minicard_core::config::ZOrder::Top);
+        self.open = true;
+        self.relayout_deferred = false;
+        self.paint_pending = true;
+        AUX_OPEN_KIND.store(kind.code(), Ordering::Relaxed);
+        AUX_CAPTURED.store(false, Ordering::Relaxed);
+        minicard_shell::mlog!(
+            "状态面板：打开{}",
+            if kind == AuxKind::Network { "网络页" } else { "电量页" }
+        );
+    }
+
+    fn hide(&mut self) {
+        self.close(true);
+    }
+
+    fn hide_on_focus_lost(&mut self) {
+        self.close(false);
+    }
+
+    fn close(&mut self, restore_focus: bool) {
+        if !self.open {
+            return;
+        }
+        let now = Instant::now();
+        let (cur, alpha_from) = match self.anim.as_ref() {
+            Some(a) => (panel_anim_progress(a, now), panel_alpha_now(a, now)),
+            None => (1.0, 1.0),
+        };
+        self.open = false;
+        self.sb_drag = None;
+        self.pending_wifi = None;
+        self.pending_disconnect = None;
+        self.password = None;
+        self.password_target = None;
+        self.refresh_sent = None;
+        self.relayout_deferred = false;
+        AUX_OPEN_KIND.store(0, Ordering::Relaxed);
+        AUX_CAPTURED.store(false, Ordering::Relaxed);
+        if restore_focus {
+            unsafe {
+                if self.prev_fg != 0 {
+                    let prev = HWND(self.prev_fg as *mut _);
+                    let alive = IsWindow(Some(prev)).as_bool();
+                    if alive && prev != self.hwnd {
+                        let _ = SetForegroundWindow(prev);
+                    }
+                }
+            }
+        }
+        if cur <= 0.001 {
+            self.anim = None;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        } else {
+            self.anim = Some(PanelAnim {
+                t0: now,
+                from: cur,
+                to: 0.0,
+                secs: panel_secs(cur, 0.0),
+                alpha_from,
+                anchored: false,
+            });
+            self.last_tick = now;
+        }
+        minicard_shell::mlog!(
+            "状态面板：收起{}",
+            if self.kind == AuxKind::Network { "网络页" } else { "电量页" }
+        );
+    }
+
+    fn ui_state(&self) -> minicard_cards::netpanel::Ui {
+        let disconnecting = self.pending_disconnect.as_ref().is_some_and(|(ssid, _)| {
+            self.snap.as_ref().is_some_and(|s| {
+                let net_hit = matches!(
+                    &s.net,
+                    minicard_core::sysstatus::NetState::Wifi { ssid: Some(cur) } if cur == ssid
+                );
+                net_hit || s.wifi.networks.iter().any(|n| n.connected && &n.ssid == ssid)
+            })
+        });
+        minicard_cards::netpanel::Ui {
+            hover: self.hover,
+            pending_ssid: self.pending_wifi.as_ref().map(|(s, _, _)| s.clone()),
+            disconnecting,
+            editing: self.password.clone(),
+            caret_on: self.caret_on,
+            refresh_busy: self
+                .refresh_sent
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(1500)),
+        }
+    }
+
+    fn paint(&self, te: &TextEngine, pal: &Palette) {
+        let Some(g) = &self.gfx else { return };
+        let Some(snap) = &self.snap else { return };
+        match (self.kind, &self.layout) {
+            (AuxKind::Network, AuxLayout::Net(lay)) => {
+                let ui = self.ui_state();
+                let _ = minicard_cards::netpanel::paint(g, te, pal, &snap.net, &snap.wifi, lay, &ui);
+            }
+            (AuxKind::Battery, _) => {
+                let _ = minicard_cards::powerpanel::paint(g, te, pal, &snap.power);
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_aux_pop(&mut self, scale: f32, alpha: f32) {
+        let target = panel_pop_target(scale, alpha);
+        if !panel_pop_should_apply(self.pop_last, target) {
+            return;
+        }
+        let Some(g) = self.gfx.as_ref() else { return };
+        if target == (1.0, 1.0) {
+            g.reset_pop_transform();
+        } else {
+            g.set_pop_transform(self.anchor, target.0, target.1);
+        }
+        self.pop_last = target;
+    }
+
+    /// 开合动画推进（与修复后的 AudioPanel::anim_step 同一口径：到点精确复位 σ 与变换）。
+    fn anim_step(&mut self, now: Instant, blur: f32) {
+        let stepped = {
+            let Some(a) = self.anim.as_mut() else { return };
+            if !a.anchored {
+                a.t0 = now
+                    .checked_sub(Duration::from_secs_f32(PANEL_PREROLL_S))
+                    .unwrap_or(now);
+                a.anchored = true;
+            }
+            let opening = a.to >= 0.5;
+            let u = (now.duration_since(a.t0).as_secs_f32() / a.secs.max(1e-4)).clamp(0.0, 1.0);
+            let p = panel_anim_progress(a, now);
+            let fog = panel_fog_k(if opening { u } else { 1.0 - u });
+            let done = if opening { p >= 0.999 } else { p <= 0.001 };
+            (opening, done, fog, panel_pop_at(a, now))
+        };
+        let (opening, done, fog, (scale, alpha)) = stepped;
+        if (self.fog_k - fog).abs() > 0.002 {
+            if let Some(g) = self.gfx.as_ref() {
+                g.set_backdrop_sigma(blur * fog);
+            }
+            self.fog_k = fog;
+            self.last_sigma = blur * fog;
+        }
+        self.sync_aux_pop(scale, alpha);
+        if !done {
+            return;
+        }
+        self.anim = None;
+        if opening {
+            if (self.last_sigma - blur).abs() > 0.0 {
+                if let Some(g) = self.gfx.as_ref() {
+                    g.set_backdrop_sigma(blur);
+                }
+                self.last_sigma = blur;
+            }
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        self.fog_k = 1.0;
+        self.sync_aux_pop(1.0, 1.0);
+        minicard_shell::mlog!(
+            "状态面板：{}完成{}",
+            if opening { "展开" } else { "收起" },
+            if self.kind == AuxKind::Network { "（网络页）" } else { "（电量页）" }
+        );
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.anim.is_some()
+            || (self.open
+                && ((self.scroll - self.scroll_target).abs() > 0.05 || self.password.is_some()))
+    }
+
+    fn frame_step(&self) -> Duration {
+        self.timing.frame_step()
+    }
+
+    fn cursor_logical(&self) -> Option<(f32, f32)> {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return None;
+            }
+            let s = self.scale();
+            Some(((pt.x - self.x_px) as f32 / s, (pt.y - self.y_px) as f32 / s))
+        }
+    }
+
+    /// 每循环一拍调用：快照变/hover 变才重绘；拖动滚动条与滚动趋近按显示帧走。
+    fn tick(&mut self, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) -> bool {
+        use minicard_cards::audiopanel as ap;
+        use minicard_cards::netpanel;
+        use minicard_core::sysstatus::NetState;
+        if !self.open && self.anim.is_none() {
+            self.last_tick = Instant::now();
+            return false;
+        }
+        let now = Instant::now();
+        let mut dirty = false;
+        let dt = self.last_tick.elapsed().as_secs_f32();
+        self.last_tick = now;
+        if self.open {
+            let snap = sys_snapshot().unwrap_or_default();
+            if snap.seq != self.last_seq {
+                self.last_seq = snap.seq;
+                if let Some((target, _, sent_at)) = self.pending_wifi.clone() {
+                    let connected = match &snap.net {
+                        NetState::Wifi { ssid: Some(cur) } => cur == &target,
+                        _ => false,
+                    } || snap.wifi.networks.iter().any(|n| n.connected && n.ssid == target);
+                    let failed = snap.wifi.action_error.is_some();
+                    if connected
+                        || failed
+                        || sent_at.elapsed()
+                            > Duration::from_secs(
+                                minicard_core::sysstatus::WIFI_CONNECT_TIMEOUT_SECS + 1,
+                            )
+                    {
+                        self.pending_wifi = None;
+                    }
+                }
+                if let Some((target, sent_at)) = self.pending_disconnect.clone() {
+                    let still = match &snap.net {
+                        NetState::Wifi { ssid: Some(cur) } => cur == &target,
+                        _ => false,
+                    } || snap.wifi.networks.iter().any(|n| n.connected && n.ssid == target);
+                    let failed = snap.wifi.action_error.is_some();
+                    if !still || failed || sent_at.elapsed() > Duration::from_secs(6) {
+                        self.pending_disconnect = None;
+                    }
+                }
+                self.snap = Some(snap.clone());
+                self.relayout(&snap, blur, cfg);
+                dirty = true;
+            } else if self
+                .pending_wifi
+                .as_ref()
+                    .is_some_and(|(_, _, t)| {
+                        t.elapsed()
+                            > Duration::from_secs(
+                                minicard_core::sysstatus::WIFI_CONNECT_TIMEOUT_SECS + 1,
+                            )
+                    })
+            {
+                self.pending_wifi = None;
+                dirty = true;
+            }
+            if self
+                .pending_disconnect
+                .as_ref()
+                .is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(6))
+            {
+                self.pending_disconnect = None;
+                dirty = true;
+            }
+            if self.kind == AuxKind::Network {
+                // 「刷新中…」只做短暂状态提示，到点恢复可点
+                if self
+                    .refresh_sent
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+                {
+                    self.refresh_sent = None;
+                    dirty = true;
+                }
+                // 密码输入光标闪烁（只在密码视图走帧节拍）
+                if self.password.is_some()
+                    && now.duration_since(self.caret_at) >= Duration::from_millis(530)
+                {
+                    self.caret_at = now;
+                    self.caret_on = !self.caret_on;
+                    dirty = true;
+                }
+                let scroll_max = match &self.layout {
+                    AuxLayout::Net(l) => l.scroll_max,
+                    _ => 0.0,
+                };
+                self.scroll_target = self.scroll_target.clamp(0.0, scroll_max);
+                // 密码视图没有列表：保留列表滚动量，不做趋近/重算
+                if self.password.is_none()
+                    && self.sb_drag.is_none()
+                    && (self.scroll - self.scroll_target).abs() > 0.05
+                {
+                    let next = ap::scroll_approach(self.scroll, self.scroll_target, dt);
+                    if (next - self.scroll).abs() > 0.01 {
+                        self.scroll = next;
+                        if let Some(snap) = self.snap.clone() {
+                            let lay = netpanel::Layout::compute(&snap.wifi, self.scroll, false);
+                            self.scroll = lay.scroll;
+                            self.layout = AuxLayout::Net(lay);
+                            dirty = true;
+                        }
+                    }
+                } else if self.password.is_none() && self.sb_drag.is_none() {
+                    if (self.scroll - self.scroll_target).abs() > 0.0 {
+                        self.scroll = self.scroll_target;
+                        if let Some(snap) = self.snap.clone() {
+                            let lay = netpanel::Layout::compute(&snap.wifi, self.scroll, false);
+                            self.scroll = lay.scroll;
+                            self.layout = AuxLayout::Net(lay);
+                        }
+                    }
+                }
+                if self.sb_drag.is_some() {
+                    if self.hover != netpanel::Hover::Scrollbar {
+                        self.hover = netpanel::Hover::Scrollbar;
+                        dirty = true;
+                    }
+                } else if let Some((x, y)) = self.cursor_logical() {
+                    let ui = self.ui_state();
+                    let h = match (&self.layout, self.snap.as_ref()) {
+                        (AuxLayout::Net(lay), Some(snap)) => lay.hover_at(x, y, &snap.wifi, &ui),
+                        _ => netpanel::Hover::None,
+                    };
+                    if h != self.hover {
+                        self.hover = h;
+                        dirty = true;
+                    }
+                }
+            }
+            if self.paint_pending {
+                dirty = true;
+            }
+        }
+        if self.anim.is_some() {
+            self.anim_step(now, blur);
+        } else if self.open && (self.last_sigma - blur).abs() > 0.002 {
+            self.last_sigma = blur;
+            self.fog_k = 1.0;
+            if let Some(g) = &self.gfx {
+                g.set_backdrop_sigma(blur);
+            }
+        }
+        if self.open && self.anim.is_none() && self.relayout_deferred {
+            if let Some(snap) = self.snap.clone() {
+                self.relayout(&snap, blur, cfg);
+                dirty = true;
+            }
+        }
+        if dirty && self.open {
+            self.paint(te, pal);
+            self.paint_pending = false;
+        }
+        dirty && self.open
+    }
+
+    fn on_down(&mut self, x: f32, y: f32, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) {
+        use minicard_cards::netpanel;
+        use minicard_core::sysstatus::WifiConnectKind;
+        if self.kind != AuxKind::Network {
+            return;
+        }
+        let Some(snap) = self.snap.clone() else { return };
+        let editing = self.password.is_some();
+        let (hover, sb_hit) = {
+            let AuxLayout::Net(lay) = &self.layout else { return };
+            let ui = self.ui_state();
+            (
+                lay.hover_at(x, y, &snap.wifi, &ui),
+                lay.scrollbar_at(x, y),
+            )
+        };
+        // ── 密码视图：只认显示/隐藏、取消、连接；点输入框重置光标闪烁 ──
+        if editing {
+            if self.password.is_none() {
+                return;
+            }
+            match hover {
+                netpanel::Hover::PasswordReveal => {
+                    if let Some(e) = self.password.as_mut() {
+                        e.reveal = !e.reveal;
+                    }
+                    self.caret_at = Instant::now();
+                    self.caret_on = true;
+                    self.paint(te, pal);
+                }
+                netpanel::Hover::PasswordCancel => self.cancel_password(te, pal, blur, cfg),
+                netpanel::Hover::PasswordSubmit => self.submit_password(te, pal, blur, cfg),
+                _ => {
+                    self.caret_at = Instant::now();
+                    self.caret_on = true;
+                    self.paint(te, pal);
+                }
+            }
+            return;
+        }
+        // ── 列表视图 ──
+        match hover {
+            // 滚动条优先：拖手柄 / 点轨道翻页（连接中也可滚动看其它网络）
+            netpanel::Hover::Scrollbar => {
+                self.hover = netpanel::Hover::Scrollbar;
+                let Some(hit) = sb_hit else { return };
+                match hit {
+                    netpanel::ScrollbarHit::Thumb => {
+                        self.sb_drag = Some((y, self.scroll));
+                        AUX_CAPTURED.store(true, Ordering::Relaxed);
+                    }
+                    netpanel::ScrollbarHit::PageUp | netpanel::ScrollbarHit::PageDown => {
+                        let (page, smax) = match &self.layout {
+                            AuxLayout::Net(l) => (
+                                (l.rows_view.bottom - l.rows_view.top) * 0.9,
+                                l.scroll_max,
+                            ),
+                            _ => return,
+                        };
+                        let dir = if matches!(hit, netpanel::ScrollbarHit::PageUp) { -1.0 } else { 1.0 };
+                        self.scroll_target = (self.scroll_target + dir * page).clamp(0.0, smax);
+                    }
+                }
+            }
+            netpanel::Hover::Refresh => {
+                if self
+                    .refresh_sent
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))
+                {
+                    self.refresh_sent = Some(Instant::now());
+                    let _ = sys_with(|h| h.refresh_wifi());
+                }
+            }
+            netpanel::Hover::Disconnect => {
+                let Some(n) = snap.wifi.networks.iter().find(|n| n.connected) else { return };
+                if self.pending_wifi.is_none() && self.pending_disconnect.is_none() {
+                    self.pending_disconnect = Some((n.ssid.clone(), Instant::now()));
+                    self.hover = netpanel::Hover::None;
+                    let _ = sys_with(|h| h.disconnect_wifi());
+                }
+            }
+            netpanel::Hover::Row(idx) => {
+                let Some(n) = snap.wifi.networks.get(idx) else { return };
+                let pending = self.pending_wifi.as_ref().map(|(s, _, _)| s.as_str());
+                if !netpanel::row_actionable(n, pending) {
+                    return;
+                }
+                match minicard_core::sysstatus::wifi_connect_kind(n.has_profile, n.secured) {
+                    WifiConnectKind::NeedPassword => {
+                        // 个人认证：进密码视图（企业认证 hover_at 已判不可点）
+                        if minicard_core::sysstatus::wifi_password_supported(n.auth) {
+                            self.open_password(n.clone(), te, pal, blur, cfg);
+                        }
+                    }
+                    _ => {
+                        // 已保存配置的网络用系统返回的 profile 名连接（用户可改名，不一定等于 SSID）；
+                        // 拿不到 profile 名时才退回 SSID；开放无配置网络走发现连接。
+                        let profile = if n.has_profile {
+                            Some(n.profile.as_deref().unwrap_or(n.ssid.as_str()))
+                        } else {
+                            None
+                        };
+                        self.pending_wifi = Some((n.ssid.clone(), self.last_seq, Instant::now()));
+                        self.hover = netpanel::Hover::None;
+                        let _ = sys_with(|h| h.connect_wifi(&n.ssid, profile, n.secured));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 进入密码视图：记下目标网络，整窗按 [`minicard_cards::netpanel::FORM_H`] 重排并起闪烁光标。
+    fn open_password(
+        &mut self,
+        net: minicard_core::sysstatus::WifiNetwork,
+        te: &TextEngine,
+        pal: &Palette,
+        blur: f32,
+        cfg: &Config,
+    ) {
+        let Some(snap) = self.snap.clone() else { return };
+        self.password = Some(minicard_cards::netpanel::PasswordEdit {
+            ssid: net.ssid.clone(),
+            password: String::new(),
+            reveal: false,
+            error: None,
+        });
+        self.password_target = Some(net);
+        self.hover = minicard_cards::netpanel::Hover::None;
+        self.sb_drag = None;
+        self.caret_on = true;
+        self.caret_at = Instant::now();
+        self.relayout(&snap, blur, cfg);
+        self.paint(te, pal);
+    }
+
+    /// 退出密码视图回列表（Esc / 取消）：丢弃已输入内容，恢复进入前的列表滚动位置。
+    fn cancel_password(&mut self, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) {
+        if self.password.take().is_none() {
+            return;
+        }
+        self.password_target = None;
+        self.hover = minicard_cards::netpanel::Hover::None;
+        self.caret_on = true;
+        if let Some(snap) = self.snap.clone() {
+            self.relayout(&snap, blur, cfg);
+        }
+        self.paint(te, pal);
+    }
+
+    /// 提交密码：先在本地校验格式；通过后关闭密码视图、回列表显示「连接中…」并派给 worker。
+    /// 密码明文不写日志、不进快照；失败提示只来自本地校验或 worker 的固定文案。
+    fn submit_password(&mut self, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) {
+        let (Some(edit), Some(target)) = (self.password.as_ref(), self.password_target.as_ref()) else {
+            return;
+        };
+        let password = edit.password.clone();
+        let ssid = target.ssid.clone();
+        let auth = target.auth;
+        let cipher = target.cipher;
+        if let Err(msg) = minicard_core::sysstatus::validate_wifi_password(&password, auth) {
+            if let Some(e) = self.password.as_mut() {
+                e.error = Some(msg.to_string());
+            }
+            self.caret_on = true;
+            self.caret_at = Instant::now();
+            self.paint(te, pal);
+            return;
+        }
+        let Some(snap) = self.snap.clone() else { return };
+        self.password = None;
+        self.password_target = None;
+        self.pending_wifi = Some((ssid.clone(), self.last_seq, Instant::now()));
+        self.hover = minicard_cards::netpanel::Hover::None;
+        self.caret_on = true;
+        let _ = sys_with(|h| h.connect_wifi_with_password(&ssid, &password, auth, cipher));
+        drop(password);
+        self.relayout(&snap, blur, cfg);
+        self.paint(te, pal);
+    }
+
+    /// 密码输入：只收可打印 ASCII；超长/非 ASCII 给固定提示并保留原输入。
+    fn on_char(&mut self, code: u32, te: &TextEngine, pal: &Palette) {
+        if self.password.is_none() || code < 0x20 || code == 0x7f {
+            return;
+        }
+        let Some(ch) = char::from_u32(code) else { return };
+        if let Some(edit) = self.password.as_mut() {
+            if !(ch.is_ascii() && !ch.is_ascii_control()) {
+                edit.error = Some("仅支持英文、数字和符号".into());
+            } else if edit.password.len() >= 64 {
+                edit.error = Some("密码最多 63 位".into());
+            } else {
+                edit.password.push(ch);
+                edit.error = None;
+            }
+        }
+        self.caret_on = true;
+        self.caret_at = Instant::now();
+        self.paint(te, pal);
+    }
+
+    fn on_backspace(&mut self, te: &TextEngine, pal: &Palette) {
+        let Some(edit) = self.password.as_mut() else { return };
+        if edit.password.pop().is_some() {
+            edit.error = None;
+        }
+        self.caret_on = true;
+        self.caret_at = Instant::now();
+        self.paint(te, pal);
+    }
+
+    /// 粘贴：去掉换行等控制符后按字符追加；超长截到 64 位并提示，非 ASCII 不写入。
+    fn on_paste(&mut self, text: &str, te: &TextEngine, pal: &Palette) {
+        let Some(edit) = self.password.as_mut() else { return };
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        if !clean.chars().all(|c| c.is_ascii() && !c.is_ascii_control()) {
+            edit.error = Some("仅支持英文、数字和符号".into());
+        } else {
+            let mut overflow = false;
+            for ch in clean.chars() {
+                if edit.password.len() >= 64 {
+                    overflow = true;
+                    break;
+                }
+                edit.password.push(ch);
+            }
+            edit.error = if overflow { Some("密码最多 63 位".into()) } else { None };
+        }
+        self.caret_on = true;
+        self.caret_at = Instant::now();
+        self.paint(te, pal);
+    }
+
+    fn on_enter(&mut self, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) {
+        if self.password.is_some() {
+            self.submit_password(te, pal, blur, cfg);
+        }
+    }
+
+    fn on_move(&mut self, _x: f32, y: f32) {
+        use minicard_cards::audiopanel as ap;
+        use minicard_cards::netpanel;
+        if self.kind != AuxKind::Network {
+            return;
+        }
+        let Some((y0, scroll0)) = self.sb_drag else { return };
+        let AuxLayout::Net(lay) = &self.layout else { return };
+        let rv = lay.rows_view;
+        let vh = rv.bottom - rv.top;
+        let th_h = lay.scroll_thumb.map(|t| t.bottom - t.top).unwrap_or(vh);
+        let v = ap::scrollbar_drag_scroll(scroll0, y0, y, lay.scroll_max, vh, th_h);
+        self.scroll_target = v;
+        self.scroll = v;
+        if let Some(snap) = self.snap.clone() {
+            let l2 = netpanel::Layout::compute(&snap.wifi, self.scroll, false);
+            self.scroll = l2.scroll;
+            self.scroll_target = l2.scroll;
+            self.layout = AuxLayout::Net(l2);
+        }
+    }
+
+    fn on_up(&mut self) {
+        self.sb_drag = None;
+        AUX_CAPTURED.store(false, Ordering::Relaxed);
+    }
+
+    fn on_wheel(&mut self, delta: i32) {
+        if self.kind != AuxKind::Network || self.password.is_some() {
+            return;
+        }
+        let AuxLayout::Net(lay) = &self.layout else { return };
+        let step = if delta > 0 { -90.0 } else { 90.0 };
+        self.scroll_target = (self.scroll_target + step).clamp(0.0, lay.scroll_max);
+    }
+}
+
+/// 读系统剪贴板的 Unicode 文本（密码框 Ctrl+V 用）。失败/非文本返回 None。
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = (|| {
+            // CF_UNICODETEXT = 13
+            let h = GetClipboardData(13).ok()?;
+            let hglobal = HGLOBAL(h.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_units = GlobalSize(hglobal) / 2;
+            let mut len = 0usize;
+            while len < max_units && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(hglobal);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
 fn poll_ticker(cfg: &Config, now: Instant) -> bool {
     if !notify_enabled() {
         *LAST_NOTIFY_ID.lock().unwrap() = None;
@@ -3529,6 +4634,14 @@ pub fn run(
                 None
             }
         };
+        // 网络 / 电量页面共用一扇常驻隐藏窗（创建失败只是这两格点不开，不影响音频与 Dock）
+        let mut aux_panel: Option<AuxPanel> = match AuxPanel::spawn(cls, hinst, &cfg, blur, dpi_sys) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                minicard_shell::mlog!("状态面板创建失败: {e:?}");
+                None
+            }
+        };
 
         // 帧循环：自节拍 16.667ms（与单窗模式同一套），消息循环与绘制交替
         let _timer = windows::Win32::Media::timeBeginPeriod(1);
@@ -3596,6 +4709,9 @@ pub fn run(
                         // 音频面板锚点随屏变化失效：收起（下次点音频格重新锚定）
                         if let Some(ap) = audio_panel.as_mut() {
                             ap.hide();
+                        }
+                        if let Some(aux) = aux_panel.as_mut() {
+                            aux.hide();
                         }
                     }
                     UiEvent::Click { hwnd, x, y } => {
@@ -3698,6 +4814,95 @@ pub fn run(
                             dw.next_draw = Instant::now();
                         }
                     }
+                    UiEvent::AuxDown { x, y } => {
+                        if let Some(aux) = aux_panel.as_mut() {
+                            if aux.open {
+                                aux.on_down(x, y, &te, &pal, blur, &cfg);
+                                aux.paint(&te, &pal);
+                            }
+                        }
+                    }
+                    UiEvent::AuxMove { x, y } => {
+                        if let Some(aux) = aux_panel.as_mut() {
+                            aux.on_move(x, y);
+                            if aux.sb_drag.is_some() {
+                                aux.paint(&te, &pal);
+                            }
+                        }
+                    }
+                    UiEvent::AuxUp => {
+                        if let Some(aux) = aux_panel.as_mut() {
+                            aux.on_up();
+                        }
+                    }
+                    UiEvent::AuxWheel { delta } => {
+                        if let Some(aux) = aux_panel.as_mut() {
+                            aux.on_wheel(delta);
+                        }
+                    }
+                    UiEvent::AuxEsc => {
+                        let mut closed_panel = true;
+                        if let Some(aux) = aux_panel.as_mut() {
+                            if aux.open && aux.password.is_some() {
+                                // 密码视图里 Esc 先回列表，不收起整页
+                                aux.cancel_password(&te, &pal, blur, &cfg);
+                                closed_panel = false;
+                            } else {
+                                aux.hide();
+                            }
+                        }
+                        if closed_panel {
+                            if let Some(dw) = dock_win.as_mut() {
+                                dw.last_sig = 0;
+                                dw.next_draw = Instant::now();
+                            }
+                        }
+                    }
+                    UiEvent::AuxChar(code) => {
+                        if let Some(aux) = aux_panel.as_mut() {
+                            if aux.open {
+                                aux.on_char(code, &te, &pal);
+                            }
+                        }
+                    }
+                    UiEvent::AuxBackspace => {
+                        if let Some(aux) = aux_panel.as_mut() {
+                            if aux.open {
+                                aux.on_backspace(&te, &pal);
+                            }
+                        }
+                    }
+                    UiEvent::AuxEnter => {
+                        if let Some(aux) = aux_panel.as_mut() {
+                            if aux.open {
+                                aux.on_enter(&te, &pal, blur, &cfg);
+                            }
+                        }
+                    }
+                    UiEvent::AuxPaste => {
+                        if let Some(text) = clipboard_text() {
+                            if let Some(aux) = aux_panel.as_mut() {
+                                if aux.open {
+                                    aux.on_paste(&text, &te, &pal);
+                                }
+                            }
+                        }
+                    }
+                    UiEvent::AuxFocusLost => {
+                        // 与音频面板同一条过期守卫：整窗重建销毁旧窗产生的 KillFocus 不算失焦
+                        let fg = GetForegroundWindow().0 as isize;
+                        let stale = fg != 0 && fg == AUX_HWND.load(Ordering::Relaxed);
+                        let to_dock = fg != 0 && fg == DOCK_HWND.load(Ordering::Relaxed);
+                        if !stale && !to_dock {
+                            if let Some(aux) = aux_panel.as_mut() {
+                                aux.hide_on_focus_lost();
+                            }
+                        }
+                        if let Some(dw) = dock_win.as_mut() {
+                            dw.last_sig = 0;
+                            dw.next_draw = Instant::now();
+                        }
+                    }
                     UiEvent::DockClick { x, y } => {
                         let snap = DOCK_SNAP.lock().unwrap().clone();
                         if let Some((tk, geo)) = snap {
@@ -3711,27 +4916,79 @@ pub fn run(
                                             if let Some(ap) = audio_panel.as_mut() {
                                                 ap.hide();
                                             }
-                                        } else if let (Some(ap), Some(dw)) =
-                                            (audio_panel.as_mut(), dock_win.as_ref())
-                                        {
-                                            // 与通知面板互斥：开音频先收通知
+                                        } else {
+                                            // 与通知面板、网络/电量页互斥：开音频先收其它弹层
+                                            let mut inherit_prev = 0isize;
+                                            if let Some(aux) = aux_panel.as_mut() {
+                                                if aux.open {
+                                                    inherit_prev = aux.prev_fg;
+                                                }
+                                                aux.hide();
+                                            }
                                             panel_hide(&mut wins);
-                                            let s = dw.dpi / 96.0;
-                                            let anchor_cx =
-                                                dw.origin.0 + (geo.audio_cx * s).round() as i32;
-                                            let bar_top =
-                                                dw.origin.1 + (geo.bar.top * s).round() as i32;
-                                            let work = work_area(dw.hwnd)
-                                                .map(|r| (r.0, r.1, r.2, r.3))
-                                                .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
-                                            ap.show(anchor_cx, bar_top, work, &cfg, blur);
+                                            if let (Some(ap), Some(dw)) =
+                                                (audio_panel.as_mut(), dock_win.as_ref())
+                                            {
+                                                let s = dw.dpi / 96.0;
+                                                let anchor_cx =
+                                                    dw.origin.0 + (geo.audio_cx * s).round() as i32;
+                                                let bar_top =
+                                                    dw.origin.1 + (geo.bar.top * s).round() as i32;
+                                                let work = work_area(dw.hwnd)
+                                                    .map(|r| (r.0, r.1, r.2, r.3))
+                                                    .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
+                                                ap.show(anchor_cx, bar_top, work, &cfg, blur);
+                                                // 从另一弹层切过来：沿用它的「上一个前台」，Esc 时归还给真正的应用
+                                                if inherit_prev != 0 {
+                                                    ap.prev_fg = inherit_prev;
+                                                }
+                                            }
                                         }
                                     }
                                     SysCell::Network | SysCell::Battery => {
-                                        // 网络/电量格本身无点击动作（气泡已表达状态）；
-                                        // 点它算「点外」：收起音频面板后吞掉
-                                        if let Some(ap) = audio_panel.as_mut() {
-                                            ap.hide();
+                                        // 网络/电量各自弹出对应页面；再点本格收起，点另一格切页。
+                                        let kind = if cell == SysCell::Network {
+                                            AuxKind::Network
+                                        } else {
+                                            AuxKind::Battery
+                                        };
+                                        let already = aux_panel
+                                            .as_ref()
+                                            .is_some_and(|p| p.open && p.kind == kind);
+                                        if already {
+                                            if let Some(aux) = aux_panel.as_mut() {
+                                                aux.hide();
+                                            }
+                                        } else {
+                                            let mut inherit_prev = 0isize;
+                                            if let Some(ap) = audio_panel.as_mut() {
+                                                if ap.open {
+                                                    inherit_prev = ap.prev_fg;
+                                                }
+                                                ap.hide();
+                                            }
+                                            panel_hide(&mut wins);
+                                            if let (Some(aux), Some(dw)) =
+                                                (aux_panel.as_mut(), dock_win.as_ref())
+                                            {
+                                                let s = dw.dpi / 96.0;
+                                                let cell_cx = if kind == AuxKind::Network {
+                                                    geo.net_cx
+                                                } else {
+                                                    geo.bat_cx
+                                                };
+                                                let anchor_cx =
+                                                    dw.origin.0 + (cell_cx * s).round() as i32;
+                                                let bar_top =
+                                                    dw.origin.1 + (geo.bar.top * s).round() as i32;
+                                                let work = work_area(dw.hwnd)
+                                                    .map(|r| (r.0, r.1, r.2, r.3))
+                                                    .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
+                                                aux.show(kind, anchor_cx, bar_top, work, &cfg, blur);
+                                                if inherit_prev != 0 {
+                                                    aux.prev_fg = inherit_prev;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3741,10 +4998,13 @@ pub fn run(
                                 }
                                 continue;
                             }
-                            // 铃铛：开/收通知面板（常驻入口）；与音频面板互斥
+                            // 铃铛：开/收通知面板（常驻入口）；与音频/网络/电量面板互斥
                             if minicard_cards::dock::hit_bell(&tk, &geo, x, y) {
                                 if let Some(ap) = audio_panel.as_mut() {
                                     ap.hide();
+                                }
+                                if let Some(aux) = aux_panel.as_mut() {
+                                    aux.hide();
                                 }
                                 panel_toggle(&mut wins, &cfg);
                                 if let Some(dw) = dock_win.as_mut() {
@@ -3770,6 +5030,9 @@ pub fn run(
                                 if let Some(ap) = audio_panel.as_mut() {
                                     ap.hide();
                                 }
+                                if let Some(aux) = aux_panel.as_mut() {
+                                    aux.hide();
+                                }
                                 // 点掉提醒：走淡出（不瞬消），面板同时从铃铛长大
                                 if let Some(st) = TICKER.lock().unwrap().as_mut() {
                                     st.target = 0.0;
@@ -3787,6 +5050,9 @@ pub fn run(
                             // 点 Dock 其它位置：面板先收起，再按图标/空白处理
                             if let Some(ap) = audio_panel.as_mut() {
                                 ap.hide();
+                            }
+                            if let Some(aux) = aux_panel.as_mut() {
+                                aux.hide();
                             }
                             if PANEL_OPEN.load(Ordering::Relaxed) {
                                 panel_hide(&mut wins);
@@ -3858,6 +5124,9 @@ pub fn run(
                         if let Some(ap) = audio_panel.as_mut() {
                             ap.hide();
                         }
+                        if let Some(aux) = aux_panel.as_mut() {
+                            aux.hide();
+                        }
                         let snap = DOCK_SNAP.lock().unwrap().clone();
                         if let Some((tk, geo)) = snap {
                             // 回收站固定在应用行末尾：既不能作为拖拽源，任何条目也都只能插在它前面
@@ -3886,11 +5155,36 @@ pub fn run(
                                     save_cfg(&cfg);
                                     minicard_shell::mlog!("dock 拖拽：[{from}] → [{insert}]");
                                     if let Some(dw) = dock_win.as_mut() {
+                                        // cfg 的顺序已经变了，所有按下标与 items 绑定的状态都必须同步置换。
+                                        // 只存 settle_from 而把 icons/running/badges 留在旧序，画面就会
+                                        // 变成「旧图标 + 新名字」，点击/右键也会落到别的应用上。
                                         dw.settle_from = geo.cx.clone();
                                         dw.settle_t0 = Some(Instant::now());
+                                        move_vec_item(&mut dw.icons, from, insert);
+                                        move_vec_item(&mut dw.running, from, insert);
+                                        move_vec_item(&mut dw.badges, from, insert);
+                                        move_vec_item(&mut dw.badge_k, from, insert);
+                                        move_vec_item(&mut dw.badge_kind, from, insert);
+                                        if let Some(anchor) =
+                                            dw.flash.as_ref().and_then(|f| f.anchor)
+                                        {
+                                            if let Some(flash) = dw.flash.as_mut() {
+                                                flash.anchor =
+                                                    Some(index_after_move(anchor, from, insert));
+                                            }
+                                        }
                                         dw.drag_from = None;
                                         dw.last_sig = 0;
                                     }
+                                    if let Ok(mut ticker) = TICKER.lock() {
+                                        if let Some(st) = ticker.as_mut() {
+                                            if let Some(idx) = st.icon_idx {
+                                                st.icon_idx =
+                                                    Some(index_after_move(idx, from, insert));
+                                            }
+                                        }
+                                    }
+                                    dock_note_recycle_idx(&cfg.dock.items);
                                 } else if let Some(dw) = dock_win.as_mut() {
                                     dw.drag_from = None;
                                     dw.last_sig = 0;
@@ -3903,6 +5197,9 @@ pub fn run(
                         // 右键菜单：与左键点 Dock 其它位置同一口径，先收音频面板
                         if let Some(ap) = audio_panel.as_mut() {
                             ap.hide();
+                        }
+                        if let Some(aux) = aux_panel.as_mut() {
+                            aux.hide();
                         }
                         let snap = DOCK_SNAP.lock().unwrap().clone();
                         if let Some((tk, geo)) = snap {
@@ -4209,6 +5506,50 @@ pub fn run(
                                 .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
                             ap.show(anchor_cx, bar_top, work, &cfg, blur);
                             minicard_shell::mlog!("MC_AUDIO_PANEL：打开音频面板");
+                        }
+                    }
+                }
+            }
+            // 验收钩子：MC_AUX_PANEL=network|battery 在 3s 后打开网络页/电量页（同音频面板口径）
+            if let Ok(which) = std::env::var("MC_AUX_PANEL") {
+                use std::sync::OnceLock;
+                static T0: OnceLock<Instant> = OnceLock::new();
+                let t0 = *T0.get_or_init(Instant::now);
+                static DONE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if t0.elapsed().as_secs_f32() > 3.0 && !DONE.swap(true, Ordering::Relaxed) {
+                    let kind = match which.trim() {
+                        "network" => Some(AuxKind::Network),
+                        "battery" => Some(AuxKind::Battery),
+                        _ => None,
+                    };
+                    if let (Some(kind), Some(aux), Some(dw), Some((tk, geo))) = (
+                        kind,
+                        aux_panel.as_mut(),
+                        dock_win.as_ref(),
+                        DOCK_SNAP.lock().unwrap().clone(),
+                    ) {
+                        let enabled = match kind {
+                            AuxKind::Network => tk.sys_network,
+                            AuxKind::Battery => tk.sys_battery,
+                        };
+                        if enabled {
+                            if let Some(ap) = audio_panel.as_mut() {
+                                ap.hide();
+                            }
+                            panel_hide(&mut wins);
+                            let s = dw.dpi / 96.0;
+                            let cell_cx = match kind {
+                                AuxKind::Network => geo.net_cx,
+                                AuxKind::Battery => geo.bat_cx,
+                            };
+                            let anchor_cx = dw.origin.0 + (cell_cx * s).round() as i32;
+                            let bar_top = dw.origin.1 + (geo.bar.top * s).round() as i32;
+                            let work = work_area(dw.hwnd)
+                                .map(|r| (r.0, r.1, r.2, r.3))
+                                .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
+                            aux.show(kind, anchor_cx, bar_top, work, &cfg, blur);
+                            minicard_shell::mlog!("MC_AUX_PANEL：打开{which}页");
                         }
                     }
                 }
@@ -4587,7 +5928,9 @@ pub fn run(
                         let a = &cfg.dock;
                         let b = &nc.dock;
                         a.size != b.size
-                            || a.items.len() != b.items.len()
+                            // 条目增删、换序、改路径/图标/分隔线都重建：图标位图与条目下标绑定，
+                            // 外部（主界面 / inbox）改了 items 而只重画不重建同样会串图标。
+                            || a.items != b.items
                             || a.cx != b.cx
                             || a.y != b.y
                             || a.enabled != b.enabled
@@ -4636,6 +5979,9 @@ pub fn run(
                         // Dock 几何变了（状态开关/图标数）：音频面板锚点失效，直接收起
                         if let Some(ap) = audio_panel.as_mut() {
                             ap.hide();
+                        }
+                        if let Some(aux) = aux_panel.as_mut() {
+                            aux.hide();
                         }
                         if cfg.dock.enabled
                             && (cfg.dock.sys_audio || cfg.dock.sys_network || cfg.dock.sys_battery)
@@ -4927,6 +6273,9 @@ pub fn run(
                         if let Some(ap) = audio_panel.as_mut() {
                             ap.hide();
                         }
+                        if let Some(aux) = aux_panel.as_mut() {
+                            aux.hide();
+                        }
                         match dock_rebuild(dw, &cfg, blur) {
                             Ok(()) => {
                                 dw.last_sig = 0;
@@ -5217,7 +6566,9 @@ pub fn run(
                     // 系统状态（E2）：快照序号变了（音量/网络/电量更新）就得重画状态格；
                     // 外部改音量走回调即时到，1s 内跟手的节拍由它保证（sig 每拍都算）
                     + sys_snap.as_ref().map(|s| s.seq).unwrap_or(0) * 972_663
-                    + APANEL_OPEN.load(Ordering::Relaxed) as u64 * 5_009;
+                    + APANEL_OPEN.load(Ordering::Relaxed) as u64 * 5_009
+                    // 网络/电量页打开时对应状态格描边加深，关掉立刻恢复
+                    + AUX_OPEN_KIND.load(Ordering::Relaxed) as u64 * 7_919;
                 // 静置兜底 1s 一回；悬停但指针不动**不重绘**（否则白烧 60fps）
                 let idle_due = now >= dw.next_paint;
                 let bell_anim = bell_moving || bell_rot.abs() > 0.01;
@@ -5292,6 +6643,8 @@ pub fn run(
                             power: &s.power,
                             hover: sys_hover,
                             audio_active: APANEL_OPEN.load(Ordering::Relaxed),
+                            net_active: AUX_OPEN_KIND.load(Ordering::Relaxed) == AuxKind::Network.code(),
+                            bat_active: AUX_OPEN_KIND.load(Ordering::Relaxed) == AuxKind::Battery.code(),
                         })
                     });
                     let Some(gfx) = gfx.as_ref() else { continue };
@@ -5405,6 +6758,10 @@ pub fn run(
             // 开着时查快照（外部改音量 1s 内跟手靠它），静置零绘制（按 seq/hover 判脏）。
             if let Some(ap) = audio_panel.as_mut() {
                 ap.tick(&te, &pal, blur, &cfg);
+            }
+            // 网络 / 电量页面：同一拍节拍（关闭态内部早退；开着时按快照/hover 判脏）
+            if let Some(aux) = aux_panel.as_mut() {
+                aux.tick(&te, &pal, blur, &cfg);
             }
 
             // 静置时也要 50ms 醒一次查 config 的 mtime —— 以前 250ms 才查一次，
@@ -5611,6 +6968,14 @@ pub fn run(
             if let Some(ap) = audio_panel.as_ref() {
                 if ap.wants_frame() {
                     let t = now + ap.frame_step();
+                    if t < earliest {
+                        earliest = t;
+                    }
+                }
+            }
+            if let Some(aux) = aux_panel.as_ref() {
+                if aux.wants_frame() {
+                    let t = now + aux.frame_step();
                     if t < earliest {
                         earliest = t;
                     }
@@ -6754,6 +8119,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = EVENTS.lock().unwrap().push(UiEvent::AudioWheel { delta });
                 return LRESULT(0);
             }
+            if hwnd.0 as isize == AUX_HWND.load(Ordering::Relaxed) {
+                let _ = EVENTS.lock().unwrap().push(UiEvent::AuxWheel { delta });
+                return LRESULT(0);
+            }
             let _ = EVENTS.lock().unwrap().push(UiEvent::Wheel {
                 hwnd: hwnd.0 as isize,
                 delta,
@@ -6764,6 +8133,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // 音频面板失焦即收（点外口径由主循环执行收窗+归还焦点）
             if hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed) {
                 let _ = EVENTS.lock().unwrap().push(UiEvent::AudioFocusLost);
+            }
+            if hwnd.0 as isize == AUX_HWND.load(Ordering::Relaxed) {
+                let _ = EVENTS.lock().unwrap().push(UiEvent::AuxFocusLost);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -6802,6 +8174,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 return LRESULT(0);
             }
+            // 网络/电量页面：同样抓捕获；网络页按下由 AuxDown 分发到滚动条/列表行
+            if hwnd.0 as isize == AUX_HWND.load(Ordering::Relaxed) {
+                let _ = SetCapture(hwnd);
+                if let Some((x, y)) = client_logical(hwnd) {
+                    let _ = EVENTS.lock().unwrap().push(UiEvent::AuxDown { x, y });
+                }
+                return LRESULT(0);
+            }
             // 通知面板：按下只抓鼠标，抬手按点击派活；**不走卡片拖动**（面板不该被拖走）
             if hwnd.0 as isize == PANEL_HWND.load(Ordering::Relaxed) {
                 let _ = SetCapture(hwnd);
@@ -6829,6 +8209,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             {
                 if let Some((x, y)) = client_logical(hwnd) {
                     let _ = EVENTS.lock().unwrap().push(UiEvent::AudioMove { x, y });
+                }
+                return LRESULT(0);
+            }
+            if hwnd.0 as isize == AUX_HWND.load(Ordering::Relaxed)
+                && AUX_CAPTURED.load(Ordering::Relaxed)
+            {
+                if let Some((x, y)) = client_logical(hwnd) {
+                    let _ = EVENTS.lock().unwrap().push(UiEvent::AuxMove { x, y });
                 }
                 return LRESULT(0);
             }
@@ -6927,6 +8315,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = EVENTS.lock().unwrap().push(UiEvent::AudioUp);
                 return LRESULT(0);
             }
+            if hwnd.0 as isize == AUX_HWND.load(Ordering::Relaxed) {
+                let _ = ReleaseCapture();
+                AUX_CAPTURED.store(false, Ordering::Relaxed);
+                let _ = EVENTS.lock().unwrap().push(UiEvent::AuxUp);
+                return LRESULT(0);
+            }
             if hwnd.0 as isize == PANEL_HWND.load(Ordering::Relaxed) {
                 let _ = ReleaseCapture();
                 let mut pt = POINT::default();
@@ -6984,6 +8378,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             {
                 let _ = EVENTS.lock().unwrap().push(UiEvent::AudioUp);
             }
+            if hwnd.0 as isize == AUX_HWND.load(Ordering::Relaxed)
+                && AUX_CAPTURED.swap(false, Ordering::Relaxed)
+            {
+                let _ = EVENTS.lock().unwrap().push(UiEvent::AuxUp);
+            }
             if let Some(d) = DRAG.lock().unwrap().take() {
                 if d.hwnd == hwnd.0 as isize && d.moved {
                     let _ = EVENTS.lock().unwrap().push(UiEvent::DragEnd { hwnd: hwnd.0 as isize });
@@ -7009,6 +8408,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // 音频面板 Esc 只关面板（必须排在下面全局退出臂之前）
         WM_KEYDOWN if wp.0 == 0x1B && hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed) => {
             let _ = EVENTS.lock().unwrap().push(UiEvent::AudioEsc);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wp.0 == 0x1B && hwnd.0 as isize == AUX_HWND.load(Ordering::Relaxed) => {
+            let _ = EVENTS.lock().unwrap().push(UiEvent::AuxEsc);
+            LRESULT(0)
+        }
+        // 网络页密码输入：退格 / 回车 / Ctrl+V（其余可打印字符走下面的 WM_CHAR）
+        WM_KEYDOWN if hwnd.0 as isize == AUX_HWND.load(Ordering::Relaxed) => {
+            match wp.0 as u16 {
+                0x08 => {
+                    let _ = EVENTS.lock().unwrap().push(UiEvent::AuxBackspace);
+                    return LRESULT(0);
+                }
+                0x0D => {
+                    let _ = EVENTS.lock().unwrap().push(UiEvent::AuxEnter);
+                    return LRESULT(0);
+                }
+                0x56 if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
+                    let _ = EVENTS.lock().unwrap().push(UiEvent::AuxPaste);
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_CHAR if hwnd.0 as isize == AUX_HWND.load(Ordering::Relaxed) => {
+            let _ = EVENTS.lock().unwrap().push(UiEvent::AuxChar(wp.0 as u32));
+            LRESULT(0)
+        }
+        WM_PASTE if hwnd.0 as isize == AUX_HWND.load(Ordering::Relaxed) => {
+            let _ = EVENTS.lock().unwrap().push(UiEvent::AuxPaste);
             LRESULT(0)
         }
         WM_KEYDOWN if wp.0 == 0x1B => {
@@ -7315,6 +8745,62 @@ pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 拖拽换序后：配置里的条目顺序必须与所有随条目下标走的界面状态一致。
+    #[test]
+    fn 拖拽换序同步所有逐条状态() {
+        let mut items: Vec<char> = "abcdefgh".chars().collect();
+        let mut icons: Vec<i32> = (0..8).collect();
+        let mut running: Vec<bool> = (0..8).map(|i| i == 5 || i == 7).collect();
+        let mut badges: Vec<usize> = (0..8).collect();
+        let mut badge_k: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        let mut badge_kind: Vec<u8> = (0..8).map(|i| i as u8).collect();
+
+        let (from, to) = (5, 2);
+        let item = items.remove(from);
+        items.insert(to, item);
+        move_vec_item(&mut icons, from, to);
+        move_vec_item(&mut running, from, to);
+        move_vec_item(&mut badges, from, to);
+        move_vec_item(&mut badge_k, from, to);
+        move_vec_item(&mut badge_kind, from, to);
+
+        assert_eq!(items, vec!['a', 'b', 'f', 'c', 'd', 'e', 'g', 'h']);
+        assert_eq!(icons, vec![0, 1, 5, 2, 3, 4, 6, 7]);
+        // 运行点、角标跟着各自的应用走，不是留在原槽位
+        assert_eq!(running, vec![false, false, true, false, false, false, false, true]);
+        assert_eq!(badges, vec![0, 1, 5, 2, 3, 4, 6, 7]);
+        assert_eq!(badge_k, vec![0.0, 1.0, 5.0, 2.0, 3.0, 4.0, 6.0, 7.0]);
+        assert_eq!(badge_kind, vec![0, 1, 5, 2, 3, 4, 6, 7]);
+
+        // 向右挪（含插到末尾）同样成立
+        let mut right: Vec<i32> = (0..6).collect();
+        assert!(move_vec_item(&mut right, 1, 5));
+        assert_eq!(right, vec![0, 2, 3, 4, 5, 1]);
+        // 越界源是 no-op，不 panic、不改数据
+        assert!(!move_vec_item(&mut right, 99, 0));
+        assert_eq!(right, vec![0, 2, 3, 4, 5, 1]);
+    }
+
+    #[test]
+    fn 换序后逐条附属状态的下标映射() {
+        // 左移 5 → 2：原 2/3/4 顺次右移；5 到 2
+        let old = [0, 1, 2, 3, 4, 5, 6, 7];
+        let moved: Vec<usize> = old.iter().map(|&i| index_after_move(i, 5, 2)).collect();
+        assert_eq!(moved, vec![0, 1, 3, 4, 5, 2, 6, 7]);
+        // 逆映射是置换：每个旧下标仍恰好出现一次
+        let mut sorted = moved.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, old);
+
+        // 右移 1 → 5：原 2..=5 左移；1 到 5
+        let moved: Vec<usize> = old.iter().map(|&i| index_after_move(i, 1, 5)).collect();
+        assert_eq!(moved, vec![0, 5, 1, 2, 3, 4, 6, 7]);
+        // 原位不动
+        for i in 0..8 {
+            assert_eq!(index_after_move(i, 3, 3), i);
+        }
+    }
 
     #[test]
     fn 玻璃补间一帧只走一小步不会跳变() {
@@ -8350,6 +9836,76 @@ mod gfx_tests {
             );
             // 写完终态后下一拍不再重复。
             assert!(!panel_pop_should_apply(done, done));
+        }
+    }
+
+    /// 音频面板回归：它与通知面板共用 `PanelAnim` / `panel_pop_*`，但到点只看进度
+    /// `p≥0.999`，且到点那一拍以后 `anim_step` 不再被调用。200Hz 到点时 p≈0.99925、
+    /// scale≈0.99985，既不在 `panel_pop_target` 的 1e-6 吸附范围，又可能被 0.002
+    /// 中间帧容差跳过；所以到点**必须**像生产代码那样无条件再写一次精确 (1,1)，
+    /// 否则合成器永久停在残余缩放下对文字做双线性重采样（实报「有些字体像被加了模糊」）。
+    #[test]
+    fn 音频面板到点必须无条件精确复位变换() {
+        for hz in [60u32, 120, 144, 180, 200, 240] {
+            let t0 = Instant::now();
+            let anim = PanelAnim {
+                t0,
+                from: 0.0,
+                to: 1.0,
+                secs: panel_secs(0.0, 1.0),
+                alpha_from: PANEL_OPEN_ALPHA0,
+                anchored: true,
+            };
+            // panel_show 新建后先落到起点。
+            let mut last = panel_pop_target(panel_scale(0.0), PANEL_OPEN_ALPHA0);
+            let dt = Duration::from_secs_f64(1.0 / hz as f64);
+            let mut t = t0;
+            let done_frame;
+            loop {
+                t += dt;
+                let p = panel_anim_progress(&anim, t);
+                let (s, a) = panel_pop_at(&anim, t);
+                let target = panel_pop_target(s, a);
+                if panel_pop_should_apply(last, target) {
+                    last = target;
+                }
+                if p >= 0.999 {
+                    done_frame = (p, s, a);
+                    break;
+                }
+            }
+            let (p, s, a) = done_frame;
+            assert!(p >= 0.999 && p <= 1.0 && s <= 1.0, "{hz}Hz 到点帧异常：p={p} s={s}");
+            if p < 1.0 {
+                // 提前到点（200Hz 实测机正是这一档）：scale 还差 1.5e-4，吸附接不住。
+                assert_ne!(
+                    panel_pop_target(s, a),
+                    (1.0, 1.0),
+                    "{hz}Hz 提前到点的 scale 不该被误当成精确恒等"
+                );
+                if hz == 200 {
+                    // 实测机：上一拍写入的是 0.4s 的 0.998487，到点这一拍被容差跳过。
+                    assert!((last.0 - 0.998487).abs() < 5e-6, "200Hz 残余 Scale={}", last.0);
+                }
+                assert_ne!(last, (1.0, 1.0), "{hz}Hz 不显式复位就会留下残余缩放");
+            } else {
+                // 帧边界正好跨过 440ms 的刷新率：到点前最后一拍已经写入精确恒等。
+                assert_eq!(last, (1.0, 1.0), "{hz}Hz p=1 时不该还有残余");
+            }
+            // 修复后的到点动作：无条件写精确 (1,1)。
+            let done = panel_pop_target(1.0, 1.0);
+            assert_eq!(done, (1.0, 1.0));
+            if last != done {
+                assert!(
+                    panel_pop_should_apply(last, done),
+                    "{hz}Hz 到点复位被容差吞掉（残余 Scale={}）",
+                    last.0
+                );
+            }
+            last = done;
+            assert_eq!(last, (1.0, 1.0), "{hz}Hz 到点后必须是精确恒等");
+            // 已恒等时再调一次复位是空操作，不重复打合成器。
+            assert!(!panel_pop_should_apply(last, done));
         }
     }
 

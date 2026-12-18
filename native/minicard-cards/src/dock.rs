@@ -376,6 +376,10 @@ pub struct SysDraw<'a> {
     pub hover: Option<SysCell>,
     /// 音频面板正开着（音频格描边加深，与铃铛的 bell_active 同一手法）
     pub audio_active: bool,
+    /// 网络页面正开着（网络格描边加深）
+    pub net_active: bool,
+    /// 电量页面正开着（电量格描边加深）
+    pub bat_active: bool,
 }
 
 /// 预览占位用的 SysDraw（固定中性值，不显示任何真实采样）。
@@ -390,6 +394,8 @@ pub fn sys_draw_placeholder<'a>(
         power,
         hover: None,
         audio_active: false,
+        net_active: false,
+        bat_active: false,
     }
 }
 
@@ -957,7 +963,8 @@ fn paint_audio_cell_glyph(
     paint_audio_glyph(g, pal, cx, cy, 20.0, sd.volume, sd.muted)
 }
 
-fn paint_net_glyph(
+/// 网络字形（wifi/wifi-off/有线/未知），Dock 网络格与网络面板第一行共用。
+pub fn paint_net_glyph(
     g: &Gfx,
     te: &TextEngine,
     pal: &Palette,
@@ -1076,14 +1083,14 @@ fn paint_sys(
     if t.sys_network {
         if let Some(r) = &geo.net_rect {
             let cx = (r.left + r.right) / 2.0;
-            paint_sys_face(g, pal, cx, cy, sd.hover == Some(SysCell::Network), false)?;
+            paint_sys_face(g, pal, cx, cy, sd.hover == Some(SysCell::Network), sd.net_active)?;
             paint_net_glyph(g, te, pal, cx, cy, sd.net)?;
         }
     }
     if t.sys_battery {
         if let Some(r) = &geo.bat_rect {
             let cx = (r.left + r.right) / 2.0;
-            paint_sys_face(g, pal, cx, cy, sd.hover == Some(SysCell::Battery), false)?;
+            paint_sys_face(g, pal, cx, cy, sd.hover == Some(SysCell::Battery), sd.bat_active)?;
             paint_power_glyph(g, pal, cx, cy, sd.power)?;
         }
     }
