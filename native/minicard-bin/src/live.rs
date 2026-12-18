@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, GetKeyState, ReleaseCapture, SetCapture, SetFocus, KEYBD_EVENT_FLAGS,
+    keybd_event, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -41,6 +41,7 @@ use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::{BackdropMode, Gfx};
 
 use crate::display::{advance_deadline, DisplayTiming};
+use crate::dock_overlay::{self, OverlayAnchor, OverlayPlace, OverlayRect, Work as OverlayWork};
 
 /// 超采样倍率（环境变量控制，默认 **1×**）。
 ///
@@ -1206,6 +1207,7 @@ const PANEL_PREROLL_S: f32 = 1.0 / 60.0;
 const PANEL_SPRING_K: f32 = 6.5;
 
 /// Dock 通知面板的开合动画（只变换绘制内容：窗口/swapchain 不动，所以不闪）。
+#[derive(Clone)]
 struct PanelAnim {
     t0: Instant,
     /// 起点进度（0 = 完全收起，1 = 完全展开）；半途反转时从当前值接着跑
@@ -1288,6 +1290,7 @@ fn panel_alpha_now(a: &PanelAnim, now: Instant) -> f32 {
 /// 面板中线对齐按钮中线，所以没被夹时锚点正是面板底边中心 `(w/2, h)`；被工作区
 /// 夹偏时投影跟着偏，生长原点始终钉在按钮中线上。锚点在窗内（含底边）时，
 /// 缩放后的内容框四缘恒在窗内（出窗就被窗口裁掉露硬边）。
+#[cfg(test)]
 fn panel_pop_anchor(btn_cx: f32, panel_x: f32, w: f32, h: f32) -> (f32, f32) {
     ((btn_cx - panel_x).clamp(6.0, w - 6.0), h)
 }
@@ -1432,66 +1435,45 @@ fn bubble_geom(
     (cx, Some(top))
 }
 
-/// 铃铛中线的屏幕逻辑坐标（静止态几何）：Dock 窗左缘 = `cx − 窗宽/2`，
-/// 槽中心在窗内为 `geo.bell_cx`。面板位置与弹入锚点都以它为基准。
-fn dock_bell_cx(cfg: &Config, t: &minicard_cards::dock::Tokens) -> f32 {
-    let geo = t.geo(&cfg.dock, None, 0.0);
-    cfg.dock.cx - t.w / 2.0 + geo.bell_cx
-}
-
-/// 中线对齐用的屏幕逻辑坐标：Dock 窗真实原点（物理 px → 逻辑）+ **当前帧**铃铛槽中心。
-/// 不能拿静止态几何：指针压在 Dock 上时条会向两侧展开，右端槽整体跟着条右移
-/// （本机实测 24px），静止态中心会让面板/缩放锚点偏在按钮左侧。
-fn dock_bell_live_cx(geo_bell_cx: f32) -> Option<f32> {
-    let origin = (*DOCK_ORIGIN.lock().ok()?)?;
-    let s = origin.2 / 96.0;
-    if s <= 0.0 {
-        return None;
+/// 当前屏幕上的 Dock 帧（DOCK_SNAP / DOCK_ORIGIN）→ 统一锚点投放的输入。
+///
+/// 以最近一次**实际画出**的帧为准（悬停展开后的槽位置已在里面）；重载当帧 `DOCK_SNAP`
+/// 短暂为空时用配置的静止几何兜底，下一帧画出来会自动校正。`None` 只在 Dock 尚未建过的
+/// 理论上出现（此时退回 [`dock_overlay::resting_frame`] 的静止计算）。
+fn dock_frame_for_overlay(cfg: &Config) -> ((i32, i32), f32, minicard_cards::dock::Geo, OverlayWork) {
+    let origin = DOCK_ORIGIN.lock().ok().and_then(|g| *g);
+    let work_hwnd = HWND(DOCK_HWND.load(Ordering::Relaxed) as *mut _);
+    let work = if work_hwnd.0.is_null() {
+        (0, 0, i32::MAX / 2, i32::MAX / 2)
+    } else {
+        work_area(work_hwnd).unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2))
+    };
+    if let (Some((ox, oy, dpi)), Some((_tk, geo))) = (
+        origin,
+        DOCK_SNAP.lock().ok().and_then(|g| g.clone()),
+    ) {
+        return ((ox, oy), dpi, geo, work);
     }
-    Some(origin.0 as f32 / s + geo_bell_cx)
+    let dpi = origin
+        .map(|o| o.2)
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or_else(|| unsafe { GetDpiForSystem() } as f32);
+    let ((rx, ry), _, _tk, geo) = dock_overlay::resting_frame(&cfg.dock, &sys_power(), dpi);
+    let (ox, oy) = origin.map(|o| (o.0, o.1)).unwrap_or((rx, ry));
+    ((ox, oy), dpi, geo, work)
 }
 
-/// 最近一次绘制的铃铛中线（逻辑 px）；Dock 尚未画过首帧时返回 None（退回静止态）。
-fn dock_bell_painted_cx() -> Option<f32> {
-    let (_, geo) = DOCK_SNAP.lock().ok()?.clone()?;
-    dock_bell_live_cx(geo.bell_cx)
+/// 弹层当前应处的最终物理矩形 + 弹入锚点（统一走 [`dock_overlay::overlay_rect`]）。
+/// 目标槽缺失/被禁用（或 Dock 自己被关掉）返回 `None`。
+fn overlay_rect_now(anchor: OverlayAnchor, cfg: &Config, panel_w: f32, panel_h: f32) -> Option<OverlayRect> {
+    let (origin, dpi, geo, work) = dock_frame_for_overlay(cfg);
+    dock_overlay::overlay_rect(anchor, origin, dpi, &geo, work, panel_w, panel_h)
 }
 
-/// 面板贴靠位置（逻辑 px）：**中线对齐铃铛中线**（用户 2026-12-16：页面的出现以按钮
-/// 的中线为主），底边离条顶 `PANEL_GAP`。返回 `(x, y, w, h, 实际采用的按钮中线)`。
-fn dock_panel_rect_at(cfg: &Config, w: f32, h: f32, bell_cx: f32) -> (f32, f32, f32, f32, f32) {
-    let bar_top = cfg.dock.y + minicard_core::config::Dock::MARGIN;
-    (
-        bell_cx - w / 2.0,
-        bar_top - minicard_cards::dock::PANEL_GAP - h,
-        w,
-        h,
-        bell_cx,
-    )
-}
-
-/// 静止态贴靠位置（建窗时/尚无运行期几何的兜底；真正打开前由 [`dock_panel_rect_live`] 重算）。
-fn dock_panel_rect(cfg: &Config, w: f32, h: f32) -> (f32, f32, f32, f32, f32) {
-    // 按真实电量解析槽宽（台式机不算电量槽时与上版逐像素一致；未知时按未采样口径）
-    let t = minicard_cards::dock::Tokens::dock_with_power(&cfg.dock, &sys_power());
-    dock_panel_rect_at(cfg, w, h, dock_bell_cx(cfg, &t))
-}
-
-/// 用 Dock 的实时铃铛中线算贴靠位置；没有运行期几何时退回静止态。
-fn dock_panel_rect_live(cfg: &Config, w: f32, h: f32) -> (f32, f32, f32, f32, f32) {
-    let rest = dock_panel_rect(cfg, w, h);
-    let bell_cx = dock_bell_painted_cx().unwrap_or(rest.4);
-    dock_panel_rect_at(cfg, w, h, bell_cx)
-}
-
-/// 面板水平位置：中线对齐 `btn_cx`，整宽夹进工作区（单位与参数一致，逻辑 px）。
-/// 只返回面板 x；按钮的真实中线仍由调用方保留，供弹入锚点投影到窗内正确位置。
-fn center_panel_in_work(btn_cx: f32, w: f32, work: Option<(f32, f32)>) -> f32 {
-    let x = btn_cx - w / 2.0;
-    match work {
-        Some((lo, wr)) => x.clamp(lo, (wr - w).max(lo)),
-        None => x,
-    }
+/// 当前 Dock 帧下某个锚点的投放信息（改高度时保持底边不动也用它）。
+fn overlay_place_now(anchor: OverlayAnchor, cfg: &Config) -> Option<OverlayPlace> {
+    let (origin, dpi, geo, work) = dock_frame_for_overlay(cfg);
+    dock_overlay::place_at(anchor, origin, dpi, &geo, work)
 }
 
 /// 应用名 → Dock 条目：先精确（不区分大小写），再互相包含取最长匹配。
@@ -1539,24 +1521,29 @@ fn spawn_notify_panel(
     blur: f32,
     dpi_sys: f32,
 ) -> Result<CardWin> {
-    let (mut x, y, w, h, bell_cx) = dock_panel_rect(cfg, NOTIFY_PANEL_W, NOTIFY_PANEL_H);
-    let s0 = dpi_sys / 96.0;
-    // 出生即夹进工作区（居中于铃铛在右缘时溢出）：出生点在最终 rect，别学先建后搬的黑角坑
-    if let Some((wl, _t, wr, _b)) =
-        work_area_at((bell_cx * s0).round() as i32, ((y + h) * s0).round() as i32)
-    {
-        let lo = wl as f32 / s0;
-        let hi = (wr as f32 / s0 - w).max(lo);
-        x = x.clamp(lo, hi);
-    }
-    let px = (x * s0).round() as i32;
-    let py = (y * s0).round() as i32;
-    let pw = (w * s0).round() as i32;
-    let ph = (h * s0).round() as i32;
-    let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-    if matches!(cfg.dock.z, minicard_core::config::ZOrder::Top) {
-        ex |= WS_EX_TOPMOST;
-    }
+    let w = NOTIFY_PANEL_W;
+    let h = NOTIFY_PANEL_H;
+    // 建窗位置也走统一锚点几何：按配置的静止 Dock 帧 + 系统 DPI 算最终物理矩形（含工作区夹紧），
+    // 出生点就在最终 rect，不先建在 (0,0) 再搬（避免背板取样错位/顶角黑块）。
+    let dpi0 = DOCK_ORIGIN
+        .lock()
+        .ok()
+        .and_then(|g| g.map(|o| o.2))
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(dpi_sys);
+    let s0 = dpi0 / 96.0;
+    let ((ox, oy), _, _tk0, geo0) = dock_overlay::resting_frame(&cfg.dock, &sys_power(), dpi0);
+    let probe = work_area_at(
+        (ox as f32 + geo0.bell_cx * s0).round() as i32,
+        (oy as f32 + geo0.bar.top * s0).round() as i32,
+    )
+    .unwrap_or((i32::MIN / 4, i32::MIN / 4, i32::MAX / 4, i32::MAX / 4));
+    let rect0 = dock_overlay::overlay_rect(OverlayAnchor::Notify, (ox, oy), dpi0, &geo0, probe, w, h)
+        .unwrap_or_else(|| dock_overlay::rect_at(ox as f32, oy as f32 + geo0.bar.top * s0, dpi0, w, h, probe));
+    let (px, py, pw, ph) = (rect0.x, rect0.y, rect0.w, rect0.h);
+    // 创建样式不绑定层级（四个弹层都在显示时由 `apply_overlay_z(cfg.dock.z)` 统一应用）；
+    // 通知页保留 WS_EX_NOACTIVATE：点击不抢键盘焦点
+    let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     let title: Vec<u16> = "MiniCardLive · DockNotifyPanel"
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -1581,8 +1568,8 @@ fn spawn_notify_panel(
         let d = unsafe { GetDpiForWindow(hwnd) };
         if d == 0 { dpi_sys as u32 } else { d }
     } as f32;
-    let w_px = (w * dpi / 96.0).round() as u32;
-    let h_px = (h * dpi / 96.0).round() as u32;
+    let w_px = pw.max(1) as u32;
+    let h_px = ph.max(1) as u32;
     let radius = radius_of(CardKind::Notify, w, h);
     let mut gfx = Gfx::new_scaled_mode(
         hwnd,
@@ -1595,11 +1582,6 @@ fn spawn_notify_panel(
     )?;
     gfx.text_dx = 0.0;
     gfx.set_backdrop_sigma(blur);
-    if matches!(cfg.dock.z, minicard_core::config::ZOrder::Desktop) {
-        if let Err(e) = minicard_shell::desktop::insert_above_desktop(hwnd) {
-            minicard_shell::mlog!("通知面板桌面层插入失败: {e:?}");
-        }
-    }
     let now = Instant::now();
     let win = CardWin {
         hwnd,
@@ -1617,7 +1599,7 @@ fn spawn_notify_panel(
         panel_anim: None,
         panel_sigma: 0.0,
         panel_bd_last: (1.0, 1.0),
-        panel_anchor: panel_pop_anchor(bell_cx, x, w, h),
+        panel_anchor: rect0.anchor,
         panel_bd_anchor: (0.0, 0.0),
         next_draw: now,
         refresh: Duration::from_millis(1000),
@@ -1653,22 +1635,20 @@ fn panel_show(wins: &mut [CardWin], cfg: &Config) {
         st.target = 0.0;
     }
     let now = Instant::now();
-    // 按钮中线取 Dock 当前画面里的位置（悬停展开后右移），不能用静止态几何。
-    let (_, y, w, h, bell_cx) = dock_panel_rect_live(cfg, win.w, win.h);
-    let s = win.dpi / 96.0;
-    // 中线对齐铃铛中线；铃铛靠右缘时整宽夹回工作区（夹偏多少锚点偏多少，
-    // 生长原点仍钉在按钮中线上）
-    let bounds = work_area(win.hwnd).map(|(wl, _t, wr, _b)| (wl as f32 / s, wr as f32 / s));
-    let x = center_panel_in_work(bell_cx, w, bounds);
-    win.panel_anchor = panel_pop_anchor(bell_cx, x, w, h);
+    // 初次摆放与逐帧跟随共用 dock_overlay：取 Dock 当前画面的槽中线/条顶（悬停展开已计入），
+    // 整窗夹进工作区；目标槽缺失/被禁用（如铃铛关掉）就不该打开。
+    let Some(rect) = overlay_rect_now(OverlayAnchor::Notify, cfg, win.w, win.h) else {
+        return;
+    };
+    win.panel_anchor = rect.anchor;
     unsafe {
         let _ = SetWindowPos(
             win.hwnd,
             None,
-            (x * s).round() as i32,
-            (y * s).round() as i32,
-            (w * s).round() as i32,
-            (h * s).round() as i32,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
@@ -1727,47 +1707,10 @@ fn panel_show(wins: &mut [CardWin], cfg: &Config) {
     unsafe {
         let _ = ShowWindow(win.hwnd, SW_SHOWNOACTIVATE);
     }
-    apply_z(win.hwnd, cfg.dock.z);
+    apply_overlay_z(win.hwnd, cfg.dock.z);
     PANEL_OPEN.store(true, Ordering::Relaxed);
     *PANEL_LEAVE.lock().unwrap() = None;
-    minicard_shell::mlog!("通知面板：打开");
-}
-
-/// Dock 每帧的实时几何 → 通知面板水平跟随铃铛中线。
-///
-/// 指针移进/移出 Dock 时条宽按 ease 连续变化，铃铛槽不是钉在屏幕上不动；面板若只在打开
-/// 那一刻定位，开着期间就会和按钮错开（点击时指针仍压在铃铛上 → 展开态；移进面板后
-/// Dock 收回 → 静止态）。这里只动水平位置，垂直位置/开合动画不变；开合动画中的锚点
-/// 同步更新（`sync_panel_pop` 会补写 CenterPoint）。收起途中（`PANEL_OPEN=false`）冻结。
-fn track_notify_on_bell(wins: &mut [CardWin], geo: &minicard_cards::dock::Geo) {
-    if !PANEL_OPEN.load(Ordering::Relaxed) {
-        return;
-    }
-    let Some(win) = wins.iter_mut().find(|w| w.panel) else { return };
-    let Some(bell_cx) = dock_bell_live_cx(geo.bell_cx) else { return };
-    let s = win.dpi / 96.0;
-    if s <= 0.0 {
-        return;
-    }
-    let bounds = work_area(win.hwnd).map(|(wl, _t, wr, _b)| (wl as f32 / s, wr as f32 / s));
-    let x = center_panel_in_work(bell_cx, win.w, bounds);
-    let px = (x * s).round() as i32;
-    let mut wr = RECT::default();
-    unsafe {
-        if GetWindowRect(win.hwnd, &mut wr).is_ok() && wr.left != px {
-            let _ = SetWindowPos(
-                win.hwnd,
-                None,
-                px,
-                wr.top,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    }
-    // 用真实落地的整像素左缘重算锚点，避免合成器中心点与窗位出现亚像素错位。
-    win.panel_anchor = panel_pop_anchor(bell_cx, px as f32 / s, win.w, win.h);
+    minicard_shell::mlog!("通知面板：打开 @({},{}) {}×{} 层级 {:?}", rect.x, rect.y, rect.w, rect.h, cfg.dock.z);
 }
 
 /// 收起面板：`PANEL_OPEN` 立即置 false（外部点击/热键/自动收起的语义不变），
@@ -1809,7 +1752,7 @@ fn panel_hide(wins: &mut [CardWin]) {
 /// 收起跑完才真正 `SW_HIDE`（在此之前窗口一直在，只是内容缩没了）。
 /// 面板开合动画每帧推进一步：没跑完就要求这一轮重绘（显示帧节拍），
 /// 收起跑完才真正 `SW_HIDE`（在此之前窗口一直在，只是内容缩没了）。
-fn panel_anim_step(win: &mut CardWin, now: Instant) {
+fn panel_anim_step(win: &mut CardWin, now: Instant, z: minicard_core::config::ZOrder) {
     let Some(a) = win.panel_anim.as_mut() else { return };
     // 第一拍把时间基对到「当下 − 一帧」：`panel_show` 里 ShowWindow / 置顶层 / 重切玻璃
     // 都可能再压几十毫秒，t0 从那一刻起算的话观众看到的动画会短一截（下一拍再画时
@@ -1835,8 +1778,14 @@ fn panel_anim_step(win: &mut CardWin, now: Instant) {
             let _ = ShowWindow(win.hwnd, SW_HIDE);
         }
     }
+    // 每次开、合到位后都按当前 cfg.dock.z 再应用一次层级（热载改了档位也不残留旧层级）
+    apply_overlay_z(win.hwnd, z);
     win.next_draw = now;
-    minicard_shell::mlog!("通知面板：{}完成", if opening { "展开" } else { "收起" });
+    minicard_shell::mlog!(
+        "通知面板：{}完成（层级 {:?}）",
+        if opening { "展开" } else { "收起" },
+        z
+    );
 }
 
 fn panel_toggle(wins: &mut [CardWin], cfg: &Config) {
@@ -1905,10 +1854,9 @@ fn ap_create(
     // 可激活：不能带 WS_EX_NOACTIVATE（那是通知面板不抢焦点的路子，这里要接管焦点）。
     // NOREDIRECTIONBITMAP 与通知/卡片同一套 WUC 直呈口径：带重定向表面时 DWM 会先呈现
     // 整窗旧画面，合成器对两层 sprite 的缩放/淡入既慢一拍又可能被盖住。
-    // 临时前台弹层恒置顶：Dock 本身在 Desktop 档（壁纸之上、普通窗口之下）时，
-    // 若面板跟着插回桌面层，就会被当前打开的窗口整块盖住——窗口存在、焦点也有，
-    // 但用户看不见（实测 cfg dock.z=Desktop 的真机路径）。它只在打开期间可见，收起即隐藏。
-    let ex = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST;
+    // 创建时不绑定层级：与另外三个弹层一样，显示时统一按 `cfg.dock.z`（apply_overlay_z）。
+    // Top → 置顶；Desktop → 插回桌面锚点上方、普通窗口之下（焦点仍由激活流程接管）。
+    let ex = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
     let title: Vec<u16> = "MiniCardLive · DockAudioPanel"
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -2029,6 +1977,13 @@ struct AudioPanel {
     paint_pending: bool,
     /// 面板所在显示器的刷新率（滚动趋近/开合动画按显示帧唤醒主循环用）
     timing: DisplayTiming,
+    /// 当前在屏幕上的统一锚点投放（Dock 实时槽位；改高度时用它保持底边不动）
+    place: Option<OverlayPlace>,
+    /// 是否已经按最终矩形建过窗：首次 show 走 rebuild；之后显示/改高只原地 SetWindowPos + Gfx::resize
+    built: bool,
+    /// 当前窗口物理尺寸（与 Gfx 同步，用来判断原地 resize 是否真需要）
+    w_px: i32,
+    h_px: i32,
 }
 
 impl AudioPanel {
@@ -2084,6 +2039,10 @@ impl AudioPanel {
             fog_k: 1.0,
             paint_pending: false,
             timing: crate::display::detect(hwnd),
+            place: None,
+            built: false,
+            w_px: pw,
+            h_px: ph,
         })
     }
 
@@ -2110,6 +2069,9 @@ impl AudioPanel {
         self.dpi = dpi;
         self.x_px = x;
         self.y_px = y;
+        self.w_px = w_px;
+        self.h_px = h_px;
+        self.built = true;
         self.last_sigma = blur;
         // 新窗是恒等变换 + 配置 σ（ap_create 里设的）：动画缓存回静止档，
         // 动画中途被重建时下一 tick 的 anim_step 会把当前帧重新同步上去
@@ -2127,13 +2089,199 @@ impl AudioPanel {
         true
     }
 
-    /// 按当前快照重算布局；高度变了就整窗新建并保持**底边**不动（锚在条顶上方，不能跳位）。
-    fn relayout(&mut self, snap: &minicard_core::sysstatus::SysSnapshot, blur: f32, cfg: &Config) {
+    /// 已建好的窗口原地搬到新矩形（同一 DPI）：SetWindowPos 改外框 → `Gfx::resize` 原地换
+    /// 交换链缓冲 / D2D 目标 / 合成 surface 与圆角裁剪。不销毁 HWND、不重置开合变换与输入态。
+    fn apply_geometry(&mut self, rect: OverlayRect, logical_h: f32, source: &str) {
+        let size_changed = rect.w != self.w_px || rect.h != self.h_px;
+        let moved = rect.x != self.x_px || rect.y != self.y_px;
+        if moved || size_changed {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        if size_changed {
+            if let Some(g) = self.gfx.as_mut() {
+                if let Err(e) = g.resize(rect.w.max(1) as u32, rect.h.max(1) as u32, self.dpi) {
+                    minicard_shell::mlog!("音频面板 Gfx::resize({}×{}) 失败: {e:?}", rect.w, rect.h);
+                }
+            }
+        }
+        self.x_px = rect.x;
+        self.y_px = rect.y;
+        self.w_px = rect.w;
+        self.h_px = rect.h;
+        self.h = logical_h;
+        self.anchor = rect.anchor;
+        if overlay_trace() {
+            minicard_shell::mlog!(
+                "overlay trace: audio {source} hwnd={:?} rect=({},{},{}×{}) h={logical_h:.2} size_changed={size_changed}",
+                self.hwnd.0, rect.x, rect.y, rect.w, rect.h
+            );
+        }
+    }
+
+    /// Dock 实时跟随（主循环每拍调）：开着或仍在收起动画中都按统一锚点移动；
+    /// 只 `SWP_NOSIZE` 搬窗并同步弹入锚点，不重画内容、不动焦点。锚点消失 → 正常收起。
+    fn follow(&mut self, place: Option<OverlayPlace>) {
+        if !self.open && self.anim.is_none() {
+            return;
+        }
+        let Some(place) = place else {
+            self.hide();
+            return;
+        };
+        self.place = Some(place);
+        let rect = place.rect(minicard_cards::audiopanel::PANEL_W, self.h);
+        let mut moved = false;
+        if rect.x != self.x_px || rect.y != self.y_px {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    rect.x,
+                    rect.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            self.x_px = rect.x;
+            self.y_px = rect.y;
+            moved = true;
+        }
+        self.anchor = rect.anchor;
+        if moved && overlay_trace() {
+            minicard_shell::mlog!(
+                "overlay trace: audio follow hwnd={:?} -> ({},{}) anchor=({:.2},{:.2})",
+                self.hwnd.0, rect.x, rect.y, self.anchor.0, self.anchor.1
+            );
+        }
+    }
+
+    /// 显示器增删 / DPI 变化：只有像素密度真的变了才整窗重建一次 Gfx（落新 DPI 的最终矩形、
+    /// 保留进度/滚动/拖动状态、不重播打开动画）；同 DPI 换屏只需搬位置。
+    fn on_display_changed(&mut self, place: Option<OverlayPlace>, cfg: &Config, blur: f32) {
+        let active = self.open || self.anim.is_some();
+        if !active {
+            return;
+        }
+        let Some(place) = place else {
+            self.hide();
+            return;
+        };
+        let now = Instant::now();
+        let lay = match self.snap.as_ref() {
+            Some(s) => minicard_cards::audiopanel::Layout::compute(&s.audio, self.scroll),
+            None => minicard_cards::audiopanel::Layout::compute(
+                &minicard_core::sysstatus::AudioState::default(),
+                self.scroll,
+            ),
+        };
+        self.scroll = lay.scroll;
+        self.scroll_target = self.scroll_target.clamp(0.0, lay.scroll_max);
+        self.layout = lay;
+        let new_h = self.layout.h;
+        self.h = new_h;
+        self.relayout_deferred = false;
+        if (place.dpi - self.dpi).abs() <= 0.01 && self.built {
+            // 同 DPI：沿用同一 HWND/Gfx，只把外框原地调到新投放矩形（底边固定）
+            self.place = Some(place);
+            let rect = place.rect(minicard_cards::audiopanel::PANEL_W, new_h);
+            self.apply_geometry(rect, new_h, "display");
+            return;
+        }
+        let rect = place.rect(minicard_cards::audiopanel::PANEL_W, new_h);
+        self.recreate_for_dpi(rect, place, cfg, blur, now);
+    }
+
+    /// DPI 变化时的一次性重建：新窗出生在新 DPI 的最终矩形；保留 `open`/`anim`/滚动/拖动等逻辑态。
+    fn recreate_for_dpi(&mut self, rect: OverlayRect, place: OverlayPlace, cfg: &Config, blur: f32, now: Instant) {
+        let was_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let was_fg = unsafe { GetForegroundWindow() == self.hwnd };
+        let (old_anim, old_anchor) = (self.anim.clone(), self.anchor);
+        let Ok((hwnd, gfx, dpi)) = ap_create(
+            self.cls, self.hinst, cfg, blur, rect.x, rect.y, rect.w, rect.h, place.dpi,
+        ) else {
+            minicard_shell::mlog!("音频面板：DPI 变化重建失败，保留旧窗");
+            return;
+        };
+        if let Some(old) = &self.gfx {
+            old.detach();
+        }
+        self.gfx = None;
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+        self.hwnd = hwnd;
+        self.gfx = Some(gfx);
+        self.dpi = dpi;
+        self.x_px = rect.x;
+        self.y_px = rect.y;
+        self.w_px = rect.w;
+        self.h_px = rect.h;
+        self.place = Some(place);
+        self.built = true;
+        self.anchor = rect.anchor;
+        self.timing = crate::display::detect(self.hwnd);
+        self.dragging = false;
+        self.sb_drag = None;
+        self.pending_volume = None;
+        self.pending_mute = None;
+        self.pop_last = (1.0, 1.0);
+        self.paint_pending = true;
+        self.relayout_deferred = false;
+        APANEL_CAPTURED.store(false, Ordering::Relaxed);
+        APANEL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        // 新 Gfx 是恒等变换 + 配置 σ；若开合动画还在跑，把当前帧的变换/雾度重新写上去
+        // （不重播：anim 的 t0/from/to 原样沿用，锚点换到新矩形的投影）。
+        self.anim = old_anim;
+        let _ = old_anchor;
+        if let Some(a) = self.anim.as_ref() {
+            let opening = a.to >= 0.5;
+            let u = (now.duration_since(a.t0).as_secs_f32() / a.secs.max(1e-4)).clamp(0.0, 1.0);
+            let fog = panel_fog_k(if opening { u } else { 1.0 - u });
+            let (scale, alpha) = panel_pop_at(a, now);
+            if let Some(g) = self.gfx.as_ref() {
+                g.set_backdrop_sigma(blur * fog);
+            }
+            self.last_sigma = blur * fog;
+            self.fog_k = fog;
+            self.pop_last = (1.0, 1.0);
+            self.sync_ap_pop(scale, alpha);
+        } else {
+            self.last_sigma = blur;
+            self.fog_k = 1.0;
+        }
+        minicard_shell::mlog!(
+            "音频面板：DPI/换屏重建 hwnd={:?} → {:?} rect=({},{},{}×{}) dpi={} 保留状态 open={} pin={}",
+            old_anchor, self.hwnd.0, rect.x, rect.y, rect.w, rect.h, self.dpi, self.open, self.prev_fg
+        );
+        if was_visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            if was_fg {
+                activate_panel_on_layer(self.hwnd, cfg.dock.z);
+            } else {
+                apply_overlay_z(self.hwnd, cfg.dock.z);
+            }
+        }
+    }
+
+    /// 按当前快照重算布局；高度变了就**原地**改窗高并 `Gfx::resize`（底边钉在条顶上方，不重建窗）。
+    fn relayout(&mut self, snap: &minicard_core::sysstatus::SysSnapshot, _blur: f32, _cfg: &Config) {
         use minicard_cards::audiopanel as ap;
         let want_h = ap::Layout::compute(&snap.audio, self.scroll).h;
-        // 开合动画中绝不换窗：重建 = 新合成根 + 恒等变换，会把正在跑的缩放/透明度整段打断。
-        // 第一次打开时设备列表可能比 show 晚到几毫秒；此时先记下，动画落定后按最终高度
-        // 一次性重排（tick 里补做）。
+        // 开合动画中不做原地 resize（打断合成变换）：先记下，动画落定后按最终高度补做
+        // （tick 里补做）。
         if self.open && self.anim.is_some() && (want_h - self.h).abs() >= 0.5 {
             self.relayout_deferred = true;
             return;
@@ -2143,44 +2291,28 @@ impl AudioPanel {
         self.scroll_target = self.scroll_target.clamp(0.0, lay.scroll_max);
         let new_h = lay.h;
         self.layout = lay;
-        if (new_h - self.h).abs() < 0.5 || !self.open {
+        self.relayout_deferred = false;
+        if !self.open || (new_h - self.h).abs() < 0.5 {
             self.h = new_h;
-            self.relayout_deferred = false;
             return;
         }
-        self.relayout_deferred = false;
-        let s = self.scale();
-        let w_px = (ap::PANEL_W * s).round() as i32;
-        let h_px = (new_h * s).round() as i32;
-        // 底边锚：旧底边（物理）− 新高
-        let old_bottom = self.y_px + (self.h * s).round() as i32;
-        let new_y = old_bottom - h_px;
-        self.h = new_h;
-        // 锚点 y 恒是当前底边（高度变了跟着变；x 在面板内投影不变）
-        self.anchor.1 = new_h;
-        if self.rebuild(self.x_px, new_y, w_px, h_px, cfg, blur) {
-            // 新窗默认隐藏：立刻显示并抢回焦点（重建前就是焦点所有者）
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
-            }
-            activate_audio_panel(self.hwnd);
-            // 始终压在普通窗口之上（见 ap_create）；不复用 Dock 的 Desktop 层插入。
-            apply_z(self.hwnd, minicard_core::config::ZOrder::Top);
+        let Some(place) = self.place else {
+            self.h = new_h;
+            return;
+        };
+        let rect = place.rect(ap::PANEL_W, new_h);
+        if self.built && (self.dpi - place.dpi).abs() <= 0.01 {
+            self.apply_geometry(rect, new_h, "relayout");
+        } else {
+            self.h = new_h;
         }
     }
 
-    /// 打开：锚在音频格上方（底边离条顶 PANEL_GAP）+ 横向夹回工作区 → 显示并抢焦点。
-    /// `anchor_cx_px`/`bar_top_px`/`work` 都是**物理 px**；窗口整窗新建在最终 rect。
+    /// 打开：按统一锚点投放（当前 Dock 帧的音频槽中线/条顶 + 工作区夹紧）→ 显示并抢焦点。
+    /// 首次显示整窗新建在最终 rect；之后复用同一 HWND/Gfx 原地摆放+resize，不闪。
     /// 与通知面板同一套开合动画：显示前把锁步变换落到起位（0.80 倍 + 0.18 透明度，
     /// 锚在音频钮中线上），随后 440ms 弹簧长到整窗、玻璃同步起雾。
-    fn show(
-        &mut self,
-        anchor_cx_px: i32,
-        bar_top_px: i32,
-        work: (i32, i32, i32, i32),
-        cfg: &Config,
-        blur: f32,
-    ) {
+    fn show(&mut self, place: OverlayPlace, cfg: &Config, blur: f32) {
         use minicard_cards::audiopanel as ap;
         sys_init();
         // 端点列表只在面板打开时重建（goal E1）。首次打开时先发刷新并等它落进快照
@@ -2201,20 +2333,14 @@ impl AudioPanel {
         self.scroll = lay.scroll;
         self.scroll_target = self.scroll;
         self.sb_drag = None;
-        self.h = lay.h;
+        let shown_h = lay.h;
         self.layout = lay;
-        let s = self.dpi / 96.0;
-        let w_px = (ap::PANEL_W * s).round() as i32;
-        let h_px = (self.h * s).round() as i32;
-        let gap_px = (minicard_cards::dock::PANEL_GAP * s).round() as i32;
-        let x = (anchor_cx_px - w_px / 2).clamp(work.0, (work.2 - w_px).max(work.0));
-        // 高度挤不进条上方时贴工作区顶（不飞出屏幕外丢窗）
-        let y = (bar_top_px - gap_px - h_px).max(work.1);
-        // 弹入锚点：音频格中心在面板内的 x（面板被工作区夹过就跟着夹进面板）、底边——
-        // 面板从钮「长」出来，与通知面板对齐铃铛中线同一口径
-        let anchor_x = ((anchor_cx_px - x) as f32 / s).clamp(6.0, ap::PANEL_W - 6.0);
-        self.anchor = (anchor_x, self.h);
-        // 起点进度/透明度（必须在整窗重建前读，重建换窗会丢动画态）：隐藏 = 0/0.18
+        // 统一锚点几何：中线对齐音频槽、底边贴条顶、整窗夹进工作区；弹入锚点 x 投影回槽中心
+        let rect = place.rect(ap::PANEL_W, shown_h);
+        self.place = Some(place);
+        self.h = shown_h;
+        self.anchor = rect.anchor;
+        // 起点进度/透明度（必须在可能的整窗重建前读，重建换窗会丢动画态）：隐藏 = 0/0.18
         //（点下去就看得见）；收起途中 = 当前值接着长（不回跳）；已经开着 = 1/1（不重播）
         let now = Instant::now();
         let was_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
@@ -2233,7 +2359,19 @@ impl AudioPanel {
         if fg != APANEL_HWND.load(Ordering::Relaxed) && fg != AUX_HWND.load(Ordering::Relaxed) {
             self.prev_fg = fg;
         }
-        self.rebuild(x, y, w_px, h_px, cfg, blur);
+        // 仅首次显示（或 DPI 变了）整窗新建在最终 rect；之后复用同一 HWND/Gfx 原地摆放/resize。
+        let need_rebuild = !self.built || (self.dpi - place.dpi).abs() > 0.01;
+        if need_rebuild {
+            if !self.rebuild(rect.x, rect.y, rect.w, rect.h, cfg, blur) {
+                return;
+            }
+            self.place = Some(place);
+            self.anchor = rect.anchor;
+            self.pop_last = (1.0, 1.0);
+        } else {
+            // 原地复用：保留合成变换缓存（收起途中反向长大时从当前透明度/缩放接上）
+            self.apply_geometry(rect, shown_h, "show");
+        }
         // 开合动画：锁步变换先落到起位再 ShowWindow（否则合成器先呈现一帧整窗旧画面）；
         // 新开时玻璃 σ 归零起雾从清晰起步，收起途中反向长大则接住当前雾度不跳变
         if cur < 0.999 {
@@ -2259,9 +2397,9 @@ impl AudioPanel {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
         }
-        activate_audio_panel(self.hwnd);
-        // 始终压在普通窗口之上（见 ap_create）；不复用 Dock 的 Desktop 层插入。
-        apply_z(self.hwnd, minicard_core::config::ZOrder::Top);
+        // 显示/激活后统一按 cfg.dock.z 定位层级：Top=置顶；Desktop=激活后再用 SWP_NOACTIVATE
+        // 放回桌面锚点上方、普通窗口之下，并确认键盘焦点仍在面板上。
+        activate_panel_on_layer(self.hwnd, cfg.dock.z);
         self.open = true;
         self.dragging = false;
         self.pending = None;
@@ -2273,7 +2411,27 @@ impl AudioPanel {
         self.paint_pending = true;
         APANEL_OPEN.store(true, Ordering::Relaxed);
         APANEL_CAPTURED.store(false, Ordering::Relaxed);
-        minicard_shell::mlog!("音频面板：打开");
+        // 验收取证（仅设了环境变量时）：从打开起逐帧读回 BGRA 序列
+        if let Ok(dir) = std::env::var("MC_AUDIO_DUMP_SEQ") {
+            if self.gfx.as_ref().is_some_and(|g| g.dump_seq.is_none()) {
+                let p = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&p).ok();
+                let n = std::env::var("MC_AUDIO_DUMP_SEQ_N")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(260);
+                if let Some(g) = self.gfx.as_mut() {
+                    g.dump_seq = Some(p);
+                    g.dump_seq_idx.set(0);
+                    g.dump_seq_left.set(n);
+                }
+                minicard_shell::mlog!("音频面板：逐帧读回已开启（{n} 帧）");
+            }
+        }
+        minicard_shell::mlog!(
+            "音频面板：打开 hwnd={:?} rect=({},{},{}×{}) dpi={} 重建={} 层级={:?}",
+            self.hwnd.0, rect.x, rect.y, rect.w, rect.h, self.dpi, need_rebuild, cfg.dock.z
+        );
     }
 
     /// 收起：先把焦点还给打开前的窗口（已不存在就只藏窗），窗口再跑一遍缩小淡出
@@ -2388,7 +2546,7 @@ impl AudioPanel {
 
     /// 开合动画推进一步（通知面板 `panel_anim_step` 的同源版）：首拍把时间基预跑一帧
     ///（第一帧就不是全透明）、同步合成器变换与玻璃起雾；收起跑完才真正 SW_HIDE 并复位。
-    fn anim_step(&mut self, now: Instant, blur: f32) {
+    fn anim_step(&mut self, now: Instant, blur: f32, z: minicard_core::config::ZOrder) {
         // 先把这一拍要用的量在借用 anim 的块里算完，再动 self 其他字段（避借用打架）
         let stepped = {
             let Some(a) = self.anim.as_mut() else { return };
@@ -2444,9 +2602,13 @@ impl AudioPanel {
         // 小字号发虚，和通知面板修订六补上的「残余 Scale」是同一个病。
         // `sync_ap_pop(1,1)` 在缓存已是精确恒等时是空操作，可以每段到点都调。
         self.sync_ap_pop(1.0, 1.0);
+        // 每次显示/收起完成后都按当前 cfg.dock.z 再应用一次层级（桌面层下收起动画结束隐藏后
+        // 重插到桌面锚点上方不残留任何置顶属性；置顶档则保持置顶）
+        apply_overlay_z(self.hwnd, z);
         minicard_shell::mlog!(
-            "音频面板：{}完成",
-            if opening { "展开" } else { "收起" }
+            "音频面板：{}完成（层级 {:?}）",
+            if opening { "展开" } else { "收起" },
+            z
         );
     }
 
@@ -2568,9 +2730,9 @@ impl AudioPanel {
         }
         // 开合动画每拍推进（动画期只需同步合成器属性，不必重绘内容——内容恒满幅绘制）；
         // 静止时目标 σ 变了才写（外观页改模糊立刻跟手）。收起途中不碰快照/布局，
-        // relayout 的整窗重建也就不会在收起中途抢焦点/换窗。
+        // relayout 只会在开合动画落定后原地改高，不在收起中途抢焦点/换窗。
         if self.anim.is_some() {
-            self.anim_step(now, blur);
+            self.anim_step(now, blur, cfg.dock.z);
         } else if self.open && (self.last_sigma - blur).abs() > 0.002 {
             self.last_sigma = blur;
             self.fog_k = 1.0;
@@ -2767,15 +2929,6 @@ enum AuxLayout {
     Power,
 }
 
-impl AuxLayout {
-    fn height(&self) -> f32 {
-        match self {
-            AuxLayout::Net(l) => l.h,
-            AuxLayout::Power => minicard_cards::powerpanel::PANEL_H,
-        }
-    }
-}
-
 static AUX_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 当前打开的是哪一页：0 无 / 1 网络 / 2 电量（wndproc 只需知道是不是自己这扇窗）。
 static AUX_OPEN_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -2794,8 +2947,9 @@ fn aux_create(
     h: i32,
     dpi_sys: f32,
 ) -> Result<(HWND, Gfx, f32)> {
-    // 与音频面板完全相同的窗样式：临时前台弹层、置顶、NOREDIRECTIONBITMAP。
-    let ex = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST;
+    // 与音频面板完全相同的窗样式：可激活、NOREDIRECTIONBITMAP；创建时不绑定层级，
+    // 显示/热载时四个弹层统一按 cfg.dock.z（apply_overlay_z）决定置顶或桌面层。
+    let ex = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
     let title: Vec<u16> = "MiniCardLive · DockStatusPanel"
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -2841,8 +2995,11 @@ struct AuxPanel {
     cls: PCWSTR,
     hinst: windows::Win32::Foundation::HMODULE,
     dpi: f32,
-    /// 当前窗高（逻辑 px；宽由 kind 决定）
+    /// 当前**显示**的逻辑高度（物理窗高 = round(h·dpi/96)；页面/数据补间逐帧更新它）
     h: f32,
+    /// 当前窗口物理尺寸（与 Gfx 同步；原地 resize 只在像素尺寸真的变了时做）
+    w_px: i32,
+    h_px: i32,
     x_px: i32,
     y_px: i32,
     open: bool,
@@ -2857,17 +3014,30 @@ struct AuxPanel {
     pending_wifi: Option<(String, u64, Instant)>,
     /// 已发「断开」，等快照落定：(SSID, 发起时刻)
     pending_disconnect: Option<(String, Instant)>,
-    /// 密码视图输入态（Some = 正在输入密码；明文只在内存，收起/提交即释放）
+    /// 密码视图**活动**输入态（Some = 目标为密码页、可接受键盘/光标闪烁；明文只在内存，收起/提交/返回即释放）
     password: Option<minicard_cards::netpanel::PasswordEdit>,
     /// 密码视图对应的目标网络（连接方式/认证算法从快照拷贝，提交时一起发给 worker）
     password_target: Option<minicard_core::sysstatus::WifiNetwork>,
+    /// 返回/提交后仍在向右滑出的密码页显示快照（活动输入已丢弃；滑出动画结束即释放）
+    form_ghost: Option<minicard_cards::netpanel::PasswordEdit>,
+    /// 进入密码页前的列表滚动位置 `(scroll, scroll_target)`：返回/提交后恢复
+    scroll_saved: Option<(f32, f32)>,
     /// 已发「刷新扫描」，短暂显示「刷新中…」
     refresh_sent: Option<Instant>,
     /// 密码输入光标闪烁状态
     caret_on: bool,
     caret_at: Instant,
     last_seq: u64,
+    /// 目标页布局：Network = 列表布局（目标 List）或密码页布局（目标 Password）；Battery = Power
     layout: AuxLayout,
+    /// Network 专用：列表页的最新自适应布局（即使当前目标为密码页也持续跟随 wifi/滚动更新）
+    list_layout: minicard_cards::netpanel::Layout,
+    /// Network 专用：列表 ↔ 密码 的分页状态机（0 列表在位 … 1 密码页在位）
+    pager: minicard_cards::netpanel::Pager,
+    /// Network 专用：当前分页这一段起步时的显示逻辑高度（折返连续性的起点）
+    page_from_h: f32,
+    /// Network 专用：列表数据自身变化导致高度变化时的 160ms ease-out 补间
+    height_tw: minicard_cards::netpanel::HeightTween,
     snap: Option<minicard_core::sysstatus::SysSnapshot>,
     anim: Option<PanelAnim>,
     pop_last: (f32, f32),
@@ -2877,6 +3047,10 @@ struct AuxPanel {
     relayout_deferred: bool,
     paint_pending: bool,
     timing: DisplayTiming,
+    /// 当前统一锚点投放（Dock 实时槽位；改高度时用它保持底边固定）
+    place: Option<OverlayPlace>,
+    /// 是否已经按最终矩形建过窗（首次 show 走 rebuild；之后只在原地搬运/Gfx::resize，不重建 HWND）
+    built: bool,
 }
 
 impl AuxPanel {
@@ -2888,12 +3062,12 @@ impl AuxPanel {
         dpi_sys: f32,
     ) -> Result<Self> {
         use minicard_cards::netpanel;
-        let lay0 = AuxLayout::Net(netpanel::Layout::compute(
+        let lay0 = netpanel::Layout::compute(
             &minicard_core::sysstatus::WifiState::default(),
             0.0,
             false,
-        ));
-        let h0 = lay0.height();
+        );
+        let h0 = lay0.h;
         let s0 = dpi_sys / 96.0;
         let pw = (netpanel::PANEL_W * s0).round() as i32;
         let ph = (h0 * s0).round() as i32;
@@ -2907,6 +3081,8 @@ impl AuxPanel {
             hinst,
             dpi,
             h: h0,
+            w_px: pw,
+            h_px: ph,
             x_px: 0,
             y_px: 0,
             open: false,
@@ -2920,11 +3096,17 @@ impl AuxPanel {
             pending_disconnect: None,
             password: None,
             password_target: None,
+            form_ghost: None,
+            scroll_saved: None,
             refresh_sent: None,
             caret_on: true,
             caret_at: Instant::now(),
             last_seq: 0,
-            layout: lay0,
+            layout: AuxLayout::Net(lay0.clone()),
+            list_layout: lay0,
+            pager: netpanel::Pager::new(),
+            page_from_h: h0,
+            height_tw: netpanel::HeightTween::new(h0),
             snap: None,
             anim: None,
             pop_last: (1.0, 1.0),
@@ -2934,6 +3116,8 @@ impl AuxPanel {
             relayout_deferred: false,
             paint_pending: false,
             timing: crate::display::detect(hwnd),
+            place: None,
+            built: false,
         })
     }
 
@@ -2941,23 +3125,28 @@ impl AuxPanel {
         self.dpi / 96.0
     }
 
-    fn compute_layout(&self, kind: AuxKind, snap: &minicard_core::sysstatus::SysSnapshot) -> AuxLayout {
-        match kind {
-            AuxKind::Network => {
-                AuxLayout::Net(minicard_cards::netpanel::Layout::compute(
-                    &snap.wifi,
-                    self.scroll,
-                    self.password.is_some(),
-                ))
-            }
-            AuxKind::Battery => AuxLayout::Power,
+    /// 当前物理窗高对应的显示逻辑高度（按设备像素取整后的真实落地值）。
+    fn displayed_h(&self) -> f32 {
+        self.h_px as f32 * 96.0 / self.dpi.max(1.0)
+    }
+
+    /// 目标页布局高度：列表页 = 自适应列表高；密码页 = 固定 FORM_H；电量页 = 108。
+    fn target_page_h(&self) -> f32 {
+        match self.kind {
+            AuxKind::Battery => minicard_cards::powerpanel::PANEL_H,
+            AuxKind::Network => match self.pager.target() {
+                minicard_cards::netpanel::Page::List => self.list_layout.h,
+                minicard_cards::netpanel::Page::Password => minicard_cards::netpanel::FORM_H,
+            },
         }
     }
 
-    /// 整窗新建到指定 rect（与 AudioPanel::rebuild 同一防御口径：新窗出生即最终位置）。
-    fn rebuild(&mut self, x: i32, y: i32, w_px: i32, h_px: i32, cfg: &Config, blur: f32) -> bool {
-        let Ok((hwnd, gfx, dpi)) = aux_create(self.cls, self.hinst, cfg, blur, x, y, w_px, h_px, self.dpi)
-        else {
+    /// 整窗新建到最终 rect（首次显示 / 换屏 DPI 变化专用）：新窗出生即最终位置/尺寸。
+    /// 不碰逻辑状态（打开页、密码输入、滚动、pager 进度由调用方保留）。
+    fn rebuild(&mut self, rect: OverlayRect, place: OverlayPlace, cfg: &Config, blur: f32) -> bool {
+        let Ok((hwnd, gfx, dpi)) = aux_create(
+            self.cls, self.hinst, cfg, blur, rect.x, rect.y, rect.w, rect.h, place.dpi,
+        ) else {
             minicard_shell::mlog!("状态面板：重建窗口失败，保留旧窗");
             return false;
         };
@@ -2971,8 +3160,13 @@ impl AuxPanel {
         self.hwnd = hwnd;
         self.gfx = Some(gfx);
         self.dpi = dpi;
-        self.x_px = x;
-        self.y_px = y;
+        self.x_px = rect.x;
+        self.y_px = rect.y;
+        self.w_px = rect.w;
+        self.h_px = rect.h;
+        self.place = Some(place);
+        self.anchor = rect.anchor;
+        self.built = true;
         self.last_sigma = blur;
         self.fog_k = 1.0;
         self.pop_last = (1.0, 1.0);
@@ -2986,55 +3180,311 @@ impl AuxPanel {
         true
     }
 
-    /// 按新快照重算布局；高度变了就整窗新建并保持底边不动（页面底贴 Dock 上方）。
-    fn relayout(&mut self, snap: &minicard_core::sysstatus::SysSnapshot, blur: f32, cfg: &Config) {
-        let lay = self.compute_layout(self.kind, snap);
-        let new_h = lay.height();
-        // 开合动画中不换窗（会打断缩放/透明度）；落定后由 tick 补做
-        if self.open && self.anim.is_some() && (new_h - self.h).abs() >= 0.5 {
-            self.relayout_deferred = true;
-            return;
-        }
-        if let AuxLayout::Net(l) = &lay {
-            // 密码视图没有列表：保留进入前的滚动量，取消后原样回到列表位置
-            if l.form.is_none() {
-                self.scroll = l.scroll;
-                self.scroll_target = self.scroll_target.clamp(0.0, l.scroll_max);
-            }
-        }
-        self.layout = lay;
-        if (new_h - self.h).abs() < 0.5 || !self.open {
-            self.h = new_h;
-            self.relayout_deferred = false;
-            return;
-        }
-        self.relayout_deferred = false;
-        let s = self.scale();
-        let w_px = (self.kind.width() * s).round() as i32;
-        let h_px = (new_h * s).round() as i32;
-        let old_bottom = self.y_px + (self.h * s).round() as i32;
-        let new_y = old_bottom - h_px;
-        self.h = new_h;
-        self.anchor.1 = new_h;
-        if self.rebuild(self.x_px, new_y, w_px, h_px, cfg, blur) {
+    /// 已建好的窗口原地搬到新矩形：`SetWindowPos` 改外框（保持底边/布局）→ 尺寸真的变了才
+    /// `Gfx::resize` 原地调整交换链缓冲、D2D 目标、合成 surface 与圆角裁剪。
+    /// 不销毁 HWND、不建新 Gfx、不重排/重建内容；逻辑状态原样保留。
+    fn apply_geometry(&mut self, rect: OverlayRect, logical_h: f32, source: &str) {
+        let size_changed = rect.w != self.w_px || rect.h != self.h_px;
+        let moved = rect.x != self.x_px || rect.y != self.y_px;
+        if moved || size_changed {
             unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
-            activate_audio_panel(self.hwnd);
-            apply_z(self.hwnd, minicard_core::config::ZOrder::Top);
+        }
+        if size_changed {
+            if let Some(g) = self.gfx.as_mut() {
+                if let Err(e) = g.resize(rect.w.max(1) as u32, rect.h.max(1) as u32, self.dpi) {
+                    minicard_shell::mlog!(
+                        "状态面板原地 Gfx::resize({}×{}) 失败: {e:?}",
+                        rect.w,
+                        rect.h
+                    );
+                }
+            }
+        }
+        self.x_px = rect.x;
+        self.y_px = rect.y;
+        self.w_px = rect.w;
+        self.h_px = rect.h;
+        self.h = logical_h;
+        self.anchor = rect.anchor;
+        if overlay_trace() || std::env::var_os("MC_AUX_TRACE").is_some() {
+            minicard_shell::mlog!(
+                "overlay trace: aux {:?} {source} hwnd={:?} rect=({},{},{}×{}) h={logical_h:.2} size_changed={size_changed}",
+                self.kind, self.hwnd.0, rect.x, rect.y, rect.w, rect.h
+            );
         }
     }
 
-    /// 打开指定页：锚在对应状态格上方，弹出动画/玻璃起雾与音频面板同一条曲线。
-    fn show(
+    /// 按当前 `place` 把窗口调到显示高度 `new_h`（原地；用于分页/数据高度补间逐帧）。
+    fn apply_height_now(&mut self, new_h: f32, source: &str) -> bool {
+        let Some(place) = self.place else {
+            self.h = new_h;
+            return false;
+        };
+        if !self.built || (self.dpi - place.dpi).abs() > 0.01 {
+            self.h = new_h;
+            return false;
+        }
+        let rect = place.rect(self.kind.width(), new_h);
+        self.apply_geometry(rect, new_h, source);
+        true
+    }
+
+    /// Dock 实时跟随（主循环每拍、tick 之前调）：开着或仍在收起动画中的都按统一锚点移动；
+    /// 只 `SWP_NOSIZE` 搬窗并同步弹入锚点，不重画内容、不动焦点。锚点消失 → 正常收起（归焦点）。
+    fn follow(&mut self, place: Option<OverlayPlace>) {
+        if !self.open && self.anim.is_none() {
+            return;
+        }
+        let Some(place) = place else {
+            self.hide();
+            return;
+        };
+        self.place = Some(place);
+        let rect = place.rect(self.kind.width(), self.h);
+        let mut moved = false;
+        if rect.x != self.x_px || rect.y != self.y_px {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    rect.x,
+                    rect.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            self.x_px = rect.x;
+            self.y_px = rect.y;
+            moved = true;
+        }
+        self.anchor = rect.anchor;
+        if moved && overlay_trace() {
+            minicard_shell::mlog!(
+                "overlay trace: aux {:?} follow hwnd={:?} -> ({},{}) h={:.2} anchor=({:.2},{:.2})",
+                self.kind,
+                self.hwnd.0,
+                rect.x,
+                rect.y,
+                self.h,
+                self.anchor.0,
+                self.anchor.1
+            );
+        }
+    }
+
+    /// 页面/数据动画在途时换屏：先让**目标页**精确落位（保留打开页/密码输入/滚动位置，不重播开合），
+    /// 再重建一次 Gfx 到新 DPI 的最终矩形。开合弹入/收起动画（`PanelAnim`）保持原进度继续。
+    fn on_display_changed(&mut self, place: Option<OverlayPlace>, cfg: &Config, blur: f32) {
+        let active = self.open || self.anim.is_some();
+        if !active {
+            return;
+        }
+        let Some(place) = place else {
+            self.hide();
+            return;
+        };
+        let now = Instant::now();
+        if self.kind == AuxKind::Network {
+            // 页面切换若在途：直接让逻辑目标页落位（目标页 = 用户已选定的页，不丢密码输入态）。
+            // `finish` 把位置精确落到当前 leg 的目标；不重播打开/分页动画。
+            if self.pager.is_animating() {
+                self.pager.finish();
+            }
+            // 滑出用的旧密码页快照不再需要：落位后只剩目标页（目标 Password 时活动密码仍在 password）
+            self.form_ghost = None;
+            // 用当前快照重算目标页布局（新工作区/新 DPI 下的最终布局）
+            if let Some(snap) = self.snap.clone() {
+                self.relayout(&snap, blur, cfg);
+            }
+            // 直接落在最终高度（不走数据补间；尺寸变化由下面的原地 resize/重建一次完成）
+            let target_h = self.target_page_h();
+            self.layout = AuxLayout::Net(match self.pager.target() {
+                minicard_cards::netpanel::Page::List => self.list_layout.clone(),
+                minicard_cards::netpanel::Page::Password => {
+                    match self.snap.as_ref() {
+                        Some(s) => minicard_cards::netpanel::Layout::compute(&s.wifi, 0.0, true),
+                        None => minicard_cards::netpanel::Layout::compute(
+                            &minicard_core::sysstatus::WifiState::default(),
+                            0.0,
+                            true,
+                        ),
+                    }
+                }
+            });
+            self.h = target_h;
+            self.height_tw.snap(target_h);
+        } else {
+            self.layout = AuxLayout::Power;
+            self.h = minicard_cards::powerpanel::PANEL_H;
+            self.height_tw.snap(self.h);
+        }
+        self.relayout_deferred = false;
+        if (place.dpi - self.dpi).abs() <= 0.01 && self.built {
+            // 同 DPI（仅换屏/工作区变化）：不重建 Gfx，原地应用最终矩形即可
+            self.place = Some(place);
+            let rect = place.rect(self.kind.width(), self.h);
+            self.apply_geometry(rect, self.h, "display");
+            return;
+        }
+        let rect = place.rect(self.kind.width(), self.h);
+        self.recreate_for_dpi_rect(rect, place, cfg, blur, now);
+    }
+
+    /// 真正的一次性 DPI 重建：新 Gfx 在新 DPI 的最终矩形上，保留逻辑态与开合动画进度。
+    fn recreate_for_dpi_rect(
         &mut self,
-        kind: AuxKind,
-        anchor_cx_px: i32,
-        bar_top_px: i32,
-        work: (i32, i32, i32, i32),
+        rect: OverlayRect,
+        place: OverlayPlace,
         cfg: &Config,
         blur: f32,
+        now: Instant,
     ) {
+        let was_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let was_fg = unsafe { GetForegroundWindow() == self.hwnd };
+        let old_anim = self.anim.clone();
+        let old_hwnd = self.hwnd.0;
+        let Ok((hwnd, gfx, dpi)) = aux_create(
+            self.cls, self.hinst, cfg, blur, rect.x, rect.y, rect.w, rect.h, place.dpi,
+        ) else {
+            minicard_shell::mlog!("状态面板：DPI 变化重建失败，保留旧窗");
+            return;
+        };
+        if let Some(old) = &self.gfx {
+            old.detach();
+        }
+        self.gfx = None;
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+        self.hwnd = hwnd;
+        self.gfx = Some(gfx);
+        self.dpi = dpi;
+        self.x_px = rect.x;
+        self.y_px = rect.y;
+        self.w_px = rect.w;
+        self.h_px = rect.h;
+        self.place = Some(place);
+        self.anchor = rect.anchor;
+        self.built = true;
+        self.timing = crate::display::detect(self.hwnd);
+        self.sb_drag = None;
+        self.pop_last = (1.0, 1.0);
+        self.paint_pending = true;
+        self.relayout_deferred = false;
+        AUX_CAPTURED.store(false, Ordering::Relaxed);
+        AUX_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        self.anim = old_anim;
+        if let Some(a) = self.anim.as_ref() {
+            let opening = a.to >= 0.5;
+            let u = (now.duration_since(a.t0).as_secs_f32() / a.secs.max(1e-4)).clamp(0.0, 1.0);
+            let fog = panel_fog_k(if opening { u } else { 1.0 - u });
+            let (scale, alpha) = panel_pop_at(a, now);
+            if let Some(g) = self.gfx.as_ref() {
+                g.set_backdrop_sigma(blur * fog);
+            }
+            self.last_sigma = blur * fog;
+            self.fog_k = fog;
+            self.sync_aux_pop(scale, alpha);
+        } else {
+            self.last_sigma = blur;
+            self.fog_k = 1.0;
+        }
+        minicard_shell::mlog!(
+            "状态面板：DPI/换屏重建 {:?} hwnd={:?} → {:?} rect=({},{},{}×{}) dpi={} 保留 open={} pager_target={:?} pos={:.2}",
+            self.kind, old_hwnd, self.hwnd.0, rect.x, rect.y, rect.w, rect.h, self.dpi, self.open,
+            self.pager.target(), self.pager.position()
+        );
+        if was_visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            if was_fg {
+                activate_panel_on_layer(self.hwnd, cfg.dock.z);
+            } else {
+                apply_overlay_z(self.hwnd, cfg.dock.z);
+            }
+        }
+    }
+
+    /// 按新快照重算布局并更新目标高度：
+    /// * 目标为密码页：窗口高固定 FORM_H，不随 wifi 数据变化；
+    /// * 目标为列表页：数据变化导致高度变化时启动 160ms ease-out 高度补间（原地 resize）；
+    /// * 开合弹入/收起动画期间不做 resize，记 `relayout_deferred`，落定后 tick 补做；
+    /// * 页面切换动画期间高度由 Pager 的同一条 leg 驱动（tick 里做），这里只更新目标布局。
+    fn relayout(&mut self, snap: &minicard_core::sysstatus::SysSnapshot, _blur: f32, _cfg: &Config) {
+        use minicard_cards::netpanel::{self, Page};
+        match self.kind {
+            AuxKind::Battery => {
+                self.layout = AuxLayout::Power;
+                let desired = minicard_cards::powerpanel::PANEL_H;
+                if (desired - self.h).abs() >= 0.5 && self.open && self.anim.is_none() {
+                    self.height_tw.retarget(desired, netpanel::DATA_HEIGHT_MS);
+                } else if !self.height_tw.animating() {
+                    self.h = desired;
+                    self.height_tw.snap(desired);
+                }
+            }
+            AuxKind::Network => {
+                let list = netpanel::Layout::compute(&snap.wifi, self.scroll, false);
+                self.scroll = list.scroll;
+                self.scroll_target = self.scroll_target.clamp(0.0, list.scroll_max);
+                self.list_layout = list;
+                let target = self.pager.target();
+                self.layout = AuxLayout::Net(match target {
+                    Page::List => self.list_layout.clone(),
+                    Page::Password => netpanel::Layout::compute(&snap.wifi, 0.0, true),
+                });
+                let desired = match target {
+                    Page::List => self.list_layout.h,
+                    Page::Password => netpanel::FORM_H,
+                };
+                self.relayout_deferred = false;
+                if !self.open {
+                    self.h = desired;
+                    self.height_tw.snap(desired);
+                    return;
+                }
+                // 页面切换动画在途：高度由 tick 的 page_height_at 驱动，目标页高取最新布局
+                if self.pager.is_animating() {
+                    self.height_tw.snap(self.h);
+                    return;
+                }
+                // 开合弹入/收起动画期间沿用推迟策略，等开合结束再补做（避免打断合成变换）
+                if self.anim.is_some() && (desired - self.h).abs() >= 0.5 {
+                    self.relayout_deferred = true;
+                    return;
+                }
+                if self.height_tw.animating() {
+                    if (self.height_tw.target() - desired).abs() < 0.01 {
+                        return; // 正在追同一个目标：不重启补间
+                    }
+                } else if (desired - self.h).abs() < 0.5 {
+                    self.h = desired;
+                    self.height_tw.snap(desired);
+                    return;
+                }
+                // 从当前显示高度出发平滑追到新目标（同目标不重复起播；半途改目标连续折返）
+                self.height_tw.retarget(desired, netpanel::DATA_HEIGHT_MS);
+            }
+        }
+    }
+
+    /// 打开指定页：按统一锚点投放（当前 Dock 帧的对应状态格中线/条顶 + 工作区夹紧），
+    /// 首次显示整窗新建在最终 rect，之后复用同一 HWND/Gfx 原地摆放/resize。
+    /// 弹出动画/玻璃起雾与音频面板同一条曲线；与通知/音频面板互斥由调用方保证。
+    fn show(&mut self, kind: AuxKind, place: OverlayPlace, cfg: &Config, blur: f32) {
+        use minicard_cards::netpanel;
         sys_init();
         self.kind = kind;
         // 打开即取新鲜数据：网络页发 Wi-Fi 扫描 + 立刻重采网络/电量；电量页立刻重采一次电量
@@ -3066,21 +3516,37 @@ impl AuxPanel {
         self.pending_disconnect = None;
         self.password = None;
         self.password_target = None;
+        self.form_ghost = None;
+        self.scroll_saved = None;
         self.refresh_sent = None;
         self.caret_on = true;
         self.caret_at = Instant::now();
-        self.hover = minicard_cards::netpanel::Hover::None;
-        let lay = self.compute_layout(kind, &snap);
-        self.h = lay.height();
-        self.layout = lay;
-        let s = self.dpi / 96.0;
-        let w_px = (kind.width() * s).round() as i32;
-        let h_px = (self.h * s).round() as i32;
-        let gap_px = (minicard_cards::dock::PANEL_GAP * s).round() as i32;
-        let x = (anchor_cx_px - w_px / 2).clamp(work.0, (work.2 - w_px).max(work.0));
-        let y = (bar_top_px - gap_px - h_px).max(work.1);
-        let anchor_x = ((anchor_cx_px - x) as f32 / s).clamp(6.0, kind.width() - 6.0);
-        self.anchor = (anchor_x, self.h);
+        self.hover = netpanel::Hover::None;
+        self.pager.reset();
+        self.relayout_deferred = false;
+        // 每次打开从列表页开始（电量页则是固定 Power 布局）
+        let shown_h = match kind {
+            AuxKind::Network => {
+                let list = netpanel::Layout::compute(&snap.wifi, 0.0, false);
+                self.list_layout = list.clone();
+                self.layout = AuxLayout::Net(list.clone());
+                self.page_from_h = list.h;
+                self.height_tw.snap(list.h);
+                list.h
+            }
+            AuxKind::Battery => {
+                self.layout = AuxLayout::Power;
+                self.h = minicard_cards::powerpanel::PANEL_H;
+                self.page_from_h = self.h;
+                self.height_tw.snap(self.h);
+                self.h
+            }
+        };
+        self.h = shown_h;
+        let rect = place.rect(kind.width(), shown_h);
+        self.place = Some(place);
+        self.anchor = rect.anchor;
+        // 起点进度/透明度（必须在可能的整窗重建前读）：隐藏 = 0/0.18；收起途中反向 = 当前值；已开着 = 1/1
         let now = Instant::now();
         let was_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
         let (cur, alpha_from) = if !was_visible {
@@ -3095,7 +3561,17 @@ impl AuxPanel {
         if fg != AUX_HWND.load(Ordering::Relaxed) && fg != APANEL_HWND.load(Ordering::Relaxed) {
             self.prev_fg = fg;
         }
-        self.rebuild(x, y, w_px, h_px, cfg, blur);
+        let need_rebuild = !self.built || (self.dpi - place.dpi).abs() > 0.01;
+        if need_rebuild {
+            if !self.rebuild(rect, place, cfg, blur) {
+                return;
+            }
+            self.pop_last = (1.0, 1.0);
+            self.anchor = rect.anchor;
+        } else {
+            self.apply_geometry(rect, shown_h, "show");
+        }
+        // 开合动画：先锁步落到起位再 ShowWindow；新开时玻璃 σ 归零起雾
         if cur < 0.999 {
             self.anim = Some(PanelAnim {
                 t0: now,
@@ -3119,16 +3595,40 @@ impl AuxPanel {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
         }
-        activate_audio_panel(self.hwnd);
-        apply_z(self.hwnd, minicard_core::config::ZOrder::Top);
+        // 显示/激活后统一按 cfg.dock.z 定位层级，并在桌面层下确认焦点仍在面板上
+        activate_panel_on_layer(self.hwnd, cfg.dock.z);
         self.open = true;
-        self.relayout_deferred = false;
         self.paint_pending = true;
         AUX_OPEN_KIND.store(kind.code(), Ordering::Relaxed);
         AUX_CAPTURED.store(false, Ordering::Relaxed);
+        // 验收取证（仅设了环境变量时）：从打开起逐帧读回 BGRA 序列（配 --exit-after 收尾）
+        if let Ok(dir) = std::env::var("MC_AUX_DUMP_SEQ") {
+            if self.gfx.as_ref().is_some_and(|g| g.dump_seq.is_none()) {
+                let p = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&p).ok();
+                let n = std::env::var("MC_AUX_DUMP_SEQ_N")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(260);
+                if let Some(g) = self.gfx.as_mut() {
+                    g.dump_seq = Some(p);
+                    g.dump_seq_idx.set(0);
+                    g.dump_seq_left.set(n);
+                }
+                minicard_shell::mlog!("状态面板：逐帧读回已开启（{n} 帧）");
+            }
+        }
         minicard_shell::mlog!(
-            "状态面板：打开{}",
-            if kind == AuxKind::Network { "网络页" } else { "电量页" }
+            "状态面板：打开{} hwnd={:?} rect=({},{},{}×{}) h={shown_h:.1} dpi={} 重建={} 层级={:?}",
+            if kind == AuxKind::Network { "网络页" } else { "电量页" },
+            self.hwnd.0,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            self.dpi,
+            need_rebuild,
+            cfg.dock.z
         );
     }
 
@@ -3155,8 +3655,12 @@ impl AuxPanel {
         self.pending_disconnect = None;
         self.password = None;
         self.password_target = None;
+        self.form_ghost = None;
+        self.scroll_saved = None;
         self.refresh_sent = None;
         self.relayout_deferred = false;
+        self.pager.reset();
+        self.height_tw.snap(self.h);
         AUX_OPEN_KIND.store(0, Ordering::Relaxed);
         AUX_CAPTURED.store(false, Ordering::Relaxed);
         if restore_focus {
@@ -3215,17 +3719,27 @@ impl AuxPanel {
     }
 
     fn paint(&self, te: &TextEngine, pal: &Palette) {
+        use minicard_cards::netpanel;
         let Some(g) = &self.gfx else { return };
         let Some(snap) = &self.snap else { return };
-        match (self.kind, &self.layout) {
-            (AuxKind::Network, AuxLayout::Net(lay)) => {
-                let ui = self.ui_state();
-                let _ = minicard_cards::netpanel::paint(g, te, pal, &snap.net, &snap.wifi, lay, &ui);
-            }
-            (AuxKind::Battery, _) => {
-                let _ = minicard_cards::powerpanel::paint(g, te, pal, &snap.power);
-            }
-            _ => {}
+        if self.kind == AuxKind::Network {
+            let ui = self.ui_state();
+            // 密码页要画的内容：活动输入态；返回/提交后滑出动画期间用暂存快照
+            let form_edit: Option<&minicard_cards::netpanel::PasswordEdit> =
+                self.password.as_ref().or(self.form_ghost.as_ref());
+            let form_layout = netpanel::password_layout();
+            let (list_dx, form_dx) = self.pager.offsets();
+            let view = netpanel::View {
+                ui: &ui,
+                list: &self.list_layout,
+                form: form_edit.map(|e| (&form_layout, e)),
+                height: self.h,
+                list_dx,
+                form_dx,
+            };
+            let _ = netpanel::paint(g, te, pal, &snap.net, &snap.wifi, &view);
+        } else {
+            let _ = minicard_cards::powerpanel::paint(g, te, pal, &snap.power);
         }
     }
 
@@ -3243,8 +3757,8 @@ impl AuxPanel {
         self.pop_last = target;
     }
 
-    /// 开合动画推进（与修复后的 AudioPanel::anim_step 同一口径：到点精确复位 σ 与变换）。
-    fn anim_step(&mut self, now: Instant, blur: f32) {
+    /// 开合动画推进（与 AudioPanel::anim_step 同一口径：到点精确复位 σ 与变换，并按 cfg.dock.z 复套层级）。
+    fn anim_step(&mut self, now: Instant, blur: f32, z: minicard_core::config::ZOrder) {
         let stepped = {
             let Some(a) = self.anim.as_mut() else { return };
             if !a.anchored {
@@ -3287,17 +3801,23 @@ impl AuxPanel {
         }
         self.fog_k = 1.0;
         self.sync_aux_pop(1.0, 1.0);
+        apply_overlay_z(self.hwnd, z);
         minicard_shell::mlog!(
-            "状态面板：{}完成{}",
+            "状态面板：{}完成{}（层级 {:?}）",
             if opening { "展开" } else { "收起" },
-            if self.kind == AuxKind::Network { "（网络页）" } else { "（电量页）" }
+            if self.kind == AuxKind::Network { "（网络页）" } else { "（电量页）" },
+            z
         );
     }
 
     fn wants_frame(&self) -> bool {
         self.anim.is_some()
-            || (self.open
-                && ((self.scroll - self.scroll_target).abs() > 0.05 || self.password.is_some()))
+            || self.kind == AuxKind::Network
+                && (self.pager.is_animating()
+                    || self.height_tw.animating()
+                    || (self.open
+                        && ((self.scroll - self.scroll_target).abs() > 0.05
+                            || self.password.is_some())))
     }
 
     fn frame_step(&self) -> Duration {
@@ -3315,10 +3835,11 @@ impl AuxPanel {
         }
     }
 
-    /// 每循环一拍调用：快照变/hover 变才重绘；拖动滚动条与滚动趋近按显示帧走。
+    /// 每循环一拍调用：快照变/hover 变才重绘；分页与高度补间按显示帧推进；
+    /// 高度变化只原地 SetWindowPos + Gfx::resize + 重绘，不重建 HWND。
     fn tick(&mut self, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) -> bool {
         use minicard_cards::audiopanel as ap;
-        use minicard_cards::netpanel;
+        use minicard_cards::netpanel::{self, Page};
         use minicard_core::sysstatus::NetState;
         if !self.open && self.anim.is_none() {
             self.last_tick = Instant::now();
@@ -3326,8 +3847,57 @@ impl AuxPanel {
         }
         let now = Instant::now();
         let mut dirty = false;
-        let dt = self.last_tick.elapsed().as_secs_f32();
+        let dt_s = self.last_tick.elapsed().as_secs_f32();
+        let dt_ms = dt_s * 1000.0;
         self.last_tick = now;
+
+        // ── 分页 / 高度补间推进（只在打开态；关闭/收起中冻结内容，仅跑 pop 收起）────────
+        if self.open && self.kind == AuxKind::Network {
+            if self.pager.is_animating() {
+                self.pager.advance(dt_ms);
+                if self.pager.is_animating() {
+                    // 高度与水平进度共用同一条 leg 的 ease-out cubic；中点连续、底边固定
+                    let target_h = self.target_page_h();
+                    let e = self.pager.leg_eased();
+                    let new_h = netpanel::page_height_at(self.page_from_h, target_h, e);
+                    self.h = new_h;
+                    let _ = self.apply_height_now(new_h, "page");
+                } else {
+                    // 完成帧：目标页在窗内、位移精确 0/±W、高度精确等于目标布局高度
+                    let target = self.pager.target();
+                    if target == Page::List {
+                        self.form_ghost = None;
+                    }
+                    let target_h = self.target_page_h();
+                    self.h = target_h;
+                    self.height_tw.snap(target_h);
+                    let _ = self.apply_height_now(target_h, "page-done");
+                    // 终态精确复位绘制变换（滑动位移/缩放一律归恒等；弹入合成层若已结束也确认为恒等）
+                    if let Some(g) = self.gfx.as_ref() {
+                        g.reset_transform();
+                    }
+                    if self.anim.is_none() {
+                        self.sync_aux_pop(1.0, 1.0);
+                    }
+                    if std::env::var_os("MC_AUX_TRACE").is_some() {
+                        minicard_shell::mlog!(
+                            "状态面板：分页完成 target={:?} h={target_h:.1} hwnd={:?} offsets={:?}",
+                            target,
+                            self.hwnd.0,
+                            self.pager.offsets()
+                        );
+                    }
+                }
+                dirty = true;
+            } else if self.height_tw.animating() {
+                self.height_tw.advance(dt_ms);
+                let new_h = self.height_tw.value();
+                self.h = new_h;
+                let _ = self.apply_height_now(new_h, "data");
+                dirty = true;
+            }
+        }
+
         if self.open {
             let snap = sys_snapshot().unwrap_or_default();
             if snap.seq != self.last_seq {
@@ -3361,16 +3931,10 @@ impl AuxPanel {
                 self.snap = Some(snap.clone());
                 self.relayout(&snap, blur, cfg);
                 dirty = true;
-            } else if self
-                .pending_wifi
-                .as_ref()
-                    .is_some_and(|(_, _, t)| {
-                        t.elapsed()
-                            > Duration::from_secs(
-                                minicard_core::sysstatus::WIFI_CONNECT_TIMEOUT_SECS + 1,
-                            )
-                    })
-            {
+            } else if self.pending_wifi.as_ref().is_some_and(|(_, _, t)| {
+                t.elapsed()
+                    > Duration::from_secs(minicard_core::sysstatus::WIFI_CONNECT_TIMEOUT_SECS + 1)
+            }) {
                 self.pending_wifi = None;
                 dirty = true;
             }
@@ -3391,7 +3955,7 @@ impl AuxPanel {
                     self.refresh_sent = None;
                     dirty = true;
                 }
-                // 密码输入光标闪烁（只在密码视图走帧节拍）
+                // 密码输入光标闪烁（目标为密码页 / 活动密码输入时才走帧节拍）
                 if self.password.is_some()
                     && now.duration_since(self.caret_at) >= Duration::from_millis(530)
                 {
@@ -3399,34 +3963,36 @@ impl AuxPanel {
                     self.caret_on = !self.caret_on;
                     dirty = true;
                 }
-                let scroll_max = match &self.layout {
-                    AuxLayout::Net(l) => l.scroll_max,
-                    _ => 0.0,
-                };
-                self.scroll_target = self.scroll_target.clamp(0.0, scroll_max);
-                // 密码视图没有列表：保留列表滚动量，不做趋近/重算
-                if self.password.is_none()
-                    && self.sb_drag.is_none()
-                    && (self.scroll - self.scroll_target).abs() > 0.05
-                {
-                    let next = ap::scroll_approach(self.scroll, self.scroll_target, dt);
-                    if (next - self.scroll).abs() > 0.01 {
-                        self.scroll = next;
-                        if let Some(snap) = self.snap.clone() {
-                            let lay = netpanel::Layout::compute(&snap.wifi, self.scroll, false);
+                // 列表滚动只在目标为列表页且没有页面滑动时进行（密码页冻结滚动；返回/提交恢复原位）
+                let on_list = self.pager.target() == Page::List;
+                let can_scroll = on_list && !self.pager.is_animating();
+                if can_scroll {
+                    let smax = self.list_layout.scroll_max;
+                    self.scroll_target = self.scroll_target.clamp(0.0, smax);
+                    let mut lay_changed = false;
+                    if self.sb_drag.is_none() && (self.scroll - self.scroll_target).abs() > 0.05 {
+                        let next = ap::scroll_approach(self.scroll, self.scroll_target, dt_s);
+                        if (next - self.scroll).abs() > 0.01 {
+                            self.scroll = next;
+                            if let Some(s) = self.snap.clone() {
+                                let lay = netpanel::Layout::compute(&s.wifi, self.scroll, false);
+                                self.scroll = lay.scroll;
+                                self.list_layout = lay;
+                                lay_changed = true;
+                            }
+                        }
+                    } else if self.sb_drag.is_none() && (self.scroll - self.scroll_target).abs() > 0.0 {
+                        self.scroll = self.scroll_target;
+                        if let Some(s) = self.snap.clone() {
+                            let lay = netpanel::Layout::compute(&s.wifi, self.scroll, false);
                             self.scroll = lay.scroll;
-                            self.layout = AuxLayout::Net(lay);
-                            dirty = true;
+                            self.list_layout = lay;
+                            lay_changed = true;
                         }
                     }
-                } else if self.password.is_none() && self.sb_drag.is_none() {
-                    if (self.scroll - self.scroll_target).abs() > 0.0 {
-                        self.scroll = self.scroll_target;
-                        if let Some(snap) = self.snap.clone() {
-                            let lay = netpanel::Layout::compute(&snap.wifi, self.scroll, false);
-                            self.scroll = lay.scroll;
-                            self.layout = AuxLayout::Net(lay);
-                        }
+                    if lay_changed {
+                        self.layout = AuxLayout::Net(self.list_layout.clone());
+                        dirty = true;
                     }
                 }
                 if self.sb_drag.is_some() {
@@ -3451,7 +4017,7 @@ impl AuxPanel {
             }
         }
         if self.anim.is_some() {
-            self.anim_step(now, blur);
+            self.anim_step(now, blur, cfg.dock.z);
         } else if self.open && (self.last_sigma - blur).abs() > 0.002 {
             self.last_sigma = blur;
             self.fog_k = 1.0;
@@ -3473,12 +4039,16 @@ impl AuxPanel {
     }
 
     fn on_down(&mut self, x: f32, y: f32, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) {
-        use minicard_cards::netpanel;
+        use minicard_cards::netpanel::{self, Page};
         use minicard_core::sysstatus::WifiConnectKind;
         if self.kind != AuxKind::Network {
             return;
         }
         let Some(snap) = self.snap.clone() else { return };
+        // 滑动期间禁用按钮点击（避免点到运动中的控件）；目标页决定命中哪一页的控件
+        if self.pager.is_animating() {
+            return;
+        }
         let editing = self.password.is_some();
         let (hover, sb_hit) = {
             let AuxLayout::Net(lay) = &self.layout else { return };
@@ -3488,8 +4058,8 @@ impl AuxPanel {
                 lay.scrollbar_at(x, y),
             )
         };
-        // ── 密码视图：只认显示/隐藏、取消、连接；点输入框重置光标闪烁 ──
-        if editing {
+        // ── 密码视图：只认显示/隐藏、头部返回、连接；点输入框重置光标闪烁 ──
+        if editing && self.pager.target() == Page::Password {
             if self.password.is_none() {
                 return;
             }
@@ -3502,7 +4072,7 @@ impl AuxPanel {
                     self.caret_on = true;
                     self.paint(te, pal);
                 }
-                netpanel::Hover::PasswordCancel => self.cancel_password(te, pal, blur, cfg),
+                netpanel::Hover::PasswordBack => self.back_to_list(te, pal, blur, cfg),
                 netpanel::Hover::PasswordSubmit => self.submit_password(te, pal, blur, cfg),
                 _ => {
                     self.caret_at = Instant::now();
@@ -3512,7 +4082,7 @@ impl AuxPanel {
             }
             return;
         }
-        // ── 列表视图 ──
+        // ── 列表视图（目标为列表页）──
         match hover {
             // 滚动条优先：拖手柄 / 点轨道翻页（连接中也可滚动看其它网络）
             netpanel::Hover::Scrollbar => {
@@ -3524,13 +4094,10 @@ impl AuxPanel {
                         AUX_CAPTURED.store(true, Ordering::Relaxed);
                     }
                     netpanel::ScrollbarHit::PageUp | netpanel::ScrollbarHit::PageDown => {
-                        let (page, smax) = match &self.layout {
-                            AuxLayout::Net(l) => (
-                                (l.rows_view.bottom - l.rows_view.top) * 0.9,
-                                l.scroll_max,
-                            ),
-                            _ => return,
-                        };
+                        let (page, smax) = (
+                            (self.list_layout.rows_view.bottom - self.list_layout.rows_view.top) * 0.9,
+                            self.list_layout.scroll_max,
+                        );
                         let dir = if matches!(hit, netpanel::ScrollbarHit::PageUp) { -1.0 } else { 1.0 };
                         self.scroll_target = (self.scroll_target + dir * page).clamp(0.0, smax);
                     }
@@ -3561,14 +4128,14 @@ impl AuxPanel {
                 }
                 match minicard_core::sysstatus::wifi_connect_kind(n.has_profile, n.secured) {
                     WifiConnectKind::NeedPassword => {
-                        // 个人认证：进密码视图（企业认证 hover_at 已判不可点）
+                        // 个人认证：进入密码页（企业认证 hover_at 已判不可点）
                         if minicard_core::sysstatus::wifi_password_supported(n.auth) {
                             self.open_password(n.clone(), te, pal, blur, cfg);
                         }
                     }
                     _ => {
                         // 已保存配置的网络用系统返回的 profile 名连接（用户可改名，不一定等于 SSID）；
-                        // 拿不到 profile 名时才退回 SSID；开放无配置网络走发现连接。
+                        // 拿不到 profile 名时才退回 SSID；开放无配置网络走发现连接。不换页，原地变「连接中…」。
                         let profile = if n.has_profile {
                             Some(n.profile.as_deref().unwrap_or(n.ssid.as_str()))
                         } else {
@@ -3584,48 +4151,101 @@ impl AuxPanel {
         }
     }
 
-    /// 进入密码视图：记下目标网络，整窗按 [`minicard_cards::netpanel::FORM_H`] 重排并起闪烁光标。
+    /// 进入密码页：记下目标网络与进入前列表滚动位置，目标立即切到密码页；
+    /// 启动 0→1 分页（列表左滑出、密码页从右滑入），高度与水平进度共用同一条 240ms ease-out cubic。
     fn open_password(
         &mut self,
         net: minicard_core::sysstatus::WifiNetwork,
-        te: &TextEngine,
-        pal: &Palette,
-        blur: f32,
-        cfg: &Config,
+        _te: &TextEngine,
+        _pal: &Palette,
+        _blur: f32,
+        _cfg: &Config,
     ) {
+        use minicard_cards::netpanel::{self, Page};
         let Some(snap) = self.snap.clone() else { return };
-        self.password = Some(minicard_cards::netpanel::PasswordEdit {
+        if self.password.is_some() {
+            return;
+        }
+        // 进入前列表滚动位置：返回 / 提交后恢复
+        self.scroll_saved = Some((self.scroll, self.scroll_target));
+        self.form_ghost = None;
+        self.password = Some(netpanel::PasswordEdit {
             ssid: net.ssid.clone(),
             password: String::new(),
             reveal: false,
             error: None,
         });
-        self.password_target = Some(net);
-        self.hover = minicard_cards::netpanel::Hover::None;
+        self.password_target = Some(net.clone());
+        self.hover = netpanel::Hover::None;
         self.sb_drag = None;
         self.caret_on = true;
         self.caret_at = Instant::now();
-        self.relayout(&snap, blur, cfg);
-        self.paint(te, pal);
+        // 目标页立刻切到密码页（键盘输入自此刻起接受；滑动期间点击禁用）
+        self.layout = AuxLayout::Net(netpanel::Layout::compute(&snap.wifi, 0.0, true));
+        // 折返起点 = 当前屏幕上真正显示的高度（取整后的窗高），保证不跳
+        self.page_from_h = self.displayed_h();
+        self.height_tw.snap(self.page_from_h);
+        self.pager.go(Page::Password);
+        // 分页第一帧的 dt 从「开始换页此刻」起算：空闲时主循环可能隔了几十毫秒才被点击唤醒，
+        // 若把这段睡眠算进 240ms 缓动，第一帧就会直接跳过 20%+ 进度（高度/位移跳一大格）。
+        self.last_tick = Instant::now();
+        self.paint_pending = true;
+        if std::env::var_os("MC_AUX_TRACE").is_some() {
+            minicard_shell::mlog!(
+                "状态面板：进入密码页 ssid={} hwnd={:?} from_h={:.2} pos={:.3}",
+                net.ssid,
+                self.hwnd.0,
+                self.page_from_h,
+                self.pager.position()
+            );
+        }
     }
 
-    /// 退出密码视图回列表（Esc / 取消）：丢弃已输入内容，恢复进入前的列表滚动位置。
-    fn cancel_password(&mut self, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) {
-        if self.password.take().is_none() {
+    /// 返回列表（头部返回箭头 / Esc / 提交成功）：立即丢弃活动密码（暂存一份仅供滑出动画绘制），
+    /// 恢复进入前列表滚动位置；启动 1→0（密码页右滑出、列表从左滑回）。
+    fn back_to_list(&mut self, _te: &TextEngine, _pal: &Palette, _blur: f32, _cfg: &Config) {
+        use minicard_cards::netpanel::{self, Page};
+        if self.password.is_none() && self.pager.target() != Page::Password {
             return;
         }
+        self.form_ghost = self.password.take();
         self.password_target = None;
-        self.hover = minicard_cards::netpanel::Hover::None;
+        if let Some((sc, st)) = self.scroll_saved.take() {
+            self.scroll = sc;
+            self.scroll_target = st;
+        }
+        self.hover = netpanel::Hover::None;
+        self.sb_drag = None;
         self.caret_on = true;
         if let Some(snap) = self.snap.clone() {
-            self.relayout(&snap, blur, cfg);
+            let list = netpanel::Layout::compute(&snap.wifi, self.scroll, false);
+            self.scroll = list.scroll;
+            self.scroll_target = self.scroll_target.clamp(0.0, list.scroll_max);
+            self.list_layout = list.clone();
+            self.layout = AuxLayout::Net(list);
         }
-        self.paint(te, pal);
+        self.page_from_h = self.displayed_h();
+        self.height_tw.snap(self.page_from_h);
+        self.pager.go(Page::List);
+        // 折返段同样从此刻重新计 dt（不把空闲睡眠算进第一帧）
+        self.last_tick = Instant::now();
+        self.paint_pending = true;
+        if std::env::var_os("MC_AUX_TRACE").is_some() {
+            minicard_shell::mlog!(
+                "状态面板：返回列表（丢弃密码）hwnd={:?} from_h={:.2} pos={:.3} target={:?}",
+                self.hwnd.0,
+                self.page_from_h,
+                self.pager.position(),
+                self.pager.target()
+            );
+        }
     }
 
-    /// 提交密码：先在本地校验格式；通过后关闭密码视图、回列表显示「连接中…」并派给 worker。
+    /// 提交密码：先在本地校验格式；失败留在密码页显示错误行（固定高度，不换页）。
+    /// 通过后关闭密码视图、记 pending、发命令，并启动 1→0 回列表在对应行显示「连接中…」。
     /// 密码明文不写日志、不进快照；失败提示只来自本地校验或 worker 的固定文案。
-    fn submit_password(&mut self, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) {
+    fn submit_password(&mut self, _te: &TextEngine, _pal: &Palette, _blur: f32, _cfg: &Config) {
+        use minicard_cards::netpanel::{self, Page};
         let (Some(edit), Some(target)) = (self.password.as_ref(), self.password_target.as_ref()) else {
             return;
         };
@@ -3639,19 +4259,36 @@ impl AuxPanel {
             }
             self.caret_on = true;
             self.caret_at = Instant::now();
-            self.paint(te, pal);
+            self.paint_pending = true;
             return;
         }
         let Some(snap) = self.snap.clone() else { return };
-        self.password = None;
+        self.form_ghost = self.password.take();
         self.password_target = None;
         self.pending_wifi = Some((ssid.clone(), self.last_seq, Instant::now()));
-        self.hover = minicard_cards::netpanel::Hover::None;
+        self.hover = netpanel::Hover::None;
         self.caret_on = true;
         let _ = sys_with(|h| h.connect_wifi_with_password(&ssid, &password, auth, cipher));
         drop(password);
-        self.relayout(&snap, blur, cfg);
-        self.paint(te, pal);
+        if let Some((sc, st)) = self.scroll_saved.take() {
+            self.scroll = sc;
+            self.scroll_target = st;
+        }
+        let list = netpanel::Layout::compute(&snap.wifi, self.scroll, false);
+        self.scroll = list.scroll;
+        self.scroll_target = self.scroll_target.clamp(0.0, list.scroll_max);
+        self.list_layout = list.clone();
+        self.layout = AuxLayout::Net(list);
+        self.page_from_h = self.displayed_h();
+        self.height_tw.snap(self.page_from_h);
+        self.pager.go(Page::List);
+        self.last_tick = Instant::now();
+        self.paint_pending = true;
+        minicard_shell::mlog!(
+            "状态面板：密码已提交，回到列表显示连接中 hwnd={:?} from_h={:.2}",
+            self.hwnd.0,
+            self.page_from_h
+        );
     }
 
     /// 密码输入：只收可打印 ASCII；超长/非 ASCII 给固定提示并保留原输入。
@@ -3734,6 +4371,7 @@ impl AuxPanel {
             let l2 = netpanel::Layout::compute(&snap.wifi, self.scroll, false);
             self.scroll = l2.scroll;
             self.scroll_target = l2.scroll;
+            self.list_layout = l2.clone();
             self.layout = AuxLayout::Net(l2);
         }
     }
@@ -3744,12 +4382,91 @@ impl AuxPanel {
     }
 
     fn on_wheel(&mut self, delta: i32) {
-        if self.kind != AuxKind::Network || self.password.is_some() {
+        use minicard_cards::netpanel::Page;
+        if self.kind != AuxKind::Network
+            || self.password.is_some()
+            || self.pager.is_animating()
+            || self.pager.target() != Page::List
+        {
             return;
         }
-        let AuxLayout::Net(lay) = &self.layout else { return };
+        let smax = self.list_layout.scroll_max;
         let step = if delta > 0 { -90.0 } else { 90.0 };
-        self.scroll_target = (self.scroll_target + step).clamp(0.0, lay.scroll_max);
+        self.scroll_target = (self.scroll_target + step).clamp(0.0, smax);
+    }
+}
+
+/// 四个弹层统一跟随当前帧 Dock（主循环在 Dock 画完/算完当前帧几何之后、各面板 tick 之前调）。
+///
+/// 只做纯搬窗：目标不同才 `SetWindowPos(SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)`，同步弹入锚点
+/// 与面板记录的锚点投放；不重画内容、不激活、不抢焦点。锚点消失/被禁用时对应弹层正常收起
+/// （通知走 panel_hide、交互弹层走 hide() 归还焦点），不牵连其它弹层。
+fn follow_overlays(
+    wins: &mut [CardWin],
+    audio_panel: &mut Option<AudioPanel>,
+    aux_panel: &mut Option<AuxPanel>,
+    origin: (i32, i32),
+    dock_dpi: f32,
+    geo: &minicard_cards::dock::Geo,
+    work: OverlayWork,
+) {
+    // 通知面板（常驻隐藏窗，不抢焦点）
+    if let Some(win) = wins.iter_mut().find(|w| w.panel) {
+        let active = PANEL_OPEN.load(Ordering::Relaxed) || win.panel_anim.is_some();
+        if active {
+            match dock_overlay::place_at(OverlayAnchor::Notify, origin, dock_dpi, geo, work) {
+                Some(place) => {
+                    let rect = place.rect(win.w, win.h);
+                    let mut wr = RECT::default();
+                    let ok = unsafe { GetWindowRect(win.hwnd, &mut wr).is_ok() };
+                    if ok && (wr.left != rect.x || wr.top != rect.y) {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                win.hwnd,
+                                None,
+                                rect.x,
+                                rect.y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                        if overlay_trace() {
+                            minicard_shell::mlog!(
+                                "overlay trace: notify follow hwnd={:?} -> ({},{})",
+                                win.hwnd.0,
+                                rect.x,
+                                rect.y
+                            );
+                        }
+                    }
+                    win.panel_anchor = rect.anchor;
+                }
+                None => {
+                    if PANEL_OPEN.load(Ordering::Relaxed) {
+                        panel_hide(wins);
+                    }
+                }
+            }
+        }
+    }
+    // 音频面板
+    if let Some(ap) = audio_panel.as_mut() {
+        ap.follow(dock_overlay::place_at(
+            OverlayAnchor::Audio,
+            origin,
+            dock_dpi,
+            geo,
+            work,
+        ));
+    }
+    // 网络 / 电量共用窗：按当前打开页对应锚点
+    if let Some(aux) = aux_panel.as_mut() {
+        let anchor = match aux.kind {
+            AuxKind::Network => OverlayAnchor::Network,
+            AuxKind::Battery => OverlayAnchor::Battery,
+        };
+        aux.follow(dock_overlay::place_at(anchor, origin, dock_dpi, geo, work));
     }
 }
 
@@ -4704,14 +5421,32 @@ pub fn run(
                         clean_exit();
                     }
                     UiEvent::DisplayChanged => {
-                        // 屏/DPI 变了：按当前窗口 DPI 重采样 + 重切玻璃 + 夹回工作区
+                        // 屏/DPI 变了：按当前窗口 DPI 重采样 + 重切玻璃 + 夹回工作区；Dock 在此重建
                         handle_display_changed(&mut wins, dock_win.as_mut(), &cfg, blur);
-                        // 音频面板锚点随屏变化失效：收起（下次点音频格重新锚定）
+                        // 面板不再因换屏直接收起：只有像素密度真的变了才重建一次 Gfx（落新 DPI 的
+                        // 最终矩形），保留已打开的页 / 密码输入 / 滚动位置，不重播打开动画；
+                        // 同 DPI 仅换屏则原地搬窗+按需 resize。锚点已不存在（Dock 关了）才正常收起。
+                        let ctx = dock_win.as_ref().map(|dw| {
+                            let geo = dw.t.geo(&cfg.dock, None, dw.ease);
+                            let work = work_area(dw.hwnd)
+                                .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
+                            ((dw.origin.0, dw.origin.1), dw.dpi, geo, work)
+                        });
                         if let Some(ap) = audio_panel.as_mut() {
-                            ap.hide();
+                            let place = ctx.as_ref().and_then(|(o, d, g, w)| {
+                                dock_overlay::place_at(OverlayAnchor::Audio, *o, *d, g, *w)
+                            });
+                            ap.on_display_changed(place, &cfg, blur);
                         }
                         if let Some(aux) = aux_panel.as_mut() {
-                            aux.hide();
+                            let anchor = match aux.kind {
+                                AuxKind::Network => OverlayAnchor::Network,
+                                AuxKind::Battery => OverlayAnchor::Battery,
+                            };
+                            let place = ctx.as_ref().and_then(|(o, d, g, w)| {
+                                dock_overlay::place_at(anchor, *o, *d, g, *w)
+                            });
+                            aux.on_display_changed(place, &cfg, blur);
                         }
                     }
                     UiEvent::Click { hwnd, x, y } => {
@@ -4843,9 +5578,13 @@ pub fn run(
                     UiEvent::AuxEsc => {
                         let mut closed_panel = true;
                         if let Some(aux) = aux_panel.as_mut() {
-                            if aux.open && aux.password.is_some() {
-                                // 密码视图里 Esc 先回列表，不收起整页
-                                aux.cancel_password(&te, &pal, blur, &cfg);
+                            // 目标为密码页 / 正在密码页：Esc 等同头部返回箭头（丢弃已输入、回到列表）；
+                            // 其他情况（目标为列表页）仍收起整页并归还焦点。
+                            let password_side = aux.pager.target()
+                                == minicard_cards::netpanel::Page::Password
+                                || aux.password.is_some();
+                            if aux.open && password_side {
+                                aux.back_to_list(&te, &pal, blur, &cfg);
                                 closed_panel = false;
                             } else {
                                 aux.hide();
@@ -4926,21 +5665,17 @@ pub fn run(
                                                 aux.hide();
                                             }
                                             panel_hide(&mut wins);
-                                            if let (Some(ap), Some(dw)) =
-                                                (audio_panel.as_mut(), dock_win.as_ref())
-                                            {
-                                                let s = dw.dpi / 96.0;
-                                                let anchor_cx =
-                                                    dw.origin.0 + (geo.audio_cx * s).round() as i32;
-                                                let bar_top =
-                                                    dw.origin.1 + (geo.bar.top * s).round() as i32;
-                                                let work = work_area(dw.hwnd)
-                                                    .map(|r| (r.0, r.1, r.2, r.3))
-                                                    .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
-                                                ap.show(anchor_cx, bar_top, work, &cfg, blur);
-                                                // 从另一弹层切过来：沿用它的「上一个前台」，Esc 时归还给真正的应用
-                                                if inherit_prev != 0 {
-                                                    ap.prev_fg = inherit_prev;
+                                            if dock_win.is_some() {
+                                                if let Some(place) =
+                                                    overlay_place_now(OverlayAnchor::Audio, &cfg)
+                                                {
+                                                    if let Some(ap) = audio_panel.as_mut() {
+                                                        ap.show(place, &cfg, blur);
+                                                        // 从另一弹层切过来：沿用它的「上一个前台」，Esc 时归还给真正的应用
+                                                        if inherit_prev != 0 {
+                                                            ap.prev_fg = inherit_prev;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -4968,25 +5703,19 @@ pub fn run(
                                                 ap.hide();
                                             }
                                             panel_hide(&mut wins);
-                                            if let (Some(aux), Some(dw)) =
-                                                (aux_panel.as_mut(), dock_win.as_ref())
-                                            {
-                                                let s = dw.dpi / 96.0;
-                                                let cell_cx = if kind == AuxKind::Network {
-                                                    geo.net_cx
-                                                } else {
-                                                    geo.bat_cx
+                                            if dock_win.is_some() {
+                                                let anchor = match kind {
+                                                    AuxKind::Network => OverlayAnchor::Network,
+                                                    AuxKind::Battery => OverlayAnchor::Battery,
                                                 };
-                                                let anchor_cx =
-                                                    dw.origin.0 + (cell_cx * s).round() as i32;
-                                                let bar_top =
-                                                    dw.origin.1 + (geo.bar.top * s).round() as i32;
-                                                let work = work_area(dw.hwnd)
-                                                    .map(|r| (r.0, r.1, r.2, r.3))
-                                                    .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
-                                                aux.show(kind, anchor_cx, bar_top, work, &cfg, blur);
-                                                if inherit_prev != 0 {
-                                                    aux.prev_fg = inherit_prev;
+                                                if let Some(place) = overlay_place_now(anchor, &cfg)
+                                                {
+                                                    if let Some(aux) = aux_panel.as_mut() {
+                                                        aux.show(kind, place, &cfg, blur);
+                                                        if inherit_prev != 0 {
+                                                            aux.prev_fg = inherit_prev;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -5491,21 +6220,18 @@ pub fn run(
                 static DONE: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if t0.elapsed().as_secs_f32() > 3.0 && !DONE.swap(true, Ordering::Relaxed) {
-                    if let (Some(ap), Some(dw), Some((tk, geo))) = (
-                        audio_panel.as_mut(),
-                        dock_win.as_ref(),
-                        DOCK_SNAP.lock().unwrap().clone(),
-                    ) {
-                        if tk.sys_audio {
+                    let has_audio = DOCK_SNAP
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|(tk, _)| tk.sys_audio);
+                    if has_audio && dock_win.is_some() {
+                        if let Some(place) = overlay_place_now(OverlayAnchor::Audio, &cfg) {
                             panel_hide(&mut wins);
-                            let s = dw.dpi / 96.0;
-                            let anchor_cx = dw.origin.0 + (geo.audio_cx * s).round() as i32;
-                            let bar_top = dw.origin.1 + (geo.bar.top * s).round() as i32;
-                            let work = work_area(dw.hwnd)
-                                .map(|r| (r.0, r.1, r.2, r.3))
-                                .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
-                            ap.show(anchor_cx, bar_top, work, &cfg, blur);
-                            minicard_shell::mlog!("MC_AUDIO_PANEL：打开音频面板");
+                            if let Some(ap) = audio_panel.as_mut() {
+                                ap.show(place, &cfg, blur);
+                                minicard_shell::mlog!("MC_AUDIO_PANEL：打开音频面板");
+                            }
                         }
                     }
                 }
@@ -5523,34 +6249,163 @@ pub fn run(
                         "battery" => Some(AuxKind::Battery),
                         _ => None,
                     };
-                    if let (Some(kind), Some(aux), Some(dw), Some((tk, geo))) = (
-                        kind,
-                        aux_panel.as_mut(),
-                        dock_win.as_ref(),
-                        DOCK_SNAP.lock().unwrap().clone(),
-                    ) {
-                        let enabled = match kind {
+                    let enabled = match (kind, DOCK_SNAP.lock().unwrap().as_ref()) {
+                        (Some(k), Some((tk, _))) => match k {
                             AuxKind::Network => tk.sys_network,
                             AuxKind::Battery => tk.sys_battery,
+                        },
+                        _ => false,
+                    };
+                    if let Some(kind) = kind.filter(|_| enabled && dock_win.is_some()) {
+                        let anchor = match kind {
+                            AuxKind::Network => OverlayAnchor::Network,
+                            AuxKind::Battery => OverlayAnchor::Battery,
                         };
-                        if enabled {
+                        if let Some(place) = overlay_place_now(anchor, &cfg) {
                             if let Some(ap) = audio_panel.as_mut() {
                                 ap.hide();
                             }
                             panel_hide(&mut wins);
-                            let s = dw.dpi / 96.0;
-                            let cell_cx = match kind {
-                                AuxKind::Network => geo.net_cx,
-                                AuxKind::Battery => geo.bat_cx,
-                            };
-                            let anchor_cx = dw.origin.0 + (cell_cx * s).round() as i32;
-                            let bar_top = dw.origin.1 + (geo.bar.top * s).round() as i32;
-                            let work = work_area(dw.hwnd)
-                                .map(|r| (r.0, r.1, r.2, r.3))
-                                .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
-                            aux.show(kind, anchor_cx, bar_top, work, &cfg, blur);
-                            minicard_shell::mlog!("MC_AUX_PANEL：打开{which}页");
+                            if let Some(aux) = aux_panel.as_mut() {
+                                aux.show(kind, place, &cfg, blur);
+                                minicard_shell::mlog!("MC_AUX_PANEL：打开{which}页");
+                            }
                         }
+                    }
+                }
+            }
+            // 验收钩子 `MC_AUX_SCRIPT="<at_ms>:<动作>;..."`：在注入进程内按绝对时刻派发
+            // 网络/电量页事件（不经过系统鼠标键盘，不打扰正在用的桌面；与 wndproc 投递的
+            // UiEvent 完全相同入口）。动作：`down:x,y`、`up`、`click:x,y`、`move:x,y`、
+            // `wheel:delta`、`char:ascii`、`text:ascii串`、`backspace`、`enter`、`esc`、`log:说明`。
+            // 仅验收用：不设该环境变量时零开销、不解析。
+            if std::env::var_os("MC_AUX_SCRIPT").is_some() {
+                use std::sync::atomic::AtomicUsize;
+                use std::sync::OnceLock;
+                static STEPS: OnceLock<Vec<(u64, String)>> = OnceLock::new();
+                static NEXT_STEP: AtomicUsize = AtomicUsize::new(0);
+                let steps = STEPS.get_or_init(|| {
+                    std::env::var("MC_AUX_SCRIPT")
+                        .ok()
+                        .map(|spec| {
+                            spec.split(';')
+                                .filter_map(|tok| {
+                                    let tok = tok.trim();
+                                    if tok.is_empty() {
+                                        return None;
+                                    }
+                                    let (at, act) = tok.split_once(':')?;
+                                    Some((at.trim().parse::<u64>().ok()?, act.trim().to_string()))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                });
+                let elapsed = t_start.elapsed().as_millis() as u64;
+                loop {
+                    let i = NEXT_STEP.load(Ordering::Relaxed);
+                    if i >= steps.len() || steps[i].0 > elapsed {
+                        break;
+                    }
+                    NEXT_STEP.store(i + 1, Ordering::Relaxed);
+                    let (_, act) = &steps[i];
+                    let (cmd, arg) = act.split_once(':').unwrap_or((act.as_str(), ""));
+                    let pt = || -> Option<(f32, f32)> {
+                        let (xs, ys) = arg.split_once(',')?;
+                        Some((xs.trim().parse().ok()?, ys.trim().parse().ok()?))
+                    };
+                    let mut ev = EVENTS.lock().unwrap();
+                    match cmd {
+                        "down" => {
+                            if let Some((x, y)) = pt() {
+                                ev.push(UiEvent::AuxDown { x, y });
+                            }
+                        }
+                        "up" => ev.push(UiEvent::AuxUp),
+                        "click" => {
+                            if let Some((x, y)) = pt() {
+                                ev.push(UiEvent::AuxDown { x, y });
+                                ev.push(UiEvent::AuxUp);
+                            }
+                        }
+                        "move" => {
+                            if let Some((x, y)) = pt() {
+                                ev.push(UiEvent::AuxMove { x, y });
+                            }
+                        }
+                        "wheel" => {
+                            if let Ok(d) = arg.trim().parse::<i32>() {
+                                ev.push(UiEvent::AuxWheel { delta: d });
+                            }
+                        }
+                        "char" => {
+                            if let Ok(c) = arg.trim().parse::<u32>() {
+                                ev.push(UiEvent::AuxChar(c));
+                            }
+                        }
+                        "text" => {
+                            for c in arg.chars().filter(|c| c.is_ascii()) {
+                                ev.push(UiEvent::AuxChar(c as u32));
+                            }
+                        }
+                        "backspace" => ev.push(UiEvent::AuxBackspace),
+                        "enter" => ev.push(UiEvent::AuxEnter),
+                        "esc" => ev.push(UiEvent::AuxEsc),
+                        _ => {}
+                    }
+                    drop(ev);
+                    // 打开/切换弹层（与 Dock 状态格/铃铛点击同一路径：互斥隐藏 + 统一锚点 show）
+                    match cmd {
+                        "audio-open" => {
+                            if let Some(aux) = aux_panel.as_mut() {
+                                aux.hide();
+                            }
+                            panel_hide(&mut wins);
+                            if let Some(place) = overlay_place_now(OverlayAnchor::Audio, &cfg) {
+                                if let Some(ap) = audio_panel.as_mut() {
+                                    ap.show(place, &cfg, blur);
+                                    minicard_shell::mlog!("MC_AUX_SCRIPT：打开音频面板（at {elapsed}ms）");
+                                }
+                            }
+                        }
+                        "aux-open" => {
+                            let kind = if arg.trim() == "battery" {
+                                AuxKind::Battery
+                            } else {
+                                AuxKind::Network
+                            };
+                            let anchor = match kind {
+                                AuxKind::Network => OverlayAnchor::Network,
+                                AuxKind::Battery => OverlayAnchor::Battery,
+                            };
+                            if let Some(ap) = audio_panel.as_mut() {
+                                ap.hide();
+                            }
+                            panel_hide(&mut wins);
+                            if let Some(place) = overlay_place_now(anchor, &cfg) {
+                                if let Some(aux) = aux_panel.as_mut() {
+                                    aux.show(kind, place, &cfg, blur);
+                                    minicard_shell::mlog!(
+                                        "MC_AUX_SCRIPT：打开{}（at {elapsed}ms）",
+                                        if kind == AuxKind::Battery { "电量页" } else { "网络页" }
+                                    );
+                                }
+                            }
+                        }
+                        "notify-open" => {
+                            if let Some(ap) = audio_panel.as_mut() {
+                                ap.hide();
+                            }
+                            if let Some(aux) = aux_panel.as_mut() {
+                                aux.hide();
+                            }
+                            panel_show(&mut wins, &cfg);
+                            minicard_shell::mlog!("MC_AUX_SCRIPT：打开通知面板（at {elapsed}ms）");
+                        }
+                        _ => {}
+                    }
+                    if cmd == "log" {
+                        minicard_shell::mlog!("MC_AUX_SCRIPT：{arg}（at {elapsed}ms）");
                     }
                 }
             }
@@ -5965,24 +6820,41 @@ pub fn run(
                                 }
                             }
                         }
-                        // 面板贴靠位置/层级跟着 Dock 改；关掉 Dock 时面板一起收
+                        // Dock 层级热载：四个弹层中仍开着（含仍在收起动画中的）立即按新档位应用一次，
+                        // 不关闭、不重建；随后本拍 Dock 帧的跟随器负责把它们的物理位置校正到新几何。
                         if let Some(p) = wins.iter().find(|w| w.panel) {
-                            apply_z(p.hwnd, cfg.dock.z);
-                        }
-                        if cfg.dock.enabled && cfg.dock.notify {
-                            if PANEL_OPEN.load(Ordering::Relaxed) {
-                                panel_show(&mut wins, &cfg);
+                            if PANEL_OPEN.load(Ordering::Relaxed) || p.panel_anim.is_some() {
+                                apply_overlay_z(p.hwnd, cfg.dock.z);
                             }
-                        } else {
-                            panel_hide(&mut wins);
                         }
-                        // Dock 几何变了（状态开关/图标数）：音频面板锚点失效，直接收起
                         if let Some(ap) = audio_panel.as_mut() {
-                            ap.hide();
+                            if ap.open || ap.anim.is_some() {
+                                apply_overlay_z(ap.hwnd, cfg.dock.z);
+                            }
                         }
                         if let Some(aux) = aux_panel.as_mut() {
-                            aux.hide();
+                            if aux.open || aux.anim.is_some() {
+                                apply_overlay_z(aux.hwnd, cfg.dock.z);
+                            }
                         }
+                        if !cfg.dock.enabled {
+                            // Dock 被关掉：四个弹层按正常收起动画收起并归还焦点
+                            if PANEL_OPEN.load(Ordering::Relaxed) {
+                                panel_hide(&mut wins);
+                            }
+                            if let Some(ap) = audio_panel.as_mut() {
+                                ap.hide();
+                            }
+                            if let Some(aux) = aux_panel.as_mut() {
+                                aux.hide();
+                            }
+                        } else if !cfg.dock.notify && PANEL_OPEN.load(Ordering::Relaxed) {
+                            // 只关了通知铃铛：通知面板正常收起；音频/网络/电量各自看自己的锚点
+                            panel_hide(&mut wins);
+                        }
+                        // 其余几何变化（cx/y、图标尺寸、增删图标、状态格开关）不再无条件 hide 面板：
+                        // 仍在打开/收起中的弹层由本拍主循环的 follow_overlays 按新 Dock 帧跟随；
+                        // 只有当前打开页的锚点真的消失（对应状态格被关）才会被正常收起。
                         if cfg.dock.enabled
                             && (cfg.dock.sys_audio || cfg.dock.sys_network || cfg.dock.sys_battery)
                         {
@@ -6270,11 +7142,12 @@ pub fn run(
                             .map(|s| s.power.has_battery == Some(true))
                             .unwrap_or(false);
                     if want_bat != dw.t.sys_battery {
-                        if let Some(ap) = audio_panel.as_mut() {
-                            ap.hide();
-                        }
+                        // 只收起「正开着且锚点就是电量槽」的电量页；音频页/网络页的锚点仍在，
+                        // 不牵连关闭——重建后本拍下面的跟随器会把它们移到新 Dock 几何上。
                         if let Some(aux) = aux_panel.as_mut() {
-                            aux.hide();
+                            if aux.open && aux.kind == AuxKind::Battery {
+                                aux.hide();
+                            }
                         }
                         match dock_rebuild(dw, &cfg, blur) {
                             Ok(()) => {
@@ -6322,8 +7195,20 @@ pub fn run(
                     geo = tk.geo(&cfg.dock, None, dw.ease);
                 }
                 let hover_i = hover_pt.and_then(|(x, y)| minicard_cards::dock::hit(&tk, &geo, x, y));
-                // 通知面板开着时中线持续对齐铃铛（Dock 展开/收回的每一拍都跟）。
-                track_notify_on_bell(&mut wins, &geo);
+                // 四个弹层统一跟随当前帧 Dock：通知 / 音频 / 网络 / 电量都按 dock_overlay 的
+                // 槽中线 + 条顶 − PANEL_GAP 算目标物理矩形；正在显示或仍在收起动画中的都要跟。
+                // 只搬窗（SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE）并同步弹入锚点，不重画、不动焦点。
+                let overlay_work = work_area(dw.hwnd)
+                    .unwrap_or((0, 0, i32::MAX / 2, i32::MAX / 2));
+                follow_overlays(
+                    &mut wins,
+                    &mut audio_panel,
+                    &mut aux_panel,
+                    (dw.origin.0, dw.origin.1),
+                    dw.dpi,
+                    &geo,
+                    overlay_work,
+                );
 
                 // ── 通知融合：未读数 / 铃铛 / 到达提醒 ──
                 // 未读数 300ms 刷一次（快照是 20 条内存拷贝，别每帧锁）；变了强制重绘
@@ -6769,7 +7654,7 @@ pub fn run(
             let mut earliest = now + Duration::from_millis(50);
             // Dock 通知面板的开合动画：推进进度，收起跑完才真正 SW_HIDE
             if let Some(win) = wins.iter_mut().find(|w| w.panel) {
-                panel_anim_step(win, now);
+                panel_anim_step(win, now, cfg.dock.z);
             }
             if glass_tweening {
                 earliest = now + Duration::from_millis(8);
@@ -7786,7 +8671,17 @@ fn handle_display_changed(
                 ss_factor(),
                 old_mode,
             ) {
-                Ok(g) => win.gfx = Some(g),
+                Ok(g) => {
+                    if win.panel {
+                        // 通知面板：新 Gfx 从恒等变换起步，下一拍按当前弹入进度重新写入
+                        // （不保留旧 Gfx 的缓存，否则会跳过同步）；σ 先回配置值，再按需起雾。
+                        win.panel_bd_last = (1.0, 1.0);
+                        win.panel_bd_anchor = (0.0, 0.0);
+                        g.set_backdrop_sigma(blur);
+                        win.panel_sigma = 1.0;
+                    }
+                    win.gfx = Some(g)
+                }
                 Err(e) => minicard_shell::mlog!("DPI 变化后重建 Gfx 失败: {e:?}"),
             }
             minicard_shell::mlog!("卡 {:?} DPI → {new_dpi}，窗口 {w_px}×{h_px}", win.kind);
@@ -7855,7 +8750,8 @@ fn matches_theme_str(
     format!("{a:?}") == format!("{b:?}")
 }
 
-/// 按 z 档摆窗口：Top = 置顶带；Desktop = 插到 WorkerW 锚点正上方
+/// 按 z 档摆窗口：Top = 置顶带；Desktop = 插到 WorkerW 锚点正上方。
+/// 桌面卡片与 Dock 本体走这里；弹层统一走 [`apply_overlay_z`]（语义相同，单独留证据/日志口）。
 fn apply_z(hwnd: HWND, z: minicard_core::config::ZOrder) {
     use minicard_core::config::ZOrder;
     unsafe {
@@ -7870,6 +8766,131 @@ fn apply_z(hwnd: HWND, z: minicard_core::config::ZOrder) {
                 }
             }
         }
+    }
+}
+
+/// 取证开关：`MC_OVERLAY_TRACE=1` 时把弹层跟随/层级/焦点变化打进日志（默认静默）。
+fn overlay_trace() -> bool {
+    std::env::var_os("MC_OVERLAY_TRACE").is_some()
+}
+
+/// 弹层层级映射（纯函数）：`cfg.dock.z` 的两档与 `apply_z` 同一口径。
+/// * `Top` → 置顶（`HWND_TOPMOST`）
+/// * `Desktop`（含遗留 `Normal`）→ 先 `HWND_NOTOPMOST` 清掉置顶属性，再插到桌面锚点上方
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayZ {
+    Topmost,
+    AboveDesktop,
+}
+
+fn overlay_z_of(z: minicard_core::config::ZOrder) -> OverlayZ {
+    use minicard_core::config::ZOrder;
+    match z {
+        ZOrder::Top => OverlayZ::Topmost,
+        _ => OverlayZ::AboveDesktop,
+    }
+}
+
+/// 四个弹层统一按 `cfg.dock.z` 应用层级：通知、音频、网络、电量不再有哪一层是特殊的。
+/// 每次显示、收起动画完成、以及 config 热载改档时都调它。
+fn apply_overlay_z(hwnd: HWND, z: minicard_core::config::ZOrder) {
+    unsafe {
+        match overlay_z_of(z) {
+            OverlayZ::Topmost => {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            OverlayZ::AboveDesktop => {
+                // 必须是 NOACTIVATE 的纯 z 序操作：不切走键盘焦点、也不把窗口抬到前台
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                if let Err(e) = minicard_shell::desktop::insert_above_desktop(hwnd) {
+                    minicard_shell::mlog!("弹层桌面层插入失败: {e:?}");
+                }
+            }
+        }
+        if overlay_trace() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST,
+            };
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let topmost = ex & WS_EX_TOPMOST.0 != 0;
+            let fg = GetForegroundWindow();
+            let focus_here = GetFocus() == hwnd;
+            let class_of = |h: HWND| -> String {
+                let mut buf = [0u16; 96];
+                let n = GetClassNameW(h, &mut buf);
+                if n <= 0 {
+                    String::new()
+                } else {
+                    String::from_utf16_lossy(&buf[..n as usize])
+                }
+            };
+            let above = GetWindow(hwnd, GW_HWNDPREV)
+                .ok()
+                .map(|h| class_of(h))
+                .unwrap_or_default();
+            let below = GetWindow(hwnd, GW_HWNDNEXT)
+                .ok()
+                .map(|h| class_of(h))
+                .unwrap_or_default();
+            minicard_shell::mlog!(
+                "overlay trace: apply_overlay_z hwnd={:?} z={:?} action={:?} ex_topmost={topmost} fg_is_self={} focus={} z_above={above:?} z_below={below:?}",
+                hwnd.0,
+                z,
+                overlay_z_of(z),
+                fg == hwnd,
+                focus_here
+            );
+        }
+    }
+}
+
+/// 本线程创建的弹层窗口当前是否同时持有前台与键盘焦点。
+fn panel_owns_focus(hwnd: HWND) -> bool {
+    unsafe { GetForegroundWindow() == hwnd && GetFocus() == hwnd }
+}
+
+/// 可交互弹层（音频/网络/电量）的显示激活：先按原流程接管前台与焦点，再按 `cfg.dock.z`
+/// 放回层级带；桌面层下 `SetForegroundWindow`/`BringWindowToTop` 会把窗口抬到普通窗口上方，
+/// 所以层级必须**最后**用 `SWP_NOACTIVATE` 再套一次，并确认焦点没有被 z 序操作带走。
+fn activate_panel_on_layer(hwnd: HWND, z: minicard_core::config::ZOrder) {
+    use minicard_core::config::ZOrder;
+    activate_audio_panel(hwnd);
+    apply_overlay_z(hwnd, z);
+    if z != ZOrder::Top && !panel_owns_focus(hwnd) {
+        // 个别系统策略下 z 重插可能让前台焦点掉回旧窗口：再激活一次并重新落回桌面层
+        // （只重试一次，绝不把桌面层窗口留在普通窗口上方过夜）。
+        activate_audio_panel(hwnd);
+        apply_overlay_z(hwnd, z);
+        if overlay_trace() {
+            minicard_shell::mlog!(
+                "overlay trace: focus re-assert hwnd={:?} owns_focus={}",
+                hwnd.0,
+                panel_owns_focus(hwnd)
+            );
+        }
+    } else if overlay_trace() {
+        minicard_shell::mlog!(
+            "overlay trace: activated hwnd={:?} z={:?} owns_focus={}",
+            hwnd.0,
+            z,
+            panel_owns_focus(hwnd)
+        );
     }
 }
 
@@ -9568,24 +10589,57 @@ mod gfx_tests {
         );
         let w = NOTIFY_PANEL_W;
         let h = NOTIFY_PANEL_H;
-        let work = Some((0.0, 1920.0));
-        for bell in [bell_rest, bell_hot, (bell_rest + bell_hot) / 2.0] {
-            let (_, _, _, _, used) = dock_panel_rect_at(&cfg, w, h, bell);
-            let x = center_panel_in_work(used, w, work);
-            assert!(
-                ((x + w / 2.0) - bell).abs() < 0.01,
-                "面板中线 {} 应等于按钮中线 {bell}",
-                x + w / 2.0
-            );
+        let work = (0, 0, 1920, 1040);
+        // 统一锚点几何（与 live 跟随同一条函数）：96 DPI 下 Dock 原点 = round(cx − w/2), round(y+MARGIN−top)
+        let origin = (
+            (960.0 - tk.w / 2.0).round() as i32,
+            ((975.0 + minicard_core::config::Dock::MARGIN) - tk.top).round() as i32,
+        );
+        let rect_rest = dock_overlay::overlay_rect(OverlayAnchor::Notify, origin, 96.0, &rest, work, w, h)
+            .expect("悬停静止态应可投放通知面板");
+        let rect_hot = dock_overlay::overlay_rect(OverlayAnchor::Notify, origin, 96.0, &hot, work, w, h)
+            .expect("悬停展开态应可投放通知面板");
+        assert!(
+            rect_hot.x > rect_rest.x,
+            "悬停展开把铃铛右推 → 面板也应右移：rest {} hot {}",
+            rect_rest.x,
+            rect_hot.x
+        );
+        for (geo, rect) in [(&rest, &rect_rest), (&hot, &rect_hot)] {
+            let bell_px = origin.0 as f32 + geo.bell_cx;
+            let got_cx = rect.x as f32 + rect.w as f32 / 2.0;
+            assert!((got_cx - bell_px).abs() <= 0.5 + 1e-4, "面板中线 {got_cx} 应等于铃铛中线 {bell_px}");
+            let bar_top_px = (origin.1 as f32 + geo.bar.top).round() as i32;
+            assert_eq!(rect.y + rect.h, bar_top_px - minicard_cards::dock::PANEL_GAP as i32);
+            assert_eq!(rect.anchor.1, h);
         }
-        // 靠屏幕边时整宽夹回工作区，但缩放锚点仍投影回真实按钮中线、且不越窗。
-        let edge = 1900.0;
-        let x = center_panel_in_work(edge, w, work);
-        assert_eq!(x, 1920.0 - w);
-        let (ax, ay) = panel_pop_anchor(edge, x, w, h);
-        assert!((x + ax - edge).abs() < 0.01);
-        assert!(ax >= 6.0 && ax <= w - 6.0 && ay == h);
-        assert_eq!(center_panel_in_work(10.0, w, work), 0.0);
+        // 靠屏幕右缘：整窗夹回工作区，但弹入缩放锚点仍投影回真实铃铛中线（夹在窗内不越界）
+        let edge_px = 1900.0f32;
+        let bar_top_px = origin.1 as f32 + rest.bar.top;
+        let r = dock_overlay::rect_at(edge_px, bar_top_px, 96.0, w, h, work);
+        assert_eq!(r.x, 1920 - w as i32);
+        assert!((r.x as f32 + r.anchor.0 - edge_px).abs() < 0.01);
+        assert!(r.anchor.0 >= 6.0 && r.anchor.0 <= w - 6.0 && r.anchor.1 == h);
+        // 贴左缘：夹到工作区左缘、锚点仍在 [6, w−6]
+        let r_left = dock_overlay::rect_at(10.0, bar_top_px, 96.0, w, h, work);
+        assert_eq!(r_left.x, 0);
+        assert!(r_left.anchor.0 >= 6.0 && r_left.anchor.0 <= w - 6.0);
+        // 走配置静止兜底（建窗/尚无绘制帧）也得到同一口径的铃铛槽矩形
+        let ((ox, oy), dpi0, tk0, geo0) = dock_overlay::resting_frame(&cfg.dock, &power, 96.0);
+        let r0 = dock_overlay::overlay_rect(OverlayAnchor::Notify, (ox, oy), dpi0, &geo0, work, w, h)
+            .expect("静止兜底可投放");
+        assert_eq!((r0.x, r0.y, r0.w, r0.h), (rect_rest.x, rect_rest.y, rect_rest.w, rect_rest.h));
+        assert_eq!(tk0.w, tk.w);
+    }
+
+    /// 任务 2：弹层层级映射纯函数 —— 统一跟随主界面 Dock 的 cfg.dock.z。
+    #[test]
+    fn 四个弹层层级映射跟随dock_z() {
+        use minicard_core::config::ZOrder;
+        assert_eq!(overlay_z_of(ZOrder::Top), OverlayZ::Topmost, "Top 档 → 置顶带");
+        assert_eq!(overlay_z_of(ZOrder::Desktop), OverlayZ::AboveDesktop, "Desktop 档 → 桌面锚点插入");
+        // 旧遗留档位按非置顶处理（与 apply_z 同一口径，不会偷偷置顶盖住普通窗口）
+        assert_eq!(overlay_z_of(ZOrder::Normal), OverlayZ::AboveDesktop);
     }
 
     /// 缓动形状（用户选回来的一版）：两端零速度（不硬拐）、单调、偏「快出后稳」。

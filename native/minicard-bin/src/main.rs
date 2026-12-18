@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod dock_overlay;
 mod guide;
 mod appwin;
 mod display;
