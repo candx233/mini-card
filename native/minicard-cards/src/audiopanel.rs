@@ -411,7 +411,7 @@ fn device_name_spec(s: &str, size: f32) -> TextSpec {
     }
 }
 
-/// 静音钮里的小喇叭：与 Dock 音频格共用 `dock::paint_audio_glyph` 同一份新画法。
+/// 静音钮里的小喇叭：与 Dock 音频格共用 `glyphs::paint_audio_glyph` 同一份像素吸附画法。
 fn paint_speaker_mini(
     g: &Gfx,
     pal: &Palette,
@@ -420,7 +420,7 @@ fn paint_speaker_mini(
     volume: Option<f32>,
     muted: bool,
 ) -> Result<()> {
-    crate::dock::paint_audio_glyph(g, pal, cx, cy, 19.0, volume, muted)
+    crate::glyphs::paint_audio_glyph(g, pal, cx, cy, 19.0, volume, muted)
 }
 
 /// 画整面板（**含** begin/end，与 `dock::paint` 同一口径）。

@@ -831,28 +831,12 @@ fn paint_bell(
         g.reset_transform();
     }
 
-    // 铃铛轮廓：只用 `Path` 支持的 M/L/A 命令（Lucide 原路径带 C/S，解析器不认）。
-    // 24×24 画布 → 缩到 19px：钟顶圆弧 + 两侧收口 + 底沿 + 钟舌。
-    let s = 19.0 / 24.0;
-    let ox = cx - 12.0 * s;
-    let oy = cy - 12.0 * s;
-    set_color(g, style.ink)?;
-    let body = Path::polyline(&[(5.0, 17.0), (7.0, 16.0), (7.0, 10.0)])
-        .arc(12.0, 10.0, 5.0, 180.0, 180.0)
-        .line_to(17.0, 16.0)
-        .line_to(19.0, 17.0)
-        .close()
-        .scale(ox, oy, s);
-    let clapper = Path::new()
-        .move_to(10.0, 20.0)
-        .arc(12.0, 20.0, 2.0, 180.0, -180.0)
-        .scale(ox, oy, s);
+    // 铃铛轮廓统一由 `glyphs` 在 24 网格 / 20px 盒内按整设备像素重画（钟体 + 钟舌同一线宽）。
     // 摆动的旋转只给字形：面是方块，跟着歪会露破绽；角标也不摆
     if scaled || wobble {
         g.set_anim_transform((cx, cy), k, nd.bell_rot, (0.0, 0.0));
     }
-    stroke_path(g, &body, 1.8, true)?;
-    stroke_path(g, &clapper, 1.8, true)?;
+    crate::glyphs::paint_bell_glyph(g, style.ink, cx, cy)?;
     if scaled || wobble {
         g.reset_transform();
     }
@@ -894,16 +878,8 @@ fn paint_sys_face(
     Ok(style)
 }
 
-/// 24×24 画布 → 以 (cx,cy) 为心缩到 19px 的变换（与铃铛同一尺度）。
-fn glyph_origin(cx: f32, cy: f32) -> (f32, f32, f32) {
-    let s = 19.0 / 24.0;
-    (cx - 12.0 * s, cy - 12.0 * s, s)
-}
-
-/// 音频字形（Lucide volume 系列几何，24 画布）：本体 `M11 5 6 9H2v6h4l5 4V5z`。
-/// 波浪弧 2026-12-16 用户选定「宽距三弧」：圆心左移 (11,12)、半径 4.5/8/11.5、±48°，
-/// 弧间距 ≈3.5 单位（旧版 2.5 单位在 20px 字形下糊成一片）；描边随字号缩放（2 单位）。
-/// Dock 音频格与音频面板静音钮共用这一份。
+/// 音频字形（24 网格）：与音频面板静音钮共用 `glyphs::paint_audio_glyph`。
+/// Dock 状态格传 20 DIP、面板静音钮传 19 DIP；分档/静音/占位与配色口径由 glyphs 统一。
 pub fn paint_audio_glyph(
     g: &Gfx,
     pal: &Palette,
@@ -913,154 +889,19 @@ pub fn paint_audio_glyph(
     volume: Option<f32>,
     muted: bool,
 ) -> Result<()> {
-    let s = glyph_px / 24.0;
-    let (ox, oy) = (cx - 12.0 * s, cy - 12.0 * s);
-    let speaker = Path::polyline(&[(11.0, 5.0), (6.0, 9.0), (2.0, 9.0), (2.0, 15.0), (6.0, 15.0), (11.0, 19.0)])
-        .close()
-        .scale(ox, oy, s);
-    set_color(g, pal.fg)?;
-    fill_path(g, &speaker)?;
-    match volume {
-        None => {
-            // 采样未到/示意占位：只画喇叭本体 + 一个淡点，不冒充档位
-            let dot = Path::circle(16.5, 12.0, 1.2).scale(ox, oy, s);
-            set_color(g, with_alpha(pal.fg, 0.55))?;
-            fill_path(g, &dot)?;
-        }
-        Some(v) => {
-            let tier = minicard_core::sysstatus::volume_tier(v, muted);
-            if muted || tier == 0 {
-                // 静音：叉号用 danger（goal E2 与低电量同一红口径）
-                let x1 = Path::polyline(&[(16.0, 9.0), (22.0, 15.0)]).scale(ox, oy, s);
-                let x2 = Path::polyline(&[(22.0, 9.0), (16.0, 15.0)]).scale(ox, oy, s);
-                set_color(g, pal.danger)?;
-                stroke_path(g, &x1, 2.0 * s, true)?;
-                stroke_path(g, &x2, 2.0 * s, true)?;
-            } else {
-                set_color(g, pal.fg)?;
-                let radii: &[f32] = match tier {
-                    1 => &[4.5],
-                    2 => &[4.5, 8.0],
-                    _ => &[4.5, 8.0, 11.5],
-                };
-                for &r in radii {
-                    let arc = Path::new().arc(11.0, 12.0, r, -48.0, 96.0).scale(ox, oy, s);
-                    stroke_path(g, &arc, 2.0 * s, true)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn paint_audio_cell_glyph(
-    g: &Gfx,
-    pal: &Palette,
-    cx: f32,
-    cy: f32,
-    sd: &SysDraw,
-) -> Result<()> {
-    paint_audio_glyph(g, pal, cx, cy, 20.0, sd.volume, sd.muted)
+    crate::glyphs::paint_audio_glyph(g, pal, cx, cy, glyph_px, volume, muted)
 }
 
 /// 网络字形（wifi/wifi-off/有线/未知），Dock 网络格与网络面板第一行共用。
 pub fn paint_net_glyph(
     g: &Gfx,
-    te: &TextEngine,
+    _te: &TextEngine,
     pal: &Palette,
     cx: f32,
     cy: f32,
     net: &minicard_core::sysstatus::NetState,
 ) -> Result<()> {
-    use minicard_core::sysstatus::NetState;
-    let (ox, oy, s) = glyph_origin(cx, cy);
-    match net {
-        NetState::Wifi { .. } => {
-            set_color(g, pal.fg)?;
-            for r in [4.0f32, 7.0, 10.0] {
-                let arc = Path::new().arc(12.0, 18.0, r, -140.0, 100.0).scale(ox, oy, s);
-                stroke_path(g, &arc, 1.8, true)?;
-            }
-            let dot = Path::circle(12.0, 18.0, 1.5).scale(ox, oy, s);
-            fill_path(g, &dot)?;
-        }
-        NetState::Offline => {
-            set_color(g, with_alpha(pal.fg, 0.45))?;
-            for r in [4.0f32, 7.0, 10.0] {
-                let arc = Path::new().arc(12.0, 18.0, r, -140.0, 100.0).scale(ox, oy, s);
-                stroke_path(g, &arc, 1.8, true)?;
-            }
-            let slash = Path::polyline(&[(4.5, 4.5), (19.5, 19.5)]).scale(ox, oy, s);
-            set_color(g, with_alpha(pal.fg, 0.8))?;
-            stroke_path(g, &slash, 1.8, true)?;
-        }
-        NetState::Ethernet { .. } => {
-            let body = Path::rounded_rect(5.0, 9.0, 14.0, 7.0, 2.0).scale(ox, oy, s);
-            set_color(g, pal.fg)?;
-            stroke_path(g, &body, 1.8, true)?;
-            for x in [9.0f32, 15.0] {
-                let pin = Path::polyline(&[(x, 9.0), (x, 5.0)]).scale(ox, oy, s);
-                stroke_path(g, &pin, 1.8, true)?;
-            }
-            let inner = Path::polyline(&[(8.5, 12.5), (15.5, 12.5)]).scale(ox, oy, s);
-            stroke_path(g, &inner, 1.6, true)?;
-        }
-        NetState::Unknown => {
-            let q = TextSpec {
-                s: "?".to_string(),
-                size: 14.0,
-                line_h: 18.0,
-                weight: 400,
-                wrap: false,
-                align: 2,
-                tabular: false,
-                spacing_em: 0.0,
-            };
-            draw_text(g, &q, cx - 9.0, cy - 9.0, 18.0, 18.0, Mode::Clip, with_alpha(pal.fg, 0.6), te)?;
-        }
-    }
-    Ok(())
-}
-
-fn paint_power_glyph(
-    g: &Gfx,
-    pal: &Palette,
-    cx: f32,
-    cy: f32,
-    power: &minicard_core::sysstatus::PowerState,
-) -> Result<()> {
-    let (ox, oy, s) = glyph_origin(cx, cy);
-    let low = minicard_core::sysstatus::is_low_battery(power);
-    let frame_color = if low {
-        pal.danger
-    } else if power.percent.is_none() {
-        with_alpha(pal.fg, 0.55)
-    } else {
-        pal.fg
-    };
-    let body = Path::rounded_rect(3.0, 8.5, 16.0, 7.0, 2.0).scale(ox, oy, s);
-    set_color(g, frame_color)?;
-    stroke_path(g, &body, 1.7, true)?;
-    let tip = Path::rounded_rect(20.0, 10.8, 1.6, 2.4, 0.8).scale(ox, oy, s);
-    fill_path(g, &tip)?;
-    if let Some(pct) = power.percent {
-        // 内芯宽 13.5（x 4.7..18.2），按百分比填充；0% 时不画芯（只剩空框）
-        let w = (pct as f32 / 100.0 * 13.5).max(0.0);
-        if w > 0.4 {
-            let core = Path::rounded_rect(4.7, 10.2, w, 3.6, 1.2).scale(ox, oy, s);
-            set_color(g, if low { pal.danger } else { pal.fg })?;
-            fill_path(g, &core)?;
-        }
-    }
-    if power.charging {
-        // 充电闪电（强调色小标，压在电池框上沿）
-        let bolt = Path::polyline(&[(12.8, 5.0), (10.6, 10.0), (12.1, 10.0), (11.4, 14.5), (14.2, 9.2), (12.6, 9.2)])
-            .close()
-            .scale(ox, oy, s);
-        set_color(g, pal.accent)?;
-        fill_path(g, &bolt)?;
-    }
-    Ok(())
+    crate::glyphs::paint_network_glyph(g, pal, cx, cy, net)
 }
 
 /// 系统状态区三格（顺序与几何一致，不参与 hover 放大）。
@@ -1077,7 +918,7 @@ fn paint_sys(
         if let Some(r) = &geo.audio_rect {
             let cx = (r.left + r.right) / 2.0;
             paint_sys_face(g, pal, cx, cy, sd.hover == Some(SysCell::Audio), sd.audio_active)?;
-            paint_audio_cell_glyph(g, pal, cx, cy, sd)?;
+            crate::glyphs::paint_audio_glyph(g, pal, cx, cy, 20.0, sd.volume, sd.muted)?;
         }
     }
     if t.sys_network {
@@ -1091,7 +932,7 @@ fn paint_sys(
         if let Some(r) = &geo.bat_rect {
             let cx = (r.left + r.right) / 2.0;
             paint_sys_face(g, pal, cx, cy, sd.hover == Some(SysCell::Battery), sd.bat_active)?;
-            paint_power_glyph(g, pal, cx, cy, sd.power)?;
+            crate::glyphs::paint_power_glyph(g, pal, cx, cy, sd.power)?;
         }
     }
     Ok(())
