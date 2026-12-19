@@ -47,7 +47,8 @@ static UI: Mutex<Option<Ui>> = Mutex::new(None);
 static DROPPED: AtomicBool = AtomicBool::new(false);
 
 /// 注册拖放目标（建窗/重建窗后调）。`origin`/`dpi` 用来把屏幕点换回窗内坐标。
-pub fn install(hwnd: HWND, dock: Dock, origin: (i32, i32), dpi: f32) {
+/// 返回是否真的注册成功，供 Dock 记录可撤销状态。
+pub fn install(hwnd: HWND, dock: Dock, origin: (i32, i32), dpi: f32) -> bool {
     *SNAP.lock().unwrap() = Some(Snap { dock, origin, dpi });
     *UI.lock().unwrap() = None;
     unsafe {
@@ -56,17 +57,22 @@ pub fn install(hwnd: HWND, dock: Dock, origin: (i32, i32), dpi: f32) {
         let target: IDropTarget = Target.into();
         if let Err(e) = RegisterDragDrop(hwnd, &target) {
             minicard_shell::mlog!("RegisterDragDrop 失败：{e}");
+            *SNAP.lock().unwrap() = None;
+            false
         } else {
             minicard_shell::mlog!("dock 拖放已启用");
+            true
         }
     }
 }
 
-/// 卸掉拖放目标（重建窗前调，避免同一个 HWND 重复注册）
+/// 卸掉拖放目标（重建窗/下潜时调，避免同一个 HWND 重复注册或继续接收落点）。
+/// 同时清掉现场快照：即便系统仍补送一次已排队的拖放回调，也只会得到 DROPEFFECT_NONE。
 pub fn uninstall(hwnd: HWND) {
     unsafe {
         let _ = RevokeDragDrop(hwnd);
     }
+    *SNAP.lock().unwrap() = None;
     *UI.lock().unwrap() = None;
 }
 

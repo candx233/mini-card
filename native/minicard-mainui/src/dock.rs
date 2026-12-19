@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
 use crate::desk::{
-    d, fill, mix, r, segmented, slider_thumb_top, stroke, switch, text, SegItem, SLIDER_TRACK_H,
+    d, fill, mix, r, slider_thumb_top, stroke, switch, text, SLIDER_TRACK_H,
 };
 use crate::icons::{self, Icon};
 use crate::imgcache;
@@ -24,8 +24,6 @@ use crate::theme;
 pub const ID_DOCK_ADD: u32 = 300;
 pub const ID_ENABLE: u32 = 301;
 pub const ID_PIN: u32 = 302;
-pub const ID_LAYER_TOP: u32 = 303;
-pub const ID_LAYER_DESK: u32 = 304;
 pub const ID_HIDE_ICONS: u32 = 305;
 pub const ID_NOTIFY: u32 = 306;
 pub const ID_SIZE: u32 = 307;
@@ -39,7 +37,7 @@ pub const ID_SYS_BATTERY: u32 = 311;
 pub const CONTENT_BOTTOM: f32 = 754.5;
 pub const ID_ICON0: u32 = 340;
 /// 主界面 Dock 页最多画/命中/可点击的图标数。绘制、命中、native 点击共用这一张表；
-/// 24 个图标占 `340..364`，与 `ID_DOCK_ADD(300..308)`、设置页 500+ 不重叠。
+/// 24 个图标占 `340..364`，与 `ID_DOCK_ADD(300..312)`、设置页 500+ 不重叠。
 pub const MAX_ICONS: u32 = 24;
 
 type Rgb = (u8, u8, u8);
@@ -508,10 +506,12 @@ pub fn paint_content(
         Some(411.0),
         hits,
     )?;
+    // 0.1.7 智能避让：原「层级」分段控件移除（不再有可点击命中），原位只留静态说明。
+    // 标题/说明沿用原 y=418/440 与下方 465 分隔线节奏，不改其它控件位置和页面高度。
     text(
         g,
         te,
-        "层级",
+        "自动避让",
         theme::FS_LABEL,
         theme::LH_LABEL,
         400,
@@ -524,44 +524,15 @@ pub fn paint_content(
     text(
         g,
         te,
-        "桌面层只在看桌面时出现",
+        "普通窗口最大化时自动下潜，鼠标碰到屏幕底部再出现。",
         theme::FS_HINT,
         theme::LH_HINT,
         400,
         left_x + 16.0,
         440.0,
-        260.0,
+        392.0,
         theme::LH_HINT,
         MUTED2,
-    )?;
-    // 层级：与设置页同一套分段控件（选中块会滑动）
-    let top = st.dock_layer_top;
-    let ox1 = left_x + 297.5;
-    segmented(
-        g,
-        te,
-        st,
-        accent,
-        theme::MUTED,
-        ID_LAYER_TOP,
-        ox1,
-        424.6,
-        28.0,
-        &[
-            SegItem {
-                id: ID_LAYER_TOP,
-                label: "置顶",
-                on: top,
-                w: 51.0,
-            },
-            SegItem {
-                id: ID_LAYER_DESK,
-                label: "桌面层",
-                on: !top,
-                w: 65.5,
-            },
-        ],
-        hits,
     )?;
     fill(g, left_x + 16.0, 465.0, 392.0, 1.0, 0.0, LINE_SOFT)?;
     row(

@@ -968,6 +968,20 @@ impl WucRoot {
         Ok(())
     }
 
+    /// 整棵合成树纵向平移（物理像素）：只改根 `ContainerVisual` 的 Offset.Y。
+    ///
+    /// 背板与内容都是根的子节点，同一次提交一起下移；不碰窗口位置、swapchain、
+    /// effect brush 或圆角裁剪。调用方负责把距离做到「条高 + 2px」使玻璃条完全
+    /// 越过窗口底边（由 DesktopWindowTarget 自然裁掉），回到原位时精确写 0。
+    pub fn set_root_offset_y(&self, y_px: f32) -> Result<()> {
+        let y = if y_px.is_finite() { y_px.max(0.0) } else { 0.0 };
+        let root_v: Visual = self.root.cast()?;
+        unsafe {
+            root_v.SetOffset(Vector3 { X: 0.0, Y: y, Z: 0.0 })?;
+        }
+        Ok(())
+    }
+
     /// 交换链重建（`ResizeBuffers` 之后调用）：surface / surface brush 要跟着换。
     pub fn rebuild_surface(&self, swap: &IDXGISwapChain1) -> Result<()> {
         THREAD.with(|slot| {

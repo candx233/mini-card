@@ -445,6 +445,14 @@ impl Gfx {
         }
     }
 
+    /// Dock 智能避让：整棵 WUC 根树纵向平移（物理像素，只改根 Visual.Offset.Y）。
+    /// 背板与交换链内容一起移动并被窗口边界裁切，不移动窗口、不重建 Gfx。
+    pub fn set_root_offset_y(&self, offset_px: f32) {
+        if let Err(e) = self.comp.set_root_offset_y(offset_px) {
+            crate::mlog!("set_root_offset_y 失败: {e:?}");
+        }
+    }
+
     /// 本窗口的当前背板模式（σ 重建沿用同一模式，见 `WucRoot::mode`）。
     pub fn backdrop_mode(&self) -> BackdropMode {
         self.comp.mode()

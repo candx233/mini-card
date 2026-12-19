@@ -90,7 +90,6 @@ pub struct MainState {
     pub gap: i32,
     pub dock_enabled: bool,
     pub dock_pin: bool,
-    pub dock_layer_top: bool,
     pub dock_hide_icons: bool,
     pub dock_notify: bool,
     /// Dock 状态区三开关（E 段，与 `config::Dock::sys_*` 一一对应）。
@@ -180,7 +179,6 @@ impl MainState {
 
         s.dock_enabled = cfg.dock.enabled;
         s.dock_pin = cfg.dock.pinned;
-        s.dock_layer_top = cfg.dock.z == ZOrder::Top;
         s.dock_hide_icons = cfg.dock.hide_desktop_icons;
         s.dock_notify = cfg.dock.notify;
         s.dock_sys_audio = cfg.dock.sys_audio;
@@ -243,11 +241,8 @@ impl MainState {
 
         cfg.dock.enabled = self.dock_enabled;
         cfg.dock.pinned = self.dock_pin;
-        cfg.dock.z = if self.dock_layer_top {
-            ZOrder::Top
-        } else {
-            ZOrder::Desktop
-        };
+        // 0.1.7 智能避让：Dock 运行时恒置顶，旧 dock.z 字段只保留配置兼容。
+        // 主界面不再把它当可调项，也不在保存时改写，保证旧 Desktop/Normal 可原样回退。
         cfg.dock.hide_desktop_icons = self.dock_hide_icons;
         cfg.dock.notify = self.dock_notify;
         cfg.dock.sys_audio = self.dock_sys_audio;
@@ -331,13 +326,6 @@ impl MainState {
         if self.dock_pin != base.dock_pin {
             cfg.dock.pinned = self.dock_pin;
         }
-        if self.dock_layer_top != base.dock_layer_top {
-            cfg.dock.z = if self.dock_layer_top {
-                ZOrder::Top
-            } else {
-                ZOrder::Desktop
-            };
-        }
         if self.dock_hide_icons != base.dock_hide_icons {
             cfg.dock.hide_desktop_icons = self.dock_hide_icons;
         }
@@ -411,7 +399,6 @@ impl MainState {
             || self.city != base.city
             || self.dock_enabled != base.dock_enabled
             || self.dock_pin != base.dock_pin
-            || self.dock_layer_top != base.dock_layer_top
             || self.dock_hide_icons != base.dock_hide_icons
             || self.dock_notify != base.dock_notify
             || self.dock_sys_audio != base.dock_sys_audio
@@ -443,7 +430,6 @@ impl Default for MainState {
             gap: 15,
             dock_enabled: true,
             dock_pin: true,
-            dock_layer_top: false,
             dock_hide_icons: true,
             dock_notify: true,
             dock_sys_audio: true,
@@ -517,10 +503,34 @@ mod tests {
         s.apply_to_config(&mut out);
         assert_eq!(out.settings.theme, Theme::Dark);
         assert_eq!(s.gap, 15);
-        assert!(s.dock_enabled && s.dock_pin && !s.dock_layer_top);
+        assert!(s.dock_enabled && s.dock_pin);
+        assert_eq!(out.dock.z, ZOrder::Desktop, "旧 Dock 层级原样保留，不暴露为可调状态");
         assert_eq!((s.dock_size, s.dock_mag), (48, 50));
         assert_eq!(s.notify_per_app, 2);
         assert!(!s.hotkey);
+    }
+
+    #[test]
+    fn legacy_dock_layer_is_preserved_without_becoming_editable_state() {
+        use ZOrder::{Desktop, Normal, Top};
+        for legacy in [Top, Normal, Desktop] {
+            let mut cfg = Config::default();
+            cfg.dock.z = legacy;
+            let base = MainState::from_config(&cfg);
+            let mut edited = base.clone();
+            edited.dock_size = 40;
+
+            let mut out = cfg.clone();
+            edited.apply_to_config(&mut out);
+            assert_eq!(out.dock.z, legacy, "全量写回不得改写旧 dock.z（{legacy:?}）");
+            assert_eq!(out.dock.size, 40, "其它 Dock 字段仍正常写回");
+
+            let mut out_diff = cfg.clone();
+            assert!(edited.persisted_diff(&base), "改其它字段仍应被识别为已修改");
+            edited.apply_diff_to_config(&base, &mut out_diff);
+            assert_eq!(out_diff.dock.z, legacy, "差分写回不得改写旧 dock.z（{legacy:?}）");
+            assert_eq!(out_diff.dock.size, 40, "其它 Dock 字段仍正常写回");
+        }
     }
 
     #[test]

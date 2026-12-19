@@ -1513,7 +1513,6 @@ impl NativeMain {
         self.state.apply_diff_to_config(&self.baseline, &mut cfg);
         let dock_changed = self.state.dock_enabled != self.baseline.dock_enabled
             || self.state.dock_pin != self.baseline.dock_pin
-            || self.state.dock_layer_top != self.baseline.dock_layer_top
             || self.state.dock_hide_icons != self.baseline.dock_hide_icons
             || self.state.dock_notify != self.baseline.dock_notify
             || self.state.dock_sys_audio != self.baseline.dock_sys_audio
@@ -2074,8 +2073,6 @@ impl NativeMain {
             }
             dock::ID_ENABLE => self.state.dock_enabled = !self.state.dock_enabled,
             dock::ID_PIN => self.state.dock_pin = !self.state.dock_pin,
-            dock::ID_LAYER_TOP => self.state.dock_layer_top = true,
-            dock::ID_LAYER_DESK => self.state.dock_layer_top = false,
             dock::ID_HIDE_ICONS => {
                 self.state.dock_hide_icons = !self.state.dock_hide_icons;
                 let _ = crate::dock::set_desktop_icons(self.state.dock_hide_icons);

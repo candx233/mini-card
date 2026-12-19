@@ -24,8 +24,8 @@ use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU,
+    keybd_event, GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -40,6 +40,7 @@ use minicard_draw::paint::{fill_round, set_color, stroke_round};
 use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::{BackdropMode, Gfx};
 
+use crate::autohide;
 use crate::display::{advance_deadline, DisplayTiming};
 use crate::dock_overlay::{self, OverlayAnchor, OverlayPlace, OverlayRect, Work as OverlayWork};
 
@@ -548,6 +549,26 @@ struct DockWin {
     bubble_a: f32,
     flash: Option<Flash>,
     flash_ms: f32,
+    /// 智能避让：档位 + 底部热区唤出回差（AutoHide 内维护 auto_revealed）。
+    auto: autohide::AutoHideState,
+    /// 最近一次 40ms 限频探测到的前台档位（与 auto.mode() 同步）。
+    observed_mode: autohide::DockMode,
+    /// Dock 所在显示器的完整矩形（rcMonitor，物理 px）；热区用其物理底边。
+    mon: autohide::PixelRect,
+    /// 上次/下次档位探测时刻（约 25Hz 上限）。
+    last_probe: Instant,
+    next_probe: Instant,
+    /// 合成根下滑弹簧：进度 0=原位、1=完全下潜；速度与当前目标（用于首拍保护/反转）。
+    slide: f32,
+    slide_v: f32,
+    slide_to: f32,
+    /// 上一次实际写给当前 Gfx 的根偏移（物理 px）；重建换 Gfx 后必须清空重写。
+    slide_offset_last: Option<f32>,
+    /// 仅到位可见时才为 true；WM_NCHITTEST / 悬停 / 点击 / OLE 拖放都跟它走。
+    input_interactive: bool,
+    drop_registered: bool,
+    /// 转不可交互时强制画一帧无气泡/ticker 的透明预留区，避免根平移把旧内容带到下面。
+    needs_clean_paint: bool,
 }
 
 /// 与 `Dock::items` 的 reorder 同一口径：把 `from` 处的元素挪到最终下标 `to`。
@@ -596,6 +617,8 @@ struct Flash {
 /// 只有点击穿透；这也正是上方 172px 预留想要的语义。
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Dock 是否处于「原位且可交互」：wndproc 与主循环事件消费都读它，隐藏/动画中整窗穿透。
+static DOCK_INTERACTIVE: AtomicBool = AtomicBool::new(false);
 /// Dock 通知面板窗口（常驻、默认隐藏；由铃铛开合）
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static PANEL_OPEN: AtomicBool = AtomicBool::new(false);
@@ -643,6 +666,113 @@ fn dock_set_hit(t: &minicard_cards::dock::Tokens, open: bool) {
         t.top
     };
     *DOCK_HIT.lock().unwrap() = (t.side, top, t.w - t.side, t.h, open);
+}
+
+/// Dock 底部唤出热区（全部物理 px）：纵向 = 所在显示器 rcMonitor 底边窄带，横向 = 静止玻璃条范围。
+fn dock_hotzone(dw: &DockWin, dock: &minicard_core::config::Dock) -> autohide::Hotzone {
+    let bar = dw.t.geo(dock, None, 0.0).bar;
+    let s = if dw.dpi > 0.0 { dw.dpi / 96.0 } else { 1.0 };
+    let left = dw.origin.0 + (bar.left * s).floor() as i32;
+    let right = dw.origin.0 + (bar.right * s).ceil() as i32;
+    autohide::Hotzone {
+        left,
+        right,
+        monitor_bottom: dw.mon.bottom,
+        band: autohide::hotzone_height(dw.mon.height()),
+    }
+}
+
+/// 把当前 slide 进度映射到根 Offset.Y 并写给合成器；新 Gfx 用 force=true 立即补写。
+fn sync_dock_root_offset(dw: &mut DockWin, force: bool) {
+    let offset = autohide::slide_offset_px(dw.t.bar_h, dw.dpi, dw.slide);
+    if !force && dw.slide_offset_last == Some(offset) {
+        return;
+    }
+    let Some(g) = dw.gfx.as_ref() else {
+        dw.slide_offset_last = None;
+        return;
+    };
+    g.set_root_offset_y(offset);
+    dw.slide_offset_last = Some(offset);
+}
+
+/// 不可交互态的真实跨进程点击穿透：`WM_NCHITTEST` 返回 HTTRANSPARENT 只对同线程窗口生效，
+/// 这里同时切 `WS_EX_LAYERED | WS_EX_TRANSPARENT`（真机实测 WUC 渲染不变、点击落到下层应用）。
+fn set_dock_clickthrough(hwnd: HWND, on: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let bits = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        let next = if on { ex | bits } else { ex & !bits };
+        if next != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+/// 交互状态唯一写入口：下潜目标一变立即撤销 OLE/输入；回浮精确到位才恢复并强制刷新一帧。
+fn sync_dock_interaction(
+    dw: &mut DockWin,
+    dock: &minicard_core::config::Dock,
+    want: bool,
+    now: Instant,
+) {
+    let changed = dw.input_interactive != want;
+    dw.input_interactive = want;
+    DOCK_INTERACTIVE.store(want, Ordering::Relaxed);
+    set_dock_clickthrough(dw.hwnd, !want);
+    if !changed {
+        return;
+    }
+    if want {
+        dw.needs_clean_paint = false;
+        if !dw.drop_registered {
+            dw.drop_registered =
+                crate::drop::install(dw.hwnd, dock.clone(), dw.origin, dw.dpi);
+        }
+        dw.last_sig = 0;
+        dw.next_paint = now;
+        dw.next_draw = now;
+    } else {
+        if dw.drop_registered {
+            crate::drop::uninstall(dw.hwnd);
+            dw.drop_registered = false;
+        }
+        *DOCK_PRESS.lock().unwrap() = None;
+        BELL_PRESS.store(false, Ordering::Relaxed);
+        dw.bell_press = false;
+        if unsafe { GetCapture() == dw.hwnd } {
+            let _ = unsafe { ReleaseCapture() };
+        }
+        dw.drag_from = None;
+        dw.drag_x = 0.0;
+        dw.settle_t0 = None;
+        // 立即退出悬停放大：静止几何的图标都在条内，整树下移「条高+2px」才足以完全离窗。
+        // 若保留放大态去画清理帧，最大 1.75× 的图标会伸出条顶，滑到底时反而在底边露出圆顶。
+        dw.ease = 0.0;
+        dw.ease_v = 0.0;
+        dw.ease_to = 0.0;
+        dw.bell_k = 1.0;
+        dw.bell_k_v = 0.0;
+        dw.bubble_a = 0.0;
+        dw.flash = None;
+        // 到达提醒属于 Dock 的浮动内容；让位时立即收掉，不能跟着整树滑进旧条带。
+        if let Ok(mut t) = TICKER.lock() {
+            *t = None;
+        }
+        TICKER_VISIBLE.store(false, Ordering::Relaxed);
+        dw.needs_clean_paint = true;
+        dw.last_sig = 0;
+        dw.next_draw = now;
+    }
 }
 
 impl DockWin {
@@ -1748,6 +1878,24 @@ fn panel_hide(wins: &mut [CardWin]) {
     minicard_shell::mlog!("通知面板：收起");
 }
 
+/// 进入沉浸让位时立即收掉通知面板（含正在进行收起动画的窗口），不留在全屏游戏上。
+fn panel_dismiss_now(wins: &mut [CardWin]) {
+    let Some(win) = wins.iter_mut().find(|w| w.panel) else { return };
+    let was_visible = unsafe { IsWindowVisible(win.hwnd).as_bool() };
+    let was = PANEL_OPEN.swap(false, Ordering::Relaxed) || win.panel_anim.is_some() || was_visible;
+    *PANEL_LEAVE.lock().unwrap() = None;
+    win.panel_anim = None;
+    if was_visible {
+        unsafe {
+            let _ = ShowWindow(win.hwnd, SW_HIDE);
+        }
+    }
+    if was {
+        win.next_draw = Instant::now();
+        minicard_shell::mlog!("通知面板：沉浸让位立即收起");
+    }
+}
+
 /// 面板开合动画每帧推进一步：没跑完就要求这一轮重绘（显示帧节拍），
 /// 收起跑完才真正 `SW_HIDE`（在此之前窗口一直在，只是内容缩没了）。
 /// 面板开合动画每帧推进一步：没跑完就要求这一轮重绘（显示帧节拍），
@@ -2445,6 +2593,28 @@ impl AudioPanel {
     /// 失焦收起：焦点已经被用户点到别的窗口了，不再把它抢回旧窗口。
     fn hide_on_focus_lost(&mut self) {
         self.close(false);
+    }
+
+    /// 沉浸让位：无论正在打开还是在关闭动画中，都立即藏窗（不把淡出残影留在全屏应用上）。
+    fn dismiss_now(&mut self) {
+        let was_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let was = self.open || self.anim.is_some() || was_visible;
+        if self.open {
+            self.close(false);
+        }
+        self.open = false;
+        self.anim = None;
+        APANEL_OPEN.store(false, Ordering::Relaxed);
+        APANEL_CAPTURED.store(false, Ordering::Relaxed);
+        if was_visible || was {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        if was {
+            self.paint_pending = false;
+            minicard_shell::mlog!("音频面板：沉浸让位立即收起");
+        }
     }
 
     fn close(&mut self, restore_focus: bool) {
@@ -3638,6 +3808,31 @@ impl AuxPanel {
 
     fn hide_on_focus_lost(&mut self) {
         self.close(false);
+    }
+
+    /// 沉浸让位：开着或正在收起动画中都立即藏窗，避免网络/电量页悬浮在游戏上。
+    fn dismiss_now(&mut self) {
+        let was_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        let was = self.open || self.anim.is_some() || was_visible;
+        if self.open {
+            self.close(false);
+        }
+        self.open = false;
+        self.anim = None;
+        AUX_OPEN_KIND.store(0, Ordering::Relaxed);
+        AUX_CAPTURED.store(false, Ordering::Relaxed);
+        if was_visible || was {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        if was {
+            self.paint_pending = false;
+            minicard_shell::mlog!(
+                "状态面板：沉浸让位立即收起{}",
+                if self.kind == AuxKind::Network { "网络页" } else { "电量页" }
+            );
+        }
     }
 
     fn close(&mut self, restore_focus: bool) {
@@ -5156,10 +5351,11 @@ pub fn run(
             // `d.y` 的口径是「虚拟 92 框的上边缘」= 条顶 − 28（与外壳 dock_window_rect 一致）
             let x = (d.cx - dk.w / 2.0).round() as i32;
             let y = (d.y + minicard_core::config::Dock::MARGIN - dk.top).round() as i32;
-            let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-            if matches!(d.z, minicard_core::config::ZOrder::Top) {
-                ex |= WS_EX_TOPMOST;
-            }
+            // 0.1.7 智能避让：Dock 恒置顶；旧的 dock.z 只保留配置兼容，不再参与运行时层级。
+            let ex = WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST;
             let title: Vec<u16> = "MiniCardLive · Dock"
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -5213,17 +5409,11 @@ pub fn run(
                     for it in &d.items {
                         icons.push(dock_item_bitmap(&gfx, it));
                     }
-                    if matches!(d.z, minicard_core::config::ZOrder::Desktop) {
-                        if let Err(e) = minicard_shell::desktop::insert_above_desktop(hwnd) {
-                            minicard_shell::mlog!("Dock 桌面层插入失败: {e:?}");
-                        }
-                    }
-                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    minicard_shell::mlog!("Dock 自绘：{} 项，窗口 {}×{}", d.items.len(), w_px, h_px);
+                    let now0 = Instant::now();
+                    let mon = autohide::monitor_rects(hwnd)
+                        .map(|(m, _)| m)
+                        .unwrap_or_else(|| autohide::PixelRect::new(x, y, x + w_px, y + h_px));
                     *DOCK_ORIGIN.lock().unwrap() = Some((x, y, dpi));
-                    crate::drop::install(hwnd, d.clone(), (x, y), dpi);
-                    spawn_running_watcher();
-                    spawn_click_worker();
                     let dk_dpi = dpi;
                     let timing = crate::display::detect(hwnd);
                     log_timing_once(&timing, &mut timing_seen);
@@ -5266,11 +5456,57 @@ pub fn run(
                         bubble_a: 0.0,
                         flash: None,
                         flash_ms: 1.2,
+                        auto: autohide::AutoHideState::default(),
+                        observed_mode: autohide::DockMode::Normal,
+                        mon,
+                        last_probe: now0,
+                        next_probe: now0,
+                        slide: 0.0,
+                        slide_v: 0.0,
+                        slide_to: 0.0,
+                        slide_offset_last: None,
+                        input_interactive: false,
+                        drop_registered: false,
+                        needs_clean_paint: true,
                     };
                     DOCK_HWND.store(dw.hwnd.0 as isize, Ordering::Relaxed);
                     dock_note_recycle_idx(&d.items);
                     dock_set_hit(&dw.t, false);
+                    // 首帧显示前先探测：若启动时前台已是最大化/全屏窗口，根偏移先就位，不闪露一条。
+                    dw.observed_mode = autohide::probe(dw.hwnd);
+                    let mut pt0 = POINT::default();
+                    let _ = GetCursorPos(&mut pt0);
+                    let hz0 = dock_hotzone(&dw, &d);
+                    let sig0 = autohide::DockSignals {
+                        hotzone: autohide::cursor_in_bottom_hotzone((pt0.x, pt0.y), hz0),
+                        on_dock: dw.pointer(dpi).is_some(),
+                        dragging: false,
+                        overlay_open: false,
+                    };
+                    let upd0 = dw.auto.update(dw.observed_mode, sig0);
+                    if upd0.mode_changed() {
+                        minicard_shell::mlog!(
+                            "Dock 避让：{} → {}",
+                            upd0.previous.as_str(),
+                            upd0.mode.as_str()
+                        );
+                    }
+                    let target0 = autohide::slide_target(dw.auto.mode(), dw.auto.revealed());
+                    dw.slide = target0;
+                    dw.slide_to = target0;
+                    dw.slide_v = 0.0;
+                    dw.last_probe = Instant::now();
+                    dw.next_probe = dw.last_probe + autohide::PROBE_INTERVAL;
+                    let init_at = dw.last_probe;
+                    sync_dock_interaction(&mut dw, &d, target0 == 0.0, init_at);
+                    sync_dock_root_offset(&mut dw, true);
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    minicard_shell::mlog!("Dock 自绘：{} 项，窗口 {}×{}", d.items.len(), w_px, h_px);
+                    spawn_running_watcher();
+                    spawn_click_worker();
                     dw.next_draw = Instant::now();
+                    dw.next_paint = dw.next_draw;
+                    dw.last_t = dw.next_draw;
                     // 验收钩子：把 Dock 首帧读回成 BGRA（真机角标/铃铛取证，不依赖截图）
                     if let Ok(path) = std::env::var("MC_DOCK_DUMP") {
                         if let Some(gfx) = dw.gfx.as_mut() {
@@ -5643,6 +5879,9 @@ pub fn run(
                         }
                     }
                     UiEvent::DockClick { x, y } => {
+                        if !DOCK_INTERACTIVE.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         let snap = DOCK_SNAP.lock().unwrap().clone();
                         if let Some((tk, geo)) = snap {
                             // 系统状态格（E2/E3）：优先级高于图标与铃铛命中
@@ -5848,6 +6087,12 @@ pub fn run(
                         }
                     }
                     UiEvent::DockDrop { x } => {
+                        if !DOCK_INTERACTIVE.load(Ordering::Relaxed) {
+                            if let Some(dw) = dock_win.as_mut() {
+                                dw.drag_from = None;
+                            }
+                            continue;
+                        }
                         // 在 Dock 上拖图标：音频面板收起（失焦到 Dock 已不再代收，
                         // 见 AudioFocusLost 守卫，这里补上：拖拽也算「动了 Dock」）
                         if let Some(ap) = audio_panel.as_mut() {
@@ -5923,6 +6168,9 @@ pub fn run(
                         }
                     }
                     UiEvent::DockMenu { x, y, .. } => {
+                        if !DOCK_INTERACTIVE.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         // 右键菜单：与左键点 Dock 其它位置同一口径，先收音频面板
                         if let Some(ap) = audio_panel.as_mut() {
                             ap.hide();
@@ -6709,11 +6957,12 @@ pub fn run(
                     // 层级档改了：就地重摆（以前要重启绘制进程）
                     if !matches_theme_str(nc.settings.z_order, cfg.settings.z_order) && !topmost {
                         for win in wins.iter() {
-                            // 面板跟 Dock 的层级走，不跟桌面卡片
-                            apply_z(
-                                win.hwnd,
-                                if win.panel { nc.dock.z } else { nc.settings.z_order },
-                            );
+                            // 桌面卡片仍跟随 settings.z_order；通知面板跟 Dock 恒置顶，不再读旧 dock.z。
+                            if win.panel {
+                                apply_overlay_z(win.hwnd, nc.dock.z);
+                            } else {
+                                apply_z(win.hwnd, nc.settings.z_order);
+                            }
                         }
                         minicard_shell::mlog!("config 热载：层级 {:?}", nc.settings.z_order);
                     }
@@ -6789,7 +7038,6 @@ pub fn run(
                             || a.cx != b.cx
                             || a.y != b.y
                             || a.enabled != b.enabled
-                            || a.z != b.z
                             || a.notify != b.notify
                             || a.sys_audio != b.sys_audio
                             || a.sys_network != b.sys_network
@@ -6988,6 +7236,88 @@ pub fn run(
                 // Dock 交互/放大动画：每个显示帧一步（200Hz → 5ms）；MC_DOCK_HZ 只留给台架覆盖
                 let dock_step = dock_step_of(&dw.timing);
                 dock_frame_step = dock_step;
+                // ── 智能避让：25Hz 限频读前台档位；热区回差与滑移每拍沿主循环推进 ──
+                if now >= dw.next_probe {
+                    dw.last_probe = now;
+                    dw.observed_mode = autohide::probe(dw.hwnd);
+                    dw.next_probe = now + autohide::PROBE_INTERVAL;
+                }
+                if let Some((mon, _work)) = autohide::monitor_rects(dw.hwnd) {
+                    dw.mon = mon;
+                }
+                let mut cursor_pt = POINT::default();
+                let _ = GetCursorPos(&mut cursor_pt);
+                let hz = dock_hotzone(dw, &cfg.dock);
+                let ptr_raw = dw.pointer(dpi);
+                let hotzone_hit =
+                    autohide::cursor_in_bottom_hotzone((cursor_pt.x, cursor_pt.y), hz);
+                let bar_bottom_px = dw.origin.1
+                    + (dw.t.h * if dpi > 0.0 { dpi / 96.0 } else { 1.0 }).round() as i32;
+                // 已唤出后，条底到屏幕底边之间的通道保持唤出，避免鼠标沿 Dock 上下移动穿过
+                // 十几像素空隙时被采到“既不在热区也不在条内”而抖落；隐藏态它不参与唤出。
+                let bridge_hit = dw.auto.revealed()
+                    && autohide::cursor_in_reveal_bridge(
+                        (cursor_pt.x, cursor_pt.y),
+                        hz,
+                        bar_bottom_px,
+                    );
+                let overlay_open = PANEL_OPEN.load(Ordering::Relaxed)
+                    || audio_panel.as_ref().is_some_and(|p| p.open)
+                    || aux_panel.as_ref().is_some_and(|p| p.open);
+                let upd = dw.auto.update(
+                    dw.observed_mode,
+                    autohide::DockSignals {
+                        hotzone: hotzone_hit,
+                        on_dock: ptr_raw.is_some() || bridge_hit,
+                        dragging: dw.drag_from.is_some(),
+                        overlay_open,
+                    },
+                );
+                if upd.mode_changed() {
+                    minicard_shell::mlog!(
+                        "Dock 避让：{} → {}",
+                        upd.previous.as_str(),
+                        upd.mode.as_str()
+                    );
+                }
+                if dw.auto.mode() == autohide::DockMode::Immersive {
+                    // 全屏应用/游戏优先：通知、音频、网络、电量面板连正在跑的收起动画也立即藏窗。
+                    panel_dismiss_now(&mut wins);
+                    if let Some(ap) = audio_panel.as_mut() {
+                        ap.dismiss_now();
+                    }
+                    if let Some(aux) = aux_panel.as_mut() {
+                        aux.dismiss_now();
+                    }
+                }
+                let slide_target_now =
+                    autohide::slide_target(dw.auto.mode(), dw.auto.revealed());
+                let gap_s = (now - dw.last_t).as_secs_f32();
+                dw.last_t = now;
+                let slide_flipped = slide_target_now != dw.slide_to;
+                dw.slide_to = slide_target_now;
+                let slide_dt =
+                    dock_anim_dt(gap_s, dock_step.as_secs_f32(), slide_flipped);
+                let slide_was_moving = dw.slide != slide_target_now || dw.slide_v != 0.0;
+                if slide_was_moving {
+                    let (p, v) = autohide::step_slide(
+                        dw.slide,
+                        dw.slide_v,
+                        slide_target_now,
+                        slide_dt,
+                    );
+                    dw.slide = p;
+                    dw.slide_v = v;
+                } else {
+                    dw.slide = slide_target_now;
+                    dw.slide_v = 0.0;
+                }
+                let dock_slide_moving = dw.slide != slide_target_now || dw.slide_v != 0.0;
+                // 下潜目标出现即失去输入；回浮（含 Normal 恢复）必须精确归 0 才恢复交互。
+                let want_interactive =
+                    slide_target_now == 0.0 && dw.slide == 0.0 && dw.slide_v == 0.0;
+                sync_dock_interaction(dw, &cfg.dock, want_interactive, now);
+                sync_dock_root_offset(dw, false);
                 // 验收用：`MC_DOCK_DEMO=<窗内 x>` 把指针钉死，不依赖真鼠标（截图取证）
                 let demo_x = std::env::var("MC_DOCK_DEMO").ok().and_then(|s| s.parse::<f32>().ok());
                 // 性能台架：`MC_DOCK_SWEEP=1` 让指针在条上来回扫（真鼠标会被抢走，量不了帧率）
@@ -7004,11 +7334,16 @@ pub fn run(
                 } else {
                     None
                 };
-                let ptr = dw.pointer(dpi);
-                let px_in = match (demo_x, sweep_x) {
-                    (Some(x), _) => Some(x),
-                    (None, Some(x)) => Some(x),
-                    _ => ptr.map(|p| p.0),
+                // 未到位/隐藏时不接受任何悬停命中（原始 ptr_raw 只用于热区回差判定）。
+                let ptr = if dw.input_interactive { ptr_raw } else { None };
+                let px_in = if dw.input_interactive {
+                    match (demo_x, sweep_x) {
+                        (Some(x), _) => Some(x),
+                        (None, Some(x)) => Some(x),
+                        _ => ptr.map(|p| p.0),
+                    }
+                } else {
+                    None
                 };
                 let hit = px_in;
                 // 进出场：临界阻尼（τ=50ms），与 dock.html 同一个时钟感
@@ -7022,8 +7357,6 @@ pub fn run(
                 // 一个像素都还没长。旧代码直接拿它当 dt（clamp 上界又正好是 50ms），τ=50ms 的
                 // 临界阻尼一步就把 0→1 走完（显式欧拉：v=τ⁻²·dt=20、x=v·dt=1.0）→ 一帧变大。
                 // 目标一翻转（指针进 / 出条）= 动画从这一拍才开始：起播帧只按一个显示帧推进。
-                let gap_s = (now - dw.last_t).as_secs_f32();
-                dw.last_t = now;
                 let flipped = target != dw.ease_to;
                 dw.ease_to = target;
                 let frame_dt = dock_anim_dt(gap_s, dock_step.as_secs_f32(), flipped);
@@ -7041,7 +7374,7 @@ pub fn run(
                     dw.ease = 1.0;
                     dw.ease_v = 0.0;
                 }
-                dock_busy = moving || hit.is_some();
+                dock_busy = moving || hit.is_some() || dock_slide_moving;
                 // 可点区域跟着放/收（放：放大图标 + 名字气泡要能点；收：预留区还给下面）
                 let want_open = dw.ease > 0.002;
                 if want_open != dw.region_open {
@@ -7258,6 +7591,13 @@ pub fn run(
                 if arrived {
                     dw.bell_ring_t0 = Some(now);
                 }
+                if !dw.input_interactive {
+                    // 隐藏/滑移途中不保留任何会落进顶部预留的浮动内容（包括验收注入的提醒）。
+                    if let Ok(mut g) = TICKER.lock() {
+                        *g = None;
+                    }
+                    TICKER_VISIBLE.store(false, Ordering::Relaxed);
+                }
                 // ticker 压在指针下就续命（4s → 每次 +0.8s），点它由 DockClick 分支处理
                 let ticker_hover = {
                     let g = TICKER.lock().unwrap();
@@ -7457,8 +7797,13 @@ pub fn run(
                 // 静置兜底 1s 一回；悬停但指针不动**不重绘**（否则白烧 60fps）
                 let idle_due = now >= dw.next_paint;
                 let bell_anim = bell_moving || bell_rot.abs() > 0.01;
-                if moving || bubble_moving || sig != dw.last_sig || idle_due
-                    || dw.settle_t0.is_some() || glass_tweening || bell_anim || badge_animating
+                let clean_pending = dw.needs_clean_paint && !dw.input_interactive;
+                let allow_dock_paint = dw.input_interactive || clean_pending;
+                // 隐藏时零 D2D 重绘；只在转不可交互的第一帧画一帧无气泡/无 ticker 的干净内容，
+                // 清空交换链顶部 172 DIP 预留，根树下移后旧条带位置才是真透明。
+                if allow_dock_paint
+                    && (clean_pending || moving || bubble_moving || sig != dw.last_sig || idle_due
+                        || dw.settle_t0.is_some() || glass_tweening || bell_anim || badge_animating)
                 {
                     dw.next_paint = now + Duration::from_millis(1000);
                     let DockWin {
@@ -7488,23 +7833,32 @@ pub fn run(
                     let paint_t0 = Instant::now();
                     *DOCK_SNAP.lock().unwrap() = Some((*tk, geo.clone()));
                     // 通知层：铃铛 hover 由当前指针判；ticker 锁要活到 paint 返回
-                    let bell_hover = hover_pt
-                        .map(|(x, y)| minicard_cards::dock::hit_bell(tk, &geo, x, y))
-                        .unwrap_or(false);
+                    let paint_interactive = dw.input_interactive;
+                    let bell_hover = if paint_interactive {
+                        hover_pt
+                            .map(|(x, y)| minicard_cards::dock::hit_bell(tk, &geo, x, y))
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
                     let ticker_guard = TICKER.lock().unwrap();
-                    let ticker_draw = ticker_guard.as_ref().map(|st| minicard_cards::dock::Ticker {
-                        meta: st.meta.as_str(),
-                        title: st.title.as_str(),
-                        body: st.body.as_str(),
-                        icon: st
-                            .icon_idx
-                            .and_then(|i| refs.get(i).and_then(|o| *o)),
-                        cx: st
-                            .icon_idx
-                            .and_then(|i| geo.cx.get(i).copied())
-                            .unwrap_or(geo.bell_cx),
-                        alpha: st.a,
-                    });
+                    let ticker_draw = if paint_interactive {
+                        ticker_guard.as_ref().map(|st| minicard_cards::dock::Ticker {
+                            meta: st.meta.as_str(),
+                            title: st.title.as_str(),
+                            body: st.body.as_str(),
+                            icon: st
+                                .icon_idx
+                                .and_then(|i| refs.get(i).and_then(|o| *o)),
+                            cx: st
+                                .icon_idx
+                                .and_then(|i| geo.cx.get(i).copied())
+                                .unwrap_or(geo.bell_cx),
+                            alpha: st.a,
+                        })
+                    } else {
+                        None
+                    };
                     let notify_draw = minicard_cards::dock::NotifyDraw {
                         badges,
                         badge_k: badge_k.as_slice(),
@@ -7513,7 +7867,7 @@ pub fn run(
                         bell_rot,
                         bell_badge_k,
                         bell_hover,
-                        bell_active: PANEL_OPEN.load(Ordering::Relaxed),
+                        bell_active: paint_interactive && PANEL_OPEN.load(Ordering::Relaxed),
                         ticker: ticker_draw,
                     };
                     // 系统状态格的绘制数据（E2）：快照引用直接借出（sys_snap 活到 paint 返回）
@@ -7526,16 +7880,20 @@ pub fn run(
                             muted: s.audio.muted,
                             net: &s.net,
                             power: &s.power,
-                            hover: sys_hover,
-                            audio_active: APANEL_OPEN.load(Ordering::Relaxed),
-                            net_active: AUX_OPEN_KIND.load(Ordering::Relaxed) == AuxKind::Network.code(),
-                            bat_active: AUX_OPEN_KIND.load(Ordering::Relaxed) == AuxKind::Battery.code(),
+                            hover: if paint_interactive { sys_hover } else { None },
+                            audio_active: paint_interactive && APANEL_OPEN.load(Ordering::Relaxed),
+                            net_active: paint_interactive
+                                && AUX_OPEN_KIND.load(Ordering::Relaxed) == AuxKind::Network.code(),
+                            bat_active: paint_interactive
+                                && AUX_OPEN_KIND.load(Ordering::Relaxed) == AuxKind::Battery.code(),
                         })
                     });
                     let Some(gfx) = gfx.as_ref() else { continue };
+                    let bubble_draw = if paint_interactive { bubble.as_ref() } else { None };
+                    let drag_draw_opt = if paint_interactive { drag_draw.as_ref() } else { None };
                     let r = minicard_cards::dock::paint(
                         gfx, &te, &pal, tk, &cfg.dock, &geo, &refs, &running, gg,
-                        bubble.as_ref(), drag_draw.as_ref(), Some(&notify_draw),
+                        bubble_draw, drag_draw_opt, Some(&notify_draw),
                         sys_draw.as_ref(),
                     );
                     drop(ticker_guard);
@@ -7544,6 +7902,7 @@ pub fn run(
                     st_dock_draws += 1;
                     st_dock_us += dock_paint_ms as f64;
                     dw.last_sig = sig;
+                    dw.needs_clean_paint = false;
                     if std::env::var("MC_DOCK_LOG").is_ok() {
                         static LAST_PAINT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
                         static DTS: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(Vec::new());
@@ -7580,7 +7939,7 @@ pub fn run(
                 // 落后整帧就跳到下一个显示帧。刷新率来自所在显示器（MC_DOCK_HZ 只做台架覆盖）。
                 if moving || hit.is_some() || bubble_moving || dragging
                     || dw.settle_t0.is_some() || glass_tweening || ticker_animating
-                    || bell_anim || badge_animating
+                    || bell_anim || badge_animating || dock_slide_moving
                 {
                     let (next, _) = advance_deadline(dw.next_draw, now, dock_step);
                     dw.next_draw = next;
@@ -7844,6 +8203,10 @@ pub fn run(
             if let Some(dw) = dock_win.as_ref() {
                 if dw.next_draw < earliest {
                     earliest = dw.next_draw;
+                }
+                // 档位探测的 40ms 限频同时作为唤醒上限：25Hz 轻量只读探测，前台切换不漏拍。
+                if dw.next_probe < earliest {
+                    earliest = dw.next_probe;
                 }
             }
 
@@ -8750,8 +9113,8 @@ fn matches_theme_str(
     format!("{a:?}") == format!("{b:?}")
 }
 
-/// 按 z 档摆窗口：Top = 置顶带；Desktop = 插到 WorkerW 锚点正上方。
-/// 桌面卡片与 Dock 本体走这里；弹层统一走 [`apply_overlay_z`]（语义相同，单独留证据/日志口）。
+/// 按 z 档摆桌面卡片窗口：Top = 置顶带；Desktop = 插到 WorkerW 锚点正上方。
+/// Dock 本体恒置顶；弹层统一走 [`apply_overlay_z`]（同样恒置顶，单独留日志口）。
 fn apply_z(hwnd: HWND, z: minicard_core::config::ZOrder) {
     use minicard_core::config::ZOrder;
     unsafe {
@@ -8774,55 +9137,29 @@ fn overlay_trace() -> bool {
     std::env::var_os("MC_OVERLAY_TRACE").is_some()
 }
 
-/// 弹层层级映射（纯函数）：`cfg.dock.z` 的两档与 `apply_z` 同一口径。
-/// * `Top` → 置顶（`HWND_TOPMOST`）
-/// * `Desktop`（含遗留 `Normal`）→ 先 `HWND_NOTOPMOST` 清掉置顶属性，再插到桌面锚点上方
+/// 弹层层级映射（纯函数）：0.1.7 智能避让收口后，旧 `dock.z` 的 Top/Desktop/Normal 一律按置顶处理。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlayZ {
     Topmost,
-    AboveDesktop,
 }
 
-fn overlay_z_of(z: minicard_core::config::ZOrder) -> OverlayZ {
-    use minicard_core::config::ZOrder;
-    match z {
-        ZOrder::Top => OverlayZ::Topmost,
-        _ => OverlayZ::AboveDesktop,
-    }
+fn overlay_z_of(_z: minicard_core::config::ZOrder) -> OverlayZ {
+    OverlayZ::Topmost
 }
 
-/// 四个弹层统一按 `cfg.dock.z` 应用层级：通知、音频、网络、电量不再有哪一层是特殊的。
-/// 每次显示、收起动画完成、以及 config 热载改档时都调它。
+/// 四个弹层统一恒置顶：兼容旧 `dock.z=Desktop/Normal` 配置，不再把面板降到普通窗口之下。
+/// 参数保留仅为日志可追踪旧配置；每次显示、收起动画完成与热载时都调它。
 fn apply_overlay_z(hwnd: HWND, z: minicard_core::config::ZOrder) {
     unsafe {
-        match overlay_z_of(z) {
-            OverlayZ::Topmost => {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-            OverlayZ::AboveDesktop => {
-                // 必须是 NOACTIVATE 的纯 z 序操作：不切走键盘焦点、也不把窗口抬到前台
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_NOTOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                if let Err(e) = minicard_shell::desktop::insert_above_desktop(hwnd) {
-                    minicard_shell::mlog!("弹层桌面层插入失败: {e:?}");
-                }
-            }
-        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
         if overlay_trace() {
             use windows::Win32::UI::WindowsAndMessaging::{
                 GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST,
@@ -8865,28 +9202,14 @@ fn panel_owns_focus(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd && GetFocus() == hwnd }
 }
 
-/// 可交互弹层（音频/网络/电量）的显示激活：先按原流程接管前台与焦点，再按 `cfg.dock.z`
-/// 放回层级带；桌面层下 `SetForegroundWindow`/`BringWindowToTop` 会把窗口抬到普通窗口上方，
-/// 所以层级必须**最后**用 `SWP_NOACTIVATE` 再套一次，并确认焦点没有被 z 序操作带走。
+/// 可交互弹层（音频/网络/电量）的显示激活：接管前台与焦点后统一落回置顶带。
+/// 旧配置的 `dock.z=Desktop` 不再让面板退回桌面层；参数只用于日志。
 fn activate_panel_on_layer(hwnd: HWND, z: minicard_core::config::ZOrder) {
-    use minicard_core::config::ZOrder;
     activate_audio_panel(hwnd);
     apply_overlay_z(hwnd, z);
-    if z != ZOrder::Top && !panel_owns_focus(hwnd) {
-        // 个别系统策略下 z 重插可能让前台焦点掉回旧窗口：再激活一次并重新落回桌面层
-        // （只重试一次，绝不把桌面层窗口留在普通窗口上方过夜）。
-        activate_audio_panel(hwnd);
-        apply_overlay_z(hwnd, z);
-        if overlay_trace() {
-            minicard_shell::mlog!(
-                "overlay trace: focus re-assert hwnd={:?} owns_focus={}",
-                hwnd.0,
-                panel_owns_focus(hwnd)
-            );
-        }
-    } else if overlay_trace() {
+    if overlay_trace() {
         minicard_shell::mlog!(
-            "overlay trace: activated hwnd={:?} z={:?} owns_focus={}",
+            "overlay trace: activated hwnd={:?} legacy_dock_z={:?} owns_focus={}",
             hwnd.0,
             z,
             panel_owns_focus(hwnd)
@@ -8959,10 +9282,12 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
     }
     dw.t = dk;
     crate::drop::uninstall(dw.hwnd);
+    dw.drop_registered = false;
     if let Some(old) = &dw.gfx {
         old.detach();
     }
     dw.gfx = None; // 先把旧 Gfx 丢干净，否则 CreateTargetForHwnd 会报 WINDOW_ALREADY_COMPOSED
+    dw.slide_offset_last = None;
     {
         // 背板先不显示：条几何下面再补（与建窗同一口径）
         let g = Gfx::new_scaled_with_backdrop_mode(
@@ -8976,6 +9301,9 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
             glass_backdrop_mode(cfg.settings.theme),
         )?;
         g.set_backdrop_sigma(blur);
+        // 新 Gfx 的根偏移默认 0：显示背板前按保留的 slide 进度立即补写，隐藏中重建不露馅。
+        let offset = autohide::slide_offset_px(dk.bar_h, dw.dpi, dw.slide);
+        g.set_root_offset_y(offset);
         let geo0 = dk.geo(&d, None, 0.0);
         g.set_backdrop_dip(
             geo0.bar.left,
@@ -8985,6 +9313,7 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
             dk.radius,
         );
         dw.gfx = Some(g);
+        dw.slide_offset_last = Some(offset);
     }
     // 玻璃：与建窗时同一口径（Gfx 刚重建完，这里只补一份玻璃位图）
     // 图标重载（下标全变了）；内置回收站按当前空/满状态重取系统图标
@@ -8998,9 +9327,17 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
     dock_note_recycle_idx(&d.items);
     dw.origin = (x, y);
     *DOCK_ORIGIN.lock().unwrap() = Some((x, y, dw.dpi));
+    if let Some((mon, _work)) = autohide::monitor_rects(dw.hwnd) {
+        dw.mon = mon;
+    }
     // Dock 可能换了屏/换了刷新率：交互动画节拍跟着重探（没变就静默）
     retime_dock(dw);
-    crate::drop::install(dw.hwnd, d.clone(), (x, y), dw.dpi);
+    // 隐藏/滑移途中重建只保持撤销；精确回浮到位后由交互同步器重装 OLE。
+    dw.drop_registered = if dw.input_interactive {
+        crate::drop::install(dw.hwnd, d.clone(), (x, y), dw.dpi)
+    } else {
+        false
+    };
     dw.running = vec![false; d.items.len()];
     dw.drag_from = None;
     dw.settle_t0 = None;
@@ -9008,6 +9345,7 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
     // 条目下标全变了：点击反馈的锚点不能再指向旧图标
     dw.flash = None;
     dw.last_sig = 0;
+    dw.needs_clean_paint = true;
     dw.region_open = false;
     dock_set_hit(&dw.t, false);
     *DOCK_SNAP.lock().unwrap() = None;
@@ -9115,6 +9453,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if hwnd.0 as isize != DOCK_HWND.load(Ordering::Relaxed) {
                 return LRESULT(HTCLIENT as isize);
             }
+            // 下潜一开始即停止接受输入；隐藏/动画期间整窗穿透到下面的最大化软件或游戏。
+            if !DOCK_INTERACTIVE.load(Ordering::Relaxed) {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
             {
                 let (l, t, r, b, _) = *DOCK_HIT.lock().unwrap();
                 // lp = 屏幕像素坐标（低 16 位 x、高 16 位 y，带符号）
@@ -9135,6 +9477,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
+            if hwnd.0 as isize == DOCK_HWND.load(Ordering::Relaxed)
+                && !DOCK_INTERACTIVE.load(Ordering::Relaxed)
+            {
+                return LRESULT(0);
+            }
             // 音频面板滚轮只滚列表（走专用事件，不进通知卡的 Wheel 路径）
             if hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed) {
                 let _ = EVENTS.lock().unwrap().push(UiEvent::AudioWheel { delta });
@@ -9163,6 +9510,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => {
             // Dock 窗不拖整条（D3 再做），按下直接吞掉，抬手时才判断点了哪个图标
             if hwnd.0 as isize == DOCK_HWND.load(Ordering::Relaxed) {
+                if !DOCK_INTERACTIVE.load(Ordering::Relaxed) {
+                    return LRESULT(0);
+                }
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let mut r = RECT::default();
@@ -9306,6 +9656,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONUP => {
             if hwnd.0 as isize == DOCK_HWND.load(Ordering::Relaxed) {
+                if !DOCK_INTERACTIVE.load(Ordering::Relaxed) {
+                    *DOCK_PRESS.lock().unwrap() = None;
+                    BELL_PRESS.store(false, Ordering::Relaxed);
+                    let _ = ReleaseCapture();
+                    return LRESULT(0);
+                }
                 let _ = ReleaseCapture();
                 BELL_PRESS.store(false, Ordering::Relaxed);
                 let mut pt = POINT::default();
@@ -9377,6 +9733,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RBUTTONUP => {
             if hwnd.0 as isize == DOCK_HWND.load(Ordering::Relaxed) {
+                if !DOCK_INTERACTIVE.load(Ordering::Relaxed) {
+                    return LRESULT(0);
+                }
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let mut r = RECT::default();
@@ -9410,6 +9769,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             // 鼠标被别处抢走：按下的铃铛不能一直保持回缩态
+            if hwnd.0 as isize == DOCK_HWND.load(Ordering::Relaxed) {
+                *DOCK_PRESS.lock().unwrap() = None;
+            }
             BELL_PRESS.store(false, Ordering::Relaxed);
             crate::guide::hide();
             LRESULT(0)
@@ -10632,14 +10994,13 @@ mod gfx_tests {
         assert_eq!(tk0.w, tk.w);
     }
 
-    /// 任务 2：弹层层级映射纯函数 —— 统一跟随主界面 Dock 的 cfg.dock.z。
+    /// 弹层层级映射纯函数 —— 智能避让收口后，旧 dock.z 三档一律恒置顶。
     #[test]
-    fn 四个弹层层级映射跟随dock_z() {
+    fn 四个弹层层级忽略旧dock_z恒置顶() {
         use minicard_core::config::ZOrder;
-        assert_eq!(overlay_z_of(ZOrder::Top), OverlayZ::Topmost, "Top 档 → 置顶带");
-        assert_eq!(overlay_z_of(ZOrder::Desktop), OverlayZ::AboveDesktop, "Desktop 档 → 桌面锚点插入");
-        // 旧遗留档位按非置顶处理（与 apply_z 同一口径，不会偷偷置顶盖住普通窗口）
-        assert_eq!(overlay_z_of(ZOrder::Normal), OverlayZ::AboveDesktop);
+        for legacy in [ZOrder::Top, ZOrder::Desktop, ZOrder::Normal] {
+            assert_eq!(overlay_z_of(legacy), OverlayZ::Topmost, "{legacy:?}");
+        }
     }
 
     /// 缓动形状（用户选回来的一版）：两端零速度（不硬拐）、单调、偏「快出后稳」。
