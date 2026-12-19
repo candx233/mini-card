@@ -16,6 +16,7 @@ use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 
 use crate::data::PreviewData;
+use crate::edit::EditTarget;
 use crate::icons::{self, Icon};
 use crate::layout::Layout;
 use crate::preview;
@@ -135,15 +136,15 @@ pub fn anim_reset() {
 /// 右侧 overlay 滚动条：位置跟显示值走，显隐按 hot 补间；内容不够高时不画。
 fn scrollbar(
     g: &Gfx,
-    viewport: Rect,
-    content_bottom: f32,
+    spec: crate::scroll::ScrollSpec,
     offset: f32,
     hot: bool,
     key: u32,
 ) -> Result<()> {
+    let viewport = spec.viewport;
     let view_h = viewport.h;
-    let content_h = content_bottom - viewport.y;
-    let max = (content_h - view_h).max(0.0);
+    let content_h = spec.content_bottom - viewport.y;
+    let max = spec.max();
     if max <= 0.5 || view_h <= 1.0 {
         return Ok(());
     }
@@ -310,6 +311,26 @@ pub(crate) fn switch(
     on: bool,
     accent: Rgb,
 ) -> Result<()> {
+    switch_ex(g, st, id, x, y, on, accent, false)
+}
+
+/// `disabled=true` 时画灰态、忽略 hover/pressed 补间且不响应；调用方同时不注册命中。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn switch_ex(
+    g: &Gfx,
+    st: &MainState,
+    id: u32,
+    x: f32,
+    y: f32,
+    on: bool,
+    accent: Rgb,
+    disabled: bool,
+) -> Result<()> {
+    if disabled {
+        fill(g, x, y, 38.0, 23.0, 11.5, (226, 230, 235))?;
+        fill(g, x + 3.0, y + 3.0, 17.0, 17.0, 8.5, (249, 250, 251))?;
+        return Ok(());
+    }
     let hovered = st.hover == Some(id);
     let pressed = st.pressed == Some(id);
     // 轨道颜色和 knob 位置一起补间：0=关，1=开。
@@ -360,6 +381,41 @@ pub(crate) fn segmented(
     items: &[SegItem<'_>],
     hits: &mut HitTable,
 ) -> Result<()> {
+    segmented_impl(g, te, st, accent, muted, group, x, y, h, items, Some(hits), false)
+}
+
+/// 只读模板的禁用分段：保留同一几何与点击目标形状，但整体退灰、不注册命中。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn segmented_disabled(
+    g: &Gfx,
+    te: &TextEngine,
+    st: &MainState,
+    accent: Rgb,
+    muted: Rgb,
+    group: u32,
+    x: f32,
+    y: f32,
+    h: f32,
+    items: &[SegItem<'_>],
+) -> Result<()> {
+    segmented_impl(g, te, st, accent, muted, group, x, y, h, items, None, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn segmented_impl(
+    g: &Gfx,
+    te: &TextEngine,
+    st: &MainState,
+    accent: Rgb,
+    muted: Rgb,
+    group: u32,
+    x: f32,
+    y: f32,
+    h: f32,
+    items: &[SegItem<'_>],
+    mut hits: Option<&mut HitTable>,
+    disabled: bool,
+) -> Result<()> {
     let total: f32 = items.iter().map(|i| i.w).sum();
     let sel = items.iter().position(|i| i.on).unwrap_or(0);
     let off: f32 = items[..sel].iter().map(|i| i.w).sum();
@@ -371,7 +427,7 @@ pub(crate) fn segmented(
     // 非选中段的 hover/按下底色先画，选中白块盖在上面。
     let mut cx = x;
     for it in items {
-        if !it.on {
+        if !it.on && !disabled {
             let f = crate::anim::hover(it.id, st.hover == Some(it.id));
             let p = if st.pressed == Some(it.id) { 1.0 } else { 0.0 };
             let amt = (f * 0.55).max(p);
@@ -448,12 +504,16 @@ pub(crate) fn segmented(
             lh,
             if it.on { theme::accent_ink(accent) } else { muted },
         )?;
-        hits.push(Hit {
-            id: it.id,
-            rect: r(cx, y, it.w, h),
-            clip: None,
-            z: 90,
-        });
+        if let Some(hit_table) = hits.as_deref_mut() {
+            if !disabled {
+                hit_table.push(Hit {
+                    id: it.id,
+                    rect: r(cx, y, it.w, h),
+                    clip: None,
+                    z: 90,
+                });
+            }
+        }
         cx += it.w;
     }
     Ok(())
@@ -487,7 +547,8 @@ fn chip(
     h: f32,
     label: &str,
     on: bool,
-    // 这张卡是否已启用：未启用的胶囊走灰态（删库后它就是启动入口，必须一眼可辨）
+    // 这张卡是否已启用：未启用走灰态；选中未启用项用强调系描边但保持灰点/灰字/灰底，
+    // 明确“正在预览它”而不冒充“已在桌面显示”。
     enabled: bool,
     accent: Rgb,
 ) -> Result<()> {
@@ -500,6 +561,15 @@ fn chip(
         mix(theme::PANEL_SOFT, accent, 0.08 * tint)
     };
     fill(g, x, y, w, h, h * 0.5, bg)?;
+    let border = if on && enabled {
+        accent
+    } else if on {
+        theme::accent_line(accent)
+    } else if !enabled {
+        mix(LINE_SOFT, theme::accent_line(accent), hv.max(if pressed { 1.0 } else { 0.0 }))
+    } else {
+        mix(LINE, theme::accent_line(accent), hv.max(if pressed { 1.0 } else { 0.0 }))
+    };
     stroke(
         g,
         x,
@@ -507,14 +577,8 @@ fn chip(
         w,
         h,
         h * 0.5,
-        if on {
-            accent
-        } else if !enabled {
-            mix(LINE_SOFT, theme::accent_line(accent), hv.max(if pressed { 1.0 } else { 0.0 }))
-        } else {
-            mix(LINE, theme::accent_line(accent), hv.max(if pressed { 1.0 } else { 0.0 }))
-        },
-        1.0,
+        border,
+        if on && !enabled { 1.5 } else { 1.0 },
     )?;
     // 0.1.5 的 chip 左侧有一个小圆点（强调色）。文字不再固定从 x+18 左对齐：
     // 「音乐」这类 2 字标签会右边空一大截（用户 2026-12-10：字没有居中）。
@@ -546,7 +610,7 @@ fn chip(
         y + (h - theme::LH_BODY) * 0.5,
         tw + 1.0,
         theme::LH_BODY,
-        if on {
+        if on && enabled {
             theme::accent_ink(accent)
         } else if enabled {
             MUTED
@@ -566,11 +630,26 @@ pub fn paint_body(
     hits: &mut HitTable,
     anim: Anim,
 ) -> Result<()> {
+    let out = paint_pages(g, te, st, data, hits, anim);
+    if out.is_ok() && st.app_dialog.open {
+        // 模态最上层：在任何页面（含 rail/标题栏）之上画；高 z 遮罩吸收底页命中。
+        crate::app_dialog::paint_overlay(g, te, st, hits)?;
+    }
+    out
+}
+
+fn paint_pages(
+    g: &Gfx,
+    te: &TextEngine,
+    st: &MainState,
+    data: &PreviewData,
+    hits: &mut HitTable,
+    anim: Anim,
+) -> Result<()> {
     crate::anim::begin_frame();
     let w = g.w;
     let h = g.h;
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
-    let ink = theme::accent_ink(accent);
 
     // 背景 + rail
     fill(g, 0.0, 0.0, w, h, 0.0, BG)?;
@@ -700,59 +779,69 @@ pub fn paint_body(
     let page_p = anim.page.clamp(0.0, 1.0);
     let page_dy = 6.0 * (1.0 - page_p);
     if st.page == Page::Dock {
-        let viewport = r(64.0, 30.0, w - 64.0, h - 30.0);
-        let sdisp = crate::anim::tween(crate::anim::SCROLL_NS, st.dock_scroll, 0.18);
-        // 预览舞台的透明洞必须在滚动图层 / 淡入图层**外面**挖：图层里的 COPY 只清图层，
-        // pop 后图层按 source-over 合成，页面底色又会把洞盖回去（Dock 预览背景
-        // 之前一直是一块死白底，就是这个原因）。洞的位置跟舞台一起滚。
+        let m = crate::dock::metrics(&l, st.dock_scroll);
+        let spec = m.spec;
+        let viewport = spec.viewport;
+        let sdisp = m.display_offset;
+        let dy = spec.display_dy(sdisp, page_dy);
+        // 预览舞台的透明洞必须在滚动图层 / 淡入图层外面挖，并严格夹在正文视口内，
+        // 绝不压进固定页头。
         let stage = crate::dock::preview_stage(&l);
-        let sy = stage.1 - sdisp + page_dy;
+        let sy = stage.1 + dy;
+        g.push_clip_rect(d(viewport.x, viewport.y, viewport.w, viewport.h));
         g.punch_round(d(stage.0, sy, stage.2, stage.3), 12.0)?;
-        // 舞台滚到视口上沿以上时，洞会越过视口；把视口上方补回页面底色。
-        // 舞台本身在图层里已被视口裁掉，补这一块不会盖到它。
-        if sy < viewport.y {
-            fill(g, viewport.x, 0.0, viewport.w, viewport.y, 0.0, BG)?;
-        }
+        g.pop_clip_rect();
         return page_layer(g, page_p, 0.0, || {
             g.push_clip_round(d(viewport.x, viewport.y, viewport.w, viewport.h), 0.0)?;
-            g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, -sdisp + page_dy));
-            hits.set_offset(0.0, -sdisp);
+            g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, dy));
+            hits.set_offset(0.0, dy);
             hits.set_clip(Some(viewport));
-            let r = crate::dock::paint_content(g, te, st, data, &l, hits);
+            let body = crate::dock::paint_content(g, te, st, data, &l, hits, dy);
             hits.clear_offset();
             hits.set_clip(None);
             g.reset_transform();
             g.pop_clip_round();
-            // 0.1.6：底部「Dock 上的应用」占位行已删（P0-1）；E 段内容底 = dock::CONTENT_BOTTOM。
-            // 只有窗口真的装不下时才需要底部渐隐提示可滚。
-            if h < crate::dock::CONTENT_BOTTOM {
-                let fade = d(64.0, h - 44.0, w - 64.0, 44.0);
-                let (fg, stops) = linear_two(180.0, fade, rgba(BG, 0.0), rgba(BG, 0.94));
+            body?;
+            // 渐隐只表示「下面还有」：强度由剩余未滚距离算，到 max 精确为 0；
+            // 内容装得下时也不画。只铺在正文视口内，不影响固定页头/末行开关。
+            let strength = spec.fade_strength(sdisp);
+            if strength > 0.001 {
+                let band = 44.0_f32.min(viewport.h);
+                let fade = d(viewport.x, viewport.y + viewport.h - band, viewport.w, band);
+                let (fg, stops) = linear_two(180.0, fade, rgba(BG, 0.0), rgba(BG, 0.94 * strength));
                 grad_fill_round(g, fade, 0.0, &fg, &stops)?;
             }
-            scrollbar(
-                g,
-                viewport,
-                crate::dock::CONTENT_BOTTOM,
-                sdisp,
-                anim.scroll_hot,
-                crate::anim::SCROLLBAR_NS,
-            )?;
-            r
+            scrollbar(g, spec, sdisp, anim.scroll_hot, crate::anim::SCROLLBAR_NS)?;
+            // 固定页头：只跟切页的 6px 入场位移，不跟正文滚动。
+            let header_shifted = page_dy.abs() > 0.01;
+            if header_shifted {
+                g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, page_dy));
+                hits.set_offset(0.0, page_dy);
+            }
+            let header = crate::dock::paint_header(g, te, st, &l, hits);
+            if header_shifted {
+                hits.clear_offset();
+                g.reset_transform();
+            }
+            header
         });
     }
     if st.page == Page::Appearance {
         return page_layer(g, page_p, page_dy, || {
-            crate::appearance::paint_content(g, te, st, data, &l, hits)
+            hits.set_offset(0.0, page_dy);
+            let out = crate::appearance::paint_content(g, te, st, data, &l, hits);
+            hits.clear_offset();
+            out
         });
     }
     if st.page == Page::Settings {
         return page_layer(g, page_p, 0.0, || {
             let viewport = r(64.0, 90.0, w - 64.0, h - 90.0);
             let sdisp = crate::anim::tween(crate::anim::SCROLL_NS + 1, st.settings_scroll, 0.18);
+            let dy = -sdisp + page_dy;
             g.push_clip_round(d(viewport.x, viewport.y, viewport.w, viewport.h), 0.0)?;
-            g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, -sdisp + page_dy));
-            hits.set_offset(0.0, -sdisp);
+            g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, dy));
+            hits.set_offset(0.0, dy);
             hits.set_clip(Some(viewport));
             let r = crate::settings::paint_content(g, te, st, data, &l, hits);
             hits.clear_offset();
@@ -766,19 +855,14 @@ pub fn paint_body(
             if page_dy.abs() > 0.01 {
                 g.reset_transform();
             }
-            scrollbar(
-                g,
-                viewport,
-                808.0,
-                sdisp,
-                anim.scroll_hot,
-                crate::anim::SCROLLBAR_NS + 1,
-            )?;
+            let spec = crate::scroll::ScrollSpec::new(viewport, 90.0, 808.0);
+            scrollbar(g, spec, sdisp, anim.scroll_hot, crate::anim::SCROLLBAR_NS + 1)?;
             r
         });
     }
     // 到这里只剩桌面页：Dock / 外观 / 设置 都在上面早返回了（四页表保证没有第五页）。
-    page_layer(g, page_p, page_dy, || {
+    hits.set_offset(0.0, page_dy);
+    let page_ret = page_layer(g, page_p, page_dy, || {
     // 标题 / 副标题
     text(
         g,
@@ -795,7 +879,7 @@ pub fn paint_body(
     )?;
     let current = data
         .selected_card()
-        .map(|c| c.title.clone())
+        .map(|c| c.view.title.clone())
         .unwrap_or_else(|| "暂无卡片".into());
     text(
         g,
@@ -810,8 +894,6 @@ pub fn paint_body(
         theme::LH_HINT,
         theme::MUTED,
     )?;
-
-    // （右上角不再放「添加卡片」按钮：启动入口统一走右侧灰胶囊，点它开添加面板。）
 
     // deck stage：**透明洞 + 窗口 WUC 背板** —— 舞台里看到的是当前桌面（实时合成），
     // 不再铺静态壁纸切片。背板模糊 σ 由外壳按外观页 `glass_blur` 同步到合成器；
@@ -848,7 +930,7 @@ pub fn paint_body(
     let (scx, scy, scw, sch, sscale) = match selected.as_ref() {
         Some(card) => {
             let (cx, _, cw, ch, scale) =
-                preview::fit(card, deck.0 + 20.0, deck.1 + 20.0, deck.2 - 40.0, deck.3 - 40.0, 1.4);
+                preview::fit(&card.view, deck.0 + 20.0, deck.1 + 20.0, deck.2 - 40.0, deck.3 - 40.0, 1.4);
             let cy = deck_slide_center(deck_center, deck_pos, data.selected) - ch * 0.5;
             (cx, cy, cw, ch, scale)
         }
@@ -856,13 +938,13 @@ pub fn paint_body(
     };
     // 本帧要画的卡：只取 |i − pos| < 2.05（最多上下各两张），远的没必要付绘制钱。
     let mut slides: Vec<(usize, f32, f32, f32, f32, f32)> = Vec::with_capacity(3);
-    for (i, card) in data.cards.iter().enumerate() {
+    for (i, entry) in data.desk_cards().iter().enumerate() {
         let dist = i as f32 - deck_pos;
         if dist.abs() >= 2.05 {
             continue;
         }
         let (cx, _, cw, ch, scale) =
-            preview::fit(card, deck.0 + 20.0, deck.1 + 20.0, deck.2 - 40.0, deck.3 - 40.0, 1.4);
+            preview::fit(&entry.view, deck.0 + 20.0, deck.1 + 20.0, deck.2 - 40.0, deck.3 - 40.0, 1.4);
         let cy = deck_slide_center(deck_center, deck_pos, i) - ch * 0.5;
         if cy > deck.1 + deck.3 || cy + ch < deck.1 {
             continue;
@@ -918,7 +1000,7 @@ pub fn paint_body(
         )?;
     }
     for (i, cx, cy, cw, ch, scale) in slides.iter().copied() {
-        let card = &data.cards[i];
+        let card = &data.desk_cards()[i].view;
         let alpha = deck_slide_alpha(deck_pos, i);
         let dim = alpha < 0.999;
         if dim {
@@ -1022,7 +1104,7 @@ pub fn paint_body(
         rgba((255, 255, 255), 0.10),
         1.0,
     )?;
-    if selected.is_some() {
+    if selected.as_ref().is_some_and(|c| c.enabled()) {
         hits.push(Hit {
             id: ID_CARD,
             rect: r(scx, scy, scw, sch),
@@ -1036,7 +1118,7 @@ pub fn paint_body(
             te,
             &format!(
                 "实际大小 {} × {} · 这里放大 {:.1} 倍",
-                card.size[0] as i32, card.size[1] as i32, sscale
+                card.view.size[0] as i32, card.view.size[1] as i32, sscale
             ),
             theme::FS_HINT,
             theme::LH_HINT,
@@ -1059,7 +1141,7 @@ pub fn paint_body(
     text(
         g,
         te,
-        "全部卡片都在这儿 · 亮的选中编辑，灰的点开添加",
+        "点选卡片进行设置 · 亮色为正在桌面显示",
         theme::FS_HINT,
         theme::LH_HINT,
         400,
@@ -1159,7 +1241,8 @@ pub fn paint_body(
         24.0,
         MUTED2,
     )?;
-    switch(g, st, ID_SHOW, switch_x, 220.3, st.show_on_desk, accent)?;
+    // 唯一卡片显隐开关：模板/禁用记录/启用记录都永远有明确对象，点它只投绝对目标意图。
+    switch_ex(g, st, ID_SHOW, switch_x, 220.3, st.show_on_desk, accent, false)?;
     hits.push(Hit {
         id: ID_SHOW,
         rect: r(switch_x, 220.3, 38.0, 23.0),
@@ -1192,16 +1275,20 @@ pub fn paint_body(
         24.0,
         MUTED2,
     )?;
-    switch(g, st, ID_PIN, switch_x, 275.0, st.pin, accent)?;
-    hits.push(Hit {
-        id: ID_PIN,
-        rect: r(switch_x, 275.0, 38.0, 23.0),
-        clip: None,
-        z: 91,
-    });
+    let template = st.selected_is_template;
+    let on_desk = selected.as_ref().is_some_and(|c| c.enabled());
+    // 固定位置：仅模板禁用；已有禁用记录仍可改自己的字段。
+    switch_ex(g, st, ID_PIN, switch_x, 275.0, st.pin, accent, template)?;
+    if !template {
+        hits.push(Hit {
+            id: ID_PIN,
+            rect: r(switch_x, 275.0, 38.0, 23.0),
+            clip: None,
+            z: 91,
+        });
+    }
 
-    // 刷新间隔（分段控件）
-    fill(g, rx + rw - 169.0, 329.0, 152.0, 32.0, 7.0, (242, 243, 245))?;
+    // 刷新间隔（共享 segmented，与设置页/外观页同一组件）
     text(
         g,
         te,
@@ -1218,7 +1305,7 @@ pub fn paint_body(
     text(
         g,
         te,
-        "每秒读一次本机传感器",
+        if template { "显示到桌面后可调整" } else { "每秒读一次本机传感器" },
         theme::FS_HINT,
         theme::LH_HINT,
         400,
@@ -1228,34 +1315,16 @@ pub fn paint_body(
         24.0,
         MUTED2,
     )?;
-    let rates = ["1 秒", "2 秒", "5 秒"];
     let rate_x = rx + rw - 169.0;
-    for (i, s) in rates.iter().enumerate() {
-        let x = rate_x + 2.1 + i as f32 * 49.3;
-        let on = st.rate_secs == RATE_SECS[i];
-        if on {
-            fill(g, x, 331.1, 49.3, 28.0, 6.0, PANEL)?;
-            stroke(g, x, 331.1, 49.3, 28.0, 6.0, LINE, 1.0)?;
-        }
-        text(
-            g,
-            te,
-            s,
-            theme::FS_BODY,
-            theme::LH_BODY,
-            400,
-            x + 10.0,
-            335.0,
-            30.0,
-            theme::LH_BODY,
-            if on { ink } else { MUTED },
-        )?;
-        hits.push(Hit {
-            id: ID_RATE0 + i as u32,
-            rect: r(x, 331.1, 49.3, 28.0),
-            clip: None,
-            z: 92,
-        });
+    let rate_items = [
+        SegItem { id: ID_RATE0, label: "1 秒", on: st.rate_secs == RATE_SECS[0], w: 49.3 },
+        SegItem { id: ID_RATE0 + 1, label: "2 秒", on: st.rate_secs == RATE_SECS[1], w: 49.3 },
+        SegItem { id: ID_RATE0 + 2, label: "5 秒", on: st.rate_secs == RATE_SECS[2], w: 49.3 },
+    ];
+    if template {
+        segmented_disabled(g, te, st, accent, MUTED2, ID_RATE0, rate_x, 331.1, 28.0, &rate_items)?;
+    } else {
+        segmented(g, te, st, accent, MUTED2, ID_RATE0, rate_x, 331.1, 28.0, &rate_items, hits)?;
     }
     // 尺寸
     text(
@@ -1274,21 +1343,22 @@ pub fn paint_body(
         24.0,
         MUTED2,
     )?;
-    text(
+    text_aligned(
         g,
         te,
         &selected
             .as_ref()
-            .map(|c| format!("{} × {}", c.size[0] as i32, c.size[1] as i32))
+            .map(|c| format!("{} × {}", c.view.size[0] as i32, c.view.size[1] as i32))
             .unwrap_or_else(|| "—".into()),
         theme::FS_LABEL,
         theme::LH_LABEL,
         400,
-        rx + rw - 77.0,
+        1,
+        rx + rw - 16.0 - 100.0,
         385.6,
-        60.0,
+        100.0,
         theme::LH_LABEL,
-        theme::MUTED,
+        if template { MUTED2 } else { theme::MUTED },
     )?;
 
     // 面板 3：位置（0.1.5 实测 440..649.5，行界 486.5；对比度/文案位置不动）
@@ -1314,11 +1384,16 @@ pub fn paint_body(
     let slider_x = rx + 155.0;
     let slider_w = rw - 172.0;
     let rows = [
-        ("X", 498.3, st.x.to_string(), 516.8, (st.x as f32 / 1920.0).clamp(0.0, 1.0)),
-        ("Y", 536.3, st.y.to_string(), 554.8, (st.y as f32 / 1080.0).clamp(0.0, 1.0)),
-        ("间距", 574.3, st.gap.to_string(), 592.8, (st.gap as f32 / 40.0).clamp(0.0, 1.0)),
+        ("X", EditTarget::DeskX, 498.3, 516.8, (st.x as f32 / 1920.0).clamp(0.0, 1.0)),
+        ("Y", EditTarget::DeskY, 536.3, 554.8, (st.y as f32 / 1080.0).clamp(0.0, 1.0)),
+        ("间距", EditTarget::DeskGap, 574.3, 592.8, (st.gap as f32 / 40.0).clamp(0.0, 1.0)),
     ];
-    for (i, (lab, y, val, ry, frac)) in rows.iter().enumerate() {
+    for (i, (lab, target, y, ry, frac)) in rows.iter().enumerate() {
+        let val = match target {
+            EditTarget::DeskX => st.x.to_string(),
+            EditTarget::DeskY => st.y.to_string(),
+            _ => st.gap.to_string(),
+        };
         text(
             g,
             te,
@@ -1330,64 +1405,75 @@ pub fn paint_body(
             *y + 5.0,
             40.0,
             24.0,
-            MUTED,
+            if template { MUTED2 } else { MUTED },
         )?;
         fill(g, rx + 62.0, *y, 82.0, 30.0, 7.0, (246, 247, 249))?;
         stroke(g, rx + 62.0, *y, 82.0, 30.0, 7.0, LINE, 1.0)?;
-        text(
-            g,
-            te,
-            val,
-            theme::FS_BODY,
-            theme::LH_BODY,
-            400,
-            rx + 72.0,
-            *y + 5.0,
-            62.0,
-            24.0,
-            FG,
-        )?;
+        if !crate::edit::is_editing(st, *target) {
+            let boxr = crate::edit::desk_number_rect(&Layout::new(l.w, l.h), *target)
+                .unwrap_or_else(|| r(rx + 62.0, *y, 82.0, 30.0));
+            let style = crate::edit::EditStyle::numeric();
+            let shown = if template { "—".to_string() } else { val };
+            text_aligned(
+                g,
+                te,
+                &shown,
+                style.font_size_dip,
+                style.line_height_dip,
+                400,
+                1,
+                boxr.x + style.pad_x_dip,
+                boxr.y + (boxr.h - style.line_height_dip) * 0.5,
+                boxr.w - style.pad_x_dip * 2.0,
+                style.line_height_dip,
+                if template { MUTED2 } else { FG },
+            )?;
+        }
         // 滑轨 + 白 thumb（S0 仍沿用 0.1.5 的视觉比例；拖动逻辑在 S1 接）
         let fill_w = slider_w * frac;
         let thumb_x = slider_x + fill_w - 7.5;
         fill(g, slider_x, *ry, slider_w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
-        fill(g, slider_x, *ry, fill_w.max(4.0), SLIDER_TRACK_H, 2.0, accent)?;
-        fill(
-            g,
-            thumb_x,
-            slider_thumb_top(*ry, 15.0),
-            15.0,
-            15.0,
-            7.5,
-            PANEL,
-        )?;
-        stroke(
-            g,
-            thumb_x,
-            slider_thumb_top(*ry, 15.0),
-            15.0,
-            15.0,
-            7.5,
-            (201, 207, 216),
-            1.0,
-        )?;
+        if !template {
+            fill(g, slider_x, *ry, fill_w.max(4.0), SLIDER_TRACK_H, 2.0, accent)?;
+            fill(
+                g,
+                thumb_x,
+                slider_thumb_top(*ry, 15.0),
+                15.0,
+                15.0,
+                7.5,
+                PANEL,
+            )?;
+            stroke(
+                g,
+                thumb_x,
+                slider_thumb_top(*ry, 15.0),
+                15.0,
+                15.0,
+                7.5,
+                (201, 207, 216),
+                1.0,
+            )?;
+        }
         let id = [ID_X, ID_Y, ID_GAP][i];
-        hits.push(Hit {
-            id,
-            rect: r(rx + 62.0, *y, rw - 79.0, 30.0),
-            clip: None,
-            z: 93,
-        });
+        if !template {
+            hits.push(Hit {
+                id,
+                rect: r(rx + 62.0, *y, rw - 79.0, 30.0),
+                clip: None,
+                z: 93,
+            });
+        }
     }
     // ◇ + 在桌面上高亮（hover/按下时整条提到 accent 墨色）
-    let locate_h = crate::anim::hover(ID_LOCATE, st.hover == Some(ID_LOCATE));
+    let locate_h = if on_desk { crate::anim::hover(ID_LOCATE, st.hover == Some(ID_LOCATE)) } else { 0.0 };
     icons::draw(
         g,
         Icon::Diamond,
         rx + rw - 112.0,
         616.0,
         14.0,
-        mix(theme::accent_line(accent), accent, locate_h),
+        if on_desk { mix(theme::accent_line(accent), accent, locate_h) } else { (178, 185, 196) },
         1.4,
     )?;
     text(
@@ -1401,23 +1487,21 @@ pub fn paint_body(
         614.3,
         90.0,
         theme::LH_HINT,
-        mix(theme::MUTED, theme::accent_ink(accent), locate_h),
+        if on_desk { mix(theme::MUTED, theme::accent_ink(accent), locate_h) } else { (178, 185, 196) },
     )?;
-    hits.push(Hit {
-        id: ID_LOCATE,
-        rect: r(rx + rw - 114.0, 614.3, 97.0, 21.0),
-        clip: None,
-        z: 93,
-    });
-
-    // 「添加卡片」模态面板画最上面：遮罩与全窗拦截命中在面板模块里发（z 高于本页一切），
-    // 面板打开时底页的开关/滑条/芯片都点不到（外壳侧同时拦滚轮与 Esc）。
-    if st.add_open {
-        crate::add_panel::paint_panel(g, te, st, data, hits)?;
+    if on_desk {
+        hits.push(Hit {
+            id: ID_LOCATE,
+            rect: r(rx + rw - 114.0, 614.3, 97.0, 21.0),
+            clip: None,
+            z: 93,
+        });
     }
 
     Ok(())
-    })
+    });
+    hits.clear_offset();
+    page_ret
 }
 
 

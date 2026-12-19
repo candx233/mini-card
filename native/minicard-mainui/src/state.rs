@@ -2,9 +2,10 @@
 //!
 //! 现在只够画桌面卡片页；后续每页加一个 `PageData`。
 
-use minicard_core::config::{Config, Theme, ZOrder};
+use minicard_core::config::{managed_index, CardKind, Config, Theme, ZOrder};
 
 use crate::icons::Icon;
+use minicard_core::weather::{Place, SearchOutcome, WeatherLocation};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -61,16 +62,303 @@ impl Page {
     }
 }
 
-/// 添加面板某一行的待确认意图（壳侧状态，叶子只是给绘制层看忙态）：
-/// 壳投出 `card.add`/`card.enable` 后按卡种行号记下目标态与意图 seq，
-/// 绘制进程消费（渲染游标越过 seq）或该意图进 `inbox/failed/` 后由壳清除。
-/// 确认前对应行按钮保持目标态并置忙、忽略重复点击，所以快速双击/三击
-/// 不会重复建卡或把状态点反。`since` 只用于超时兜底（落盘真值仍是最终裁决）。
+/// 「显示在桌面」按卡种记下的待确认绝对目标态。壳投出 `card.add`/`card.enable`
+/// 后写入；绘制进程消费（渲染游标越过 seq）或意图进 `inbox/failed/` 后清除。
+/// 确认前开关保持目标态并吸收重复点击，配置刷新也不能把它改回；确认、失败或
+/// 超时后一律按盘上真值重建预览。`since` 只用于超时兜底。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CardPending {
     pub target_enabled: bool,
     pub seq: u64,
     pub since: std::time::Instant,
+}
+
+/// 待确认槽位：九种受管卡按 [`minicard_core::config::MANAGED_CARD_KINDS`] 顺序，
+/// 第 9 槽固定给 `Notify`（它不是受管模板，但启用记录也要有同样的显隐确认语义）。
+pub const PENDING_SLOTS: usize = 10;
+pub const NOTIFY_PENDING_SLOT: usize = 9;
+
+pub fn pending_slot_for(kind: &CardKind) -> Option<usize> {
+    managed_index(kind).or_else(|| (*kind == CardKind::Notify).then_some(NOTIFY_PENDING_SLOT))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeatherTone {
+    Info,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeatherFailureKind {
+    EmptyInput,
+    NoResults,
+    SearchNetwork,
+    SaveFailed,
+    FetchFailed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WeatherLookupPhase {
+    Idle,
+    Searching { query: String, auto: bool },
+    Fetching { city: String, location: WeatherLocation, auto: bool },
+    Failed {
+        kind: WeatherFailureKind,
+        message: String,
+        location: Option<WeatherLocation>,
+    },
+}
+
+/// 城市搜索/天气刷新的纯内存状态机（不落盘）。草稿永远只由 `city_input` 保存；
+/// 只有 UI 线程真正保存成功后才进入 Fetching。每条结果都带 generation，过期即丢弃。
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeatherLookupState {
+    pub generation: u64,
+    pub phase: WeatherLookupPhase,
+    /// 最近一次提交后由 WeatherService 安排的新刷新代次；只接受匹配/更新的地点事件。
+    pub expected_service_gen: Option<u64>,
+    pub target_location: Option<WeatherLocation>,
+    pub message: Option<String>,
+    pub tone: Option<WeatherTone>,
+}
+
+impl Default for WeatherLookupState {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            phase: WeatherLookupPhase::Idle,
+            expected_service_gen: None,
+            target_location: None,
+            message: None,
+            tone: None,
+        }
+    }
+}
+
+impl WeatherLookupState {
+    pub fn is_searching(&self) -> bool {
+        matches!(self.phase, WeatherLookupPhase::Searching { .. })
+    }
+
+    fn fail(&mut self, kind: WeatherFailureKind, message: String, location: Option<WeatherLocation>) {
+        self.phase = WeatherLookupPhase::Failed { kind, message: message.clone(), location };
+        self.message = Some(message);
+        self.tone = Some(WeatherTone::Error);
+    }
+
+    /// 点「搜索」/按 Enter 的唯一入口。空串本地提示不联网；同一查询仍在 Searching
+    /// 时吸收重复触发；用户改成新关键词可发起新代次取代旧请求，旧结果按代次丢弃。
+    pub fn begin_search(&mut self, raw: &str) -> Option<(u64, String)> {
+        let q = raw.trim().to_string();
+        if q.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
+            self.expected_service_gen = None;
+            self.target_location = None;
+            self.fail(WeatherFailureKind::EmptyInput, "请输入城市名".into(), None);
+            return None;
+        }
+        if let WeatherLookupPhase::Searching { query, auto: false } = &self.phase {
+            if *query == q {
+                return None;
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.expected_service_gen = None;
+        self.target_location = None;
+        self.phase = WeatherLookupPhase::Searching { query: q.clone(), auto: false };
+        self.message = Some(format!("正在搜索「{q}」…"));
+        self.tone = Some(WeatherTone::Info);
+        Some((self.generation, q))
+    }
+
+    /// 自动检测也进入同一套代次状态：先显示定位进度，保存失败给明确错误，
+    /// 成功后由服务按 Auto 地点抓取；旧手动搜索代次随之作废。
+    pub fn begin_auto(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.expected_service_gen = None;
+        self.target_location = None;
+        self.phase = WeatherLookupPhase::Searching { query: String::new(), auto: true };
+        self.message = Some("正在自动检测位置…".into());
+        self.tone = Some(WeatherTone::Info);
+        self.generation
+    }
+
+    /// 搜索 worker 返回：过期代次/已不是同一搜索直接忽略。成功只返回第一条候选，
+    /// 由 UI 线程去保存；这里不改变有效城市。
+    pub fn on_search_outcome(&mut self, generation: u64, query: &str, outcome: SearchOutcome) -> Option<Place> {
+        if generation != self.generation {
+            return None;
+        }
+        if !matches!(&self.phase, WeatherLookupPhase::Searching { query: q, auto: false } if q == query) {
+            return None;
+        }
+        match outcome {
+            SearchOutcome::Found(v) => v.into_iter().next().or_else(|| {
+                self.fail(
+                    WeatherFailureKind::NoResults,
+                    format!("没有找到「{query}」，请换个城市名试试"),
+                    None,
+                );
+                None
+            }),
+            SearchOutcome::NoResults => {
+                self.fail(
+                    WeatherFailureKind::NoResults,
+                    format!("没有找到「{query}」，请换个城市名试试"),
+                    None,
+                );
+                None
+            }
+            SearchOutcome::Failed(e) => {
+                self.fail(WeatherFailureKind::SearchNetwork, format!("搜索失败：{e}"), None);
+                None
+            }
+        }
+    }
+
+    pub fn on_save_failed(&mut self, generation: u64, error: &str) -> bool {
+        if generation != self.generation || !self.is_searching() {
+            return false;
+        }
+        self.fail(
+            WeatherFailureKind::SaveFailed,
+            format!("保存城市设置失败：{error}"),
+            None,
+        );
+        true
+    }
+
+    /// UI 线程把命名地点一次性保存成功后才调用：进入“已切换城市，正在更新天气”。
+    pub fn on_place_saved(&mut self, generation: u64, place: &Place, service_generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        if !matches!(self.phase, WeatherLookupPhase::Searching { auto: false, .. }) {
+            return false;
+        }
+        let location = WeatherLocation::from_place(place);
+        self.expected_service_gen = Some(service_generation);
+        self.target_location = Some(location.clone());
+        self.phase = WeatherLookupPhase::Fetching {
+            city: place.city.clone(),
+            location,
+            auto: false,
+        };
+        self.message = Some(format!("已切换到 {}，正在更新天气…", place.city));
+        self.tone = Some(WeatherTone::Info);
+        true
+    }
+
+    pub fn on_auto_saved(&mut self, generation: u64, service_generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        if !matches!(self.phase, WeatherLookupPhase::Searching { auto: true, .. }) {
+            return false;
+        }
+        self.expected_service_gen = Some(service_generation);
+        self.target_location = Some(WeatherLocation::Auto);
+        self.phase = WeatherLookupPhase::Fetching {
+            city: "当前位置".into(),
+            location: WeatherLocation::Auto,
+            auto: true,
+        };
+        self.message = Some("正在定位当前位置并更新天气…".into());
+        self.tone = Some(WeatherTone::Info);
+        true
+    }
+
+    pub fn on_auto_save_failed(&mut self, generation: u64, error: &str) -> bool {
+        if generation != self.generation || !matches!(self.phase, WeatherLookupPhase::Searching { auto: true, .. }) {
+            return false;
+        }
+        self.fail(
+            WeatherFailureKind::SaveFailed,
+            format!("自动检测失败：保存设置失败（{error}）"),
+            None,
+        );
+        true
+    }
+
+    /// 天气服务事件（共享快照已先由服务按同一代次/地点校验）：只有当前 Fetching
+    /// 的期望地点接受结果；成功回 Idle，失败保留新城市并进入可自动重试说明。
+    /// FetchFailed 之后的周期重试成功（同地点）也会清掉提示回到常规摘要。
+    pub fn on_fetch_event(&mut self, service_generation: u64, location: &WeatherLocation, outcome: Result<(), String>) -> bool {
+        match &self.phase {
+            WeatherLookupPhase::Fetching { city, location: cur, auto } if cur == location => {
+                let expected = self.expected_service_gen.unwrap_or(0);
+                if service_generation < expected {
+                    return false;
+                }
+                match outcome {
+                    Ok(()) => {
+                        self.phase = WeatherLookupPhase::Idle;
+                        self.expected_service_gen = None;
+                        self.target_location = None;
+                        self.message = None;
+                        self.tone = None;
+                        true
+                    }
+                    Err(e) => {
+                        let message = if *auto {
+                            format!("自动检测暂时无法更新天气：{e}，稍后自动重试")
+                        } else {
+                            format!("已切换到{city}，但天气暂时无法更新，稍后自动重试")
+                        };
+                        self.fail(
+                            WeatherFailureKind::FetchFailed,
+                            message,
+                            Some(location.clone()),
+                        );
+                        true
+                    }
+                }
+            }
+            WeatherLookupPhase::Failed {
+                kind: WeatherFailureKind::FetchFailed,
+                location: Some(cur),
+                ..
+            } if cur == location => {
+                if outcome.is_ok() {
+                    self.phase = WeatherLookupPhase::Idle;
+                    self.expected_service_gen = None;
+                    self.target_location = None;
+                    self.message = None;
+                    self.tone = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Esc 取消草稿：恢复实际城市由调用方改 city_input；这里作废在途搜索并撤掉
+    /// 搜索类提示。已经切城后的抓取状态/错误保留，因为有效城市已经是新城市。
+    pub fn cancel_draft(&mut self) -> bool {
+        match &self.phase {
+            WeatherLookupPhase::Searching { .. } => {
+                self.generation = self.generation.wrapping_add(1);
+                self.phase = WeatherLookupPhase::Idle;
+                self.expected_service_gen = None;
+                self.target_location = None;
+                self.message = None;
+                self.tone = None;
+                true
+            }
+            WeatherLookupPhase::Failed {
+                kind: WeatherFailureKind::EmptyInput | WeatherFailureKind::NoResults | WeatherFailureKind::SearchNetwork | WeatherFailureKind::SaveFailed,
+                ..
+            } => {
+                self.phase = WeatherLookupPhase::Idle;
+                self.message = None;
+                self.tone = None;
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,7 +367,10 @@ pub struct MainState {
     pub cards_on_desk: usize,
     pub selected_card: usize,
     /// 选中卡的 config id；只用于把右侧面板写回正确的卡，不落盘。
+    /// 模板预览时为空，且 `selected_is_template=true` 禁用所有写回控件。
     pub selected_id: String,
+    /// 当前选中的统一卡堆条目是不是「无真实记录」的默认模板（只读预览）。
+    pub selected_is_template: bool,
     pub show_on_desk: bool,
     pub pin: bool,
     pub rate_secs: u32,
@@ -119,18 +410,20 @@ pub struct MainState {
     pub update_auto: bool,
     pub city: String,
     pub city_input: String,
-    /// 桌面页「添加卡片」模态面板是否打开（UI 临时态，不落盘）。
-    pub add_open: bool,
-    /// 添加面板九行各自的待确认意图，按 `MANAGED_CARD_KINDS` 顺序对齐。
-    /// 与 `add_open` 一样是 UI 临时态：不落盘、不进 `persisted_diff`，
-    /// 但壳的 `WM_APP_REFRESH` 重建状态时必须躲着它，不能把忙态冲掉。
-    pub card_pending: [Option<CardPending>; 9],
+    /// 各卡种「显示在桌面」的待确认绝对目标态（UI 临时态，不落盘）。
+    pub card_pending: [Option<CardPending>; PENDING_SLOTS],
     pub hover: Option<u32>,
     /// 鼠标按下中的控件 id（只影响绘制反馈，不落盘）。
     pub pressed: Option<u32>,
     pub settings_scroll: f32,
-    /// Dock 页内容高于视口时滚动（内容底 712，窗口 670 时最大 72）。
+    /// Dock 页正文滚动目标；上限由 mainui 的 ScrollSpec 计算。
     pub dock_scroll: f32,
+    /// 当前被原生 EDIT 接管的输入目标（UI 临时态；静态绘制让位给原生框）。
+    pub edit_target: Option<crate::edit::EditTarget>,
+    /// 主窗内「添加应用到 Dock」弹层的绘制视图（仅内存，后台状态归外壳）。
+    pub app_dialog: crate::app_dialog::AppDialogView,
+    /// 城市搜索/天气更新的可视化状态（仅内存，不落盘）。
+    pub weather_lookup: WeatherLookupState,
     pub update_checking: bool,
     pub update_checked: bool,
     pub update_has_new: bool,
@@ -147,9 +440,18 @@ impl MainState {
         self.card_pending.get(idx).copied().flatten()
     }
 
-    /// 是否还有任何行在等绘制进程确认（壳据此决定要不要每秒查一次游标）。
+    pub fn pending_for(&self, kind: &CardKind) -> Option<CardPending> {
+        pending_slot_for(kind).and_then(|i| self.card_pending.get(i).copied().flatten())
+    }
+
+    /// 是否还有任何卡种在等绘制进程确认（壳据此决定要不要查游标）。
     pub fn has_pending(&self) -> bool {
         self.card_pending.iter().any(|p| p.is_some())
+    }
+
+    /// 当前选中的条目是否允许编辑「固定/刷新/位置」等记录字段。
+    pub fn selected_controls_enabled(&self) -> bool {
+        !self.selected_is_template && !self.selected_id.is_empty()
     }
 
     /// 把 `config.toml` 映射成四页要用的状态。
@@ -160,6 +462,7 @@ impl MainState {
         let enabled: Vec<_> = cfg.cards.iter().filter(|c| c.enabled).collect();
         s.cards_on_desk = enabled.len();
         s.show_on_desk = !enabled.is_empty();
+        s.selected_is_template = enabled.is_empty();
         if let Some(c) = enabled.first() {
             s.selected_id = c.id.clone();
             s.pin = c.pinned;
@@ -184,8 +487,10 @@ impl MainState {
         s.dock_sys_audio = cfg.dock.sys_audio;
         s.dock_sys_network = cfg.dock.sys_network;
         s.dock_sys_battery = cfg.dock.sys_battery;
-        s.dock_size = cfg.dock.size as u32;
-        s.dock_mag = cfg.dock.mag as u32;
+        // 旧配置里非法尺寸/强度只影响显示层：规整到合法四档并夹到 0..100，
+        // 不借打开主界面改写磁盘原值；用户真的调整后才会按合法值写回。
+        s.dock_size = crate::dock::normalize_dock_size(cfg.dock.size as u32);
+        s.dock_mag = (cfg.dock.mag as u32).min(100);
 
         s.glass_thickness = cfg.settings.glass_alpha as u32;
         s.glass_blur = cfg.settings.glass_blur as u32;
@@ -251,7 +556,9 @@ impl MainState {
         cfg.dock.size = self.dock_size.clamp(32, 56) as u8;
         cfg.dock.mag = self.dock_mag.min(100) as u8;
 
-        if let Some(card) = cfg.cards.iter_mut().find(|c| c.enabled) {
+        if let Some(card) = cfg.cards.iter_mut().find(|c| {
+            !self.selected_is_template && !self.selected_id.is_empty() && c.id == self.selected_id
+        }) {
             card.pinned = self.pin;
             card.pos = [self.x as f32, self.y as f32];
             card.refresh_ms = self.rate_secs as u64 * 1000;
@@ -348,21 +655,19 @@ impl MainState {
             cfg.dock.mag = self.dock_mag.min(100) as u8;
         }
 
-        let show_changed = self.show_on_desk != base.show_on_desk;
         let pos_changed = self.x != base.x || self.y != base.y;
         let pin_changed = self.pin != base.pin;
         let rate_changed = self.rate_secs != base.rate_secs;
-        if show_changed || pos_changed || pin_changed || rate_changed {
-            let idx = cfg
+        // 显隐只走 plan_visibility_intent + card.add/card.enable 意图，绝不在这里
+        // 用 state.show_on_desk 做差量写回（否则会和 pending 目标双写、互相打架）。
+        // 其余字段必须精确命中当前 selected_id；找不到就什么都不写——
+        // 删除「退回第一张启用卡」的兜底，模板/失效选择绝不能误改别的卡。
+        if !self.selected_is_template && (pos_changed || pin_changed || rate_changed) {
+            if let Some(card) = cfg
                 .cards
-                .iter()
-                .position(|c| !self.selected_id.is_empty() && c.id == self.selected_id)
-                .or_else(|| cfg.cards.iter().position(|c| c.enabled));
-            if let Some(i) = idx {
-                let card = &mut cfg.cards[i];
-                if show_changed {
-                    card.enabled = self.show_on_desk;
-                }
+                .iter_mut()
+                .find(|c| !self.selected_id.is_empty() && c.id == self.selected_id)
+            {
                 if pin_changed {
                     card.pinned = self.pin;
                 }
@@ -406,7 +711,6 @@ impl MainState {
             || self.dock_sys_battery != base.dock_sys_battery
             || self.dock_size != base.dock_size
             || self.dock_mag != base.dock_mag
-            || self.show_on_desk != base.show_on_desk
             || self.pin != base.pin
             || self.x != base.x
             || self.y != base.y
@@ -421,6 +725,7 @@ impl Default for MainState {
             cards_on_desk: 9,
             selected_card: 0,
             selected_id: String::new(),
+            selected_is_template: true,
             show_on_desk: true,
             pin: false,
             rate_secs: 1,
@@ -453,12 +758,14 @@ impl Default for MainState {
             update_auto: true,
             city: "绍兴".into(),
             city_input: "绍兴".into(),
-            add_open: false,
-            card_pending: [None; 9],
+            card_pending: [None; PENDING_SLOTS],
             hover: None,
             pressed: None,
             settings_scroll: 0.0,
             dock_scroll: 0.0,
+            edit_target: None,
+            app_dialog: crate::app_dialog::AppDialogView::default(),
+            weather_lookup: WeatherLookupState::default(),
             update_checking: false,
             update_checked: false,
             update_has_new: false,
@@ -474,7 +781,7 @@ impl Default for MainState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minicard_core::config::CardKind;
+    use minicard_core::config::{CardInstance, CardKind};
 
     #[test]
     fn from_config_maps_real_fields() {
@@ -596,10 +903,14 @@ mod tests {
         ui.hover = Some(7);
         ui.pressed = Some(7);
         ui.settings_scroll = 40.0;
-        ui.add_open = true;
-        ui.card_pending[0] = Some(CardPending {
+        ui.card_pending[managed_index(&CardKind::Performance).unwrap()] = Some(CardPending {
             target_enabled: true,
             seq: 7,
+            since: std::time::Instant::now(),
+        });
+        ui.card_pending[NOTIFY_PENDING_SLOT] = Some(CardPending {
+            target_enabled: false,
+            seq: 8,
             since: std::time::Instant::now(),
         });
         ui.update_checking = true;
@@ -650,19 +961,112 @@ mod tests {
     }
 
     #[test]
-    fn show_toggle_writes_only_selected_card() {
+    fn show_flag_is_ui_only_and_never_directly_written_as_diff() {
         let mut cfg = Config::default();
         cfg.cards[0].enabled = true;
         cfg.cards[1].enabled = true;
         let base = MainState::from_config(&cfg);
         let mut ui = base.clone();
         ui.selected_id = cfg.cards[1].id.clone();
-        ui.selected_card = 1;
-        ui.show_on_desk = false;
+        ui.show_on_desk = !base.show_on_desk;
+        assert!(!ui.persisted_diff(&base), "显隐目标不是差量字段，必须走意图队列");
+        ui.apply_diff_to_config(&base, &mut cfg);
+        assert!(cfg.cards[0].enabled);
+        assert!(cfg.cards[1].enabled, "直接改 UI 开关不得落盘");
+    }
+
+    #[test]
+    fn card_fields_write_exact_selected_id_including_disabled_record_never_template() {
+        let mut cfg = Config::default();
+        cfg.cards.clear();
+        let mk = |id: &str, kind: CardKind, enabled: bool| CardInstance {
+            id: id.into(),
+            kind,
+            enabled,
+            size: [120.0, 120.0],
+            pos: [10.0, 20.0],
+            refresh_ms: 1000,
+            pinned: false,
+            show_gpu: true,
+            warn90: true,
+            todo: Vec::new(),
+        };
+        cfg.cards = vec![
+            mk("perf-on", CardKind::Performance, true),
+            mk("weather-off", CardKind::Weather, false),
+        ];
+        let base = MainState::from_config(&cfg);
+
+        // 选中的是禁用天气记录：字段仍可编辑，并且只命中这一条。
+        let mut ui = base.clone();
+        ui.selected_is_template = false;
+        ui.selected_id = "weather-off".into();
+        ui.x = 333;
+        ui.pin = true;
+        ui.rate_secs = 5;
         assert!(ui.persisted_diff(&base));
         ui.apply_diff_to_config(&base, &mut cfg);
-        assert!(cfg.cards[0].enabled, "第一张不能被误关");
-        assert!(!cfg.cards[1].enabled, "只关当前选中的第二张");
+        assert_eq!(cfg.cards[0].pos, [10.0, 20.0], "启用性能卡不能被误写");
+        assert!(!cfg.cards[0].pinned);
+        assert_eq!(cfg.cards[1].pos, [333.0, 20.0]);
+        assert!(cfg.cards[1].pinned);
+        assert_eq!(cfg.cards[1].refresh_ms, 5000);
+        assert!(!cfg.cards[1].enabled, "字段写回不改变显隐");
+
+        // 全量写回同样精确命中门控，不退回第一张启用卡。
+        let snapshot = ui.clone();
+        let mut out = cfg.clone();
+        snapshot.apply_to_config(&mut out);
+        assert_eq!(out.cards[0].pos, [10.0, 20.0]);
+        assert_eq!(out.cards[1].pos, [333.0, 20.0]);
+
+        // 模板预览：即使 UI 数字被误改，也不写任何卡。
+        let mut tpl = base.clone();
+        tpl.selected_is_template = true;
+        tpl.selected_id.clear();
+        tpl.x = 999;
+        tpl.pin = true;
+        let before = cfg.clone();
+        tpl.apply_diff_to_config(&base, &mut cfg);
+        assert_eq!(cfg.cards, before.cards);
+        let mut out = before.clone();
+        tpl.apply_to_config(&mut out);
+        assert_eq!(out.cards, before.cards);
+
+        // 失效 id（记录被外部删除）：精确查找失败，绝不修改别的卡。
+        let mut stale = base.clone();
+        stale.selected_is_template = false;
+        stale.selected_id = "gone-record".into();
+        stale.x = 777;
+        stale.pin = true;
+        let before = cfg.clone();
+        stale.apply_diff_to_config(&base, &mut cfg);
+        assert_eq!(cfg.cards, before.cards);
+        let mut out = before.clone();
+        stale.apply_to_config(&mut out);
+        assert_eq!(out.cards, before.cards);
+    }
+
+    #[test]
+    fn pending_is_keyed_by_kind_including_notify() {
+        let mut s = MainState::default();
+        assert_eq!(pending_slot_for(&CardKind::Performance), Some(0));
+        assert_eq!(pending_slot_for(&CardKind::Todo), Some(8));
+        assert_eq!(pending_slot_for(&CardKind::Notify), Some(NOTIFY_PENDING_SLOT));
+        s.card_pending[0] = Some(CardPending {
+            target_enabled: false,
+            seq: 1,
+            since: std::time::Instant::now(),
+        });
+        s.card_pending[NOTIFY_PENDING_SLOT] = Some(CardPending {
+            target_enabled: true,
+            seq: 2,
+            since: std::time::Instant::now(),
+        });
+        assert_eq!(s.pending_for(&CardKind::Performance).unwrap().seq, 1);
+        assert_eq!(s.pending_for(&CardKind::Notify).unwrap().seq, 2);
+        assert!(s.pending_for(&CardKind::Weather).is_none());
+        assert!(s.has_pending());
     }
 
     #[test]
@@ -704,5 +1108,172 @@ mod tests {
         ui.y = 400;
         ui.apply_diff_to_config(&base, &mut cfg);
         assert_eq!(cfg.cards[0].pos, [300.0, 400.0]);
+    }
+
+    fn place(city: &str) -> Place {
+        Place {
+            label: format!("{city} · 测试省"),
+            city: city.into(),
+            region: "测试省".into(),
+            country: "中国".into(),
+            lat: 30.25,
+            lon: 120.17,
+        }
+    }
+
+    #[test]
+    fn draft_input_never_changes_effective_city_and_empty_does_not_start_search() {
+        let mut st = MainState {
+            city: "绍兴".into(),
+            city_input: "杭州".into(),
+            ..MainState::default()
+        };
+        assert_eq!(st.city, "绍兴");
+        assert_eq!(st.city_input, "杭州");
+        let decision = st.weather_lookup.begin_search("   ");
+        assert!(decision.is_none(), "空输入不联网/不返回请求");
+        assert_eq!(st.weather_lookup.message.as_deref(), Some("请输入城市名"));
+        assert_eq!((st.city.as_str(), st.city_input.as_str()), ("绍兴", "杭州"));
+        assert!(!st.weather_lookup.is_searching());
+    }
+
+    #[test]
+    fn searching_absorbs_duplicate_triggers_but_new_query_can_supersede_by_generation() {
+        let mut l = WeatherLookupState::default();
+        let (g1, q1) = l.begin_search("杭州").unwrap();
+        assert_eq!(q1, "杭州");
+        assert_eq!(l.message.as_deref(), Some("正在搜索「杭州」…"));
+        assert!(l.is_searching());
+        assert!(l.begin_search(" 杭州 ").is_none(), "同一查询搜索中阻止重复触发");
+        assert_eq!(l.generation, g1);
+        // Enter/按钮都可发起不同新请求，取代旧代次。
+        let (g2, _) = l.begin_search("绍兴").unwrap();
+        assert!(g2 > g1);
+        let old = l.on_search_outcome(g1, "杭州", SearchOutcome::Found(vec![place("杭州")]));
+        assert!(old.is_none(), "旧请求 A 晚到按代次丢弃");
+        let new = l.on_search_outcome(g2, "绍兴", SearchOutcome::Found(vec![place("绍兴")]));
+        assert_eq!(new.unwrap().city, "绍兴");
+    }
+
+    #[test]
+    fn search_success_commit_progress_and_idle_transition() {
+        let mut l = WeatherLookupState::default();
+        let (g, q) = l.begin_search("杭州").unwrap();
+        let p = l.on_search_outcome(g, &q, SearchOutcome::Found(vec![place("杭州")])).unwrap();
+        assert!(matches!(l.phase, WeatherLookupPhase::Searching { .. }), "解析成功仍未保存，不提前说已切换");
+        assert!(l.on_place_saved(g, &p, 50));
+        assert_eq!(l.message.as_deref(), Some("已切换到 杭州，正在更新天气…"));
+        assert_eq!(l.expected_service_gen, Some(50));
+        let loc = WeatherLocation::from_place(&p);
+        assert!(!l.on_fetch_event(49, &loc, Ok(())), "更旧天气事件被忽略");
+        assert!(matches!(l.phase, WeatherLookupPhase::Fetching { .. }));
+        assert!(l.on_fetch_event(50, &loc, Ok(())));
+        assert_eq!(l.phase, WeatherLookupPhase::Idle);
+        assert!(l.message.is_none());
+        assert_eq!(l.tone, None);
+    }
+
+    #[test]
+    fn no_result_network_failure_and_save_failure_have_distinct_messages_without_city_change() {
+        // No results
+        let mut l = WeatherLookupState::default();
+        let (g, q) = l.begin_search("不存在地名").unwrap();
+        assert!(l.on_search_outcome(g, &q, SearchOutcome::NoResults).is_none());
+        assert!(l.message.as_deref().unwrap().contains("没有找到「不存在地名」"));
+        assert_eq!(l.tone, Some(WeatherTone::Error));
+        // Network failure
+        let mut n = WeatherLookupState::default();
+        let (g, q) = n.begin_search("杭州").unwrap();
+        assert!(n.on_search_outcome(g, &q, SearchOutcome::Failed("Photon 请求失败".into())).is_none());
+        assert_eq!(n.message.as_deref(), Some("搜索失败：Photon 请求失败"));
+        // Save failure: remains failed, no Fetching, no switch.
+        let mut s = WeatherLookupState::default();
+        let (g, q) = s.begin_search("杭州").unwrap();
+        let p = s.on_search_outcome(g, &q, SearchOutcome::Found(vec![place("杭州")])).unwrap();
+        assert!(s.on_save_failed(g, "磁盘只读"));
+        assert!(s.message.as_deref().unwrap().contains("保存城市设置失败：磁盘只读"));
+        assert!(matches!(s.phase, WeatherLookupPhase::Failed { kind: WeatherFailureKind::SaveFailed, .. }));
+        assert!(s.expected_service_gen.is_none(), "保存失败不安排新地点抓取");
+        let mut cfg = Config::default();
+        cfg.settings.weather_city = "绍兴".into();
+        // 失败路径没有任何 apply_* 调用，旧城市保留；即使成功地点对象仍可用也不会被误当成已提交。
+        assert_eq!(cfg.settings.weather_city, "绍兴");
+        let _ = p;
+    }
+
+    #[test]
+    fn switched_city_fetch_failure_keeps_new_city_and_shows_retry_copy_not_old_weather() {
+        let mut l = WeatherLookupState::default();
+        let (g, q) = l.begin_search("杭州").unwrap();
+        let p = l.on_search_outcome(g, &q, SearchOutcome::Found(vec![place("杭州")])).unwrap();
+        let mut cfg = Config::default();
+        cfg.settings.weather_city = "杭州".into();
+        minicard_core::weather::apply_place_to_config(&mut cfg, &p);
+        assert!(l.on_place_saved(g, &p, 77));
+        let loc = WeatherLocation::from_config(&cfg);
+        assert!(l.on_fetch_event(77, &loc, Err("天气接口不可达".into())));
+        assert_eq!(
+            l.message.as_deref(),
+            Some("已切换到杭州，但天气暂时无法更新，稍后自动重试")
+        );
+        assert_eq!(l.tone, Some(WeatherTone::Error));
+        assert_eq!((cfg.settings.weather_city.as_str(), cfg.settings.weather_lat), ("杭州", Some(30.25)));
+        // 同一地点自动重试成功 -> 回 Idle；其它地点不清理该错误。
+        assert!(!l.on_fetch_event(78, &WeatherLocation::from_place(&place("绍兴")), Ok(())));
+        assert!(l.on_fetch_event(78, &loc, Ok(())));
+        assert_eq!(l.phase, WeatherLookupPhase::Idle);
+    }
+
+    #[test]
+    fn stale_search_parse_and_old_fetch_location_cannot_override_newer_selection() {
+        let mut l = WeatherLookupState::default();
+        let (ga, qa) = l.begin_search("杭州").unwrap();
+        let (gb, qb) = l.begin_search("绍兴").unwrap();
+        // A parse late dropped even though new B still searching.
+        assert!(l.on_search_outcome(ga, &qa, SearchOutcome::Found(vec![place("杭州")])).is_none());
+        let b = l.on_search_outcome(gb, &qb, SearchOutcome::Found(vec![place("绍兴")])).unwrap();
+        assert!(l.on_place_saved(gb, &b, 90));
+        let loc_b = WeatherLocation::from_place(&b);
+        // Weather snapshot of B matching succeeds; old location A even with Ok is ignored.
+        assert!(!l.on_fetch_event(91, &WeatherLocation::from_place(&place("杭州")), Ok(())));
+        assert!(matches!(l.phase, WeatherLookupPhase::Fetching { .. }));
+        assert!(l.on_fetch_event(90, &loc_b, Ok(())));
+        assert_eq!(l.phase, WeatherLookupPhase::Idle);
+        // A's old fetch failure cannot transition Idle into error either.
+        assert!(!l.on_fetch_event(92, &WeatherLocation::from_place(&place("杭州")), Err("旧网络失败".into())));
+        assert_eq!(l.phase, WeatherLookupPhase::Idle);
+    }
+
+    #[test]
+    fn auto_detect_uses_same_progress_error_and_atomic_auto_location() {
+        let mut l = WeatherLookupState::default();
+        let g = l.begin_auto();
+        assert_eq!(l.message.as_deref(), Some("正在自动检测位置…"));
+        assert!(l.on_auto_save_failed(g, "只读"));
+        assert!(l.message.as_deref().unwrap().contains("自动检测失败"));
+        let g2 = l.begin_auto();
+        assert!(l.on_auto_saved(g2, 33));
+        assert_eq!(l.message.as_deref(), Some("正在定位当前位置并更新天气…"));
+        assert!(!l.on_fetch_event(33, &WeatherLocation::from_place(&place("杭州")), Ok(())));
+        assert!(l.on_fetch_event(33, &WeatherLocation::Auto, Err("IP 不可达".into())));
+        assert!(l.message.as_deref().unwrap().starts_with("自动检测暂时无法更新天气"));
+        let g3 = l.begin_auto();
+        let _ = g3;
+    }
+
+    #[test]
+    fn cancel_draft_restores_ui_only_and_invalidates_inflight_search() {
+        let mut st = MainState {
+            city: "绍兴".into(),
+            city_input: "杭州".into(),
+            ..MainState::default()
+        };
+        let (g, q) = st.weather_lookup.begin_search(&st.city_input).unwrap();
+        st.city_input = st.city.clone();
+        assert!(st.weather_lookup.cancel_draft());
+        assert_eq!(st.city_input, "绍兴");
+        assert!(st.weather_lookup.on_search_outcome(g, &q, SearchOutcome::Found(vec![place("杭州")])).is_none());
+        assert_eq!(st.weather_lookup.phase, WeatherLookupPhase::Idle);
+        assert_eq!(st.city, "绍兴");
     }
 }

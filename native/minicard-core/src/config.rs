@@ -84,9 +84,9 @@ impl CardKind {
     }
 }
 
-/// 桌面页「添加卡片」面板管理的固定九种卡（0.1.7 B2）：顺序即面板行序，**不含 `Notify`**
-/// （通知卡走 Dock 通知融合，不在面板单列）。面板、壳的幂等设态与测试都只认这一份白名单，
-/// 不再各维护一份九项表。Notify 的配置/绘制回归仍按十种卡单独算。
+/// 桌面页统一卡堆的固定九种受管卡：顺序即胶囊/卡堆顺序，**不含 `Notify`**
+/// （通知卡走 Dock 通知融合，仅在有启用记录时尾随）。模板派生、壳的显隐意图与测试
+/// 都只认这一份白名单；Notify 的配置/绘制回归仍按十种卡单独算。
 pub const MANAGED_CARD_KINDS: [CardKind; 9] = [
     CardKind::Performance,
     CardKind::Disks,
@@ -1052,14 +1052,14 @@ mod tests {
         assert!(!cfg.settings.notify_privacy_ack);
     }
 
-    /// 添加面板白名单（0.1.7 B2）：固定九种、顺序即行序、不含 Notify、无重复；
-    /// `managed_index` 与表一一对应，Notify 与表外卡种都拿不到行号。
+    /// 受管卡白名单：固定九种、顺序即统一卡堆顺序、不含 Notify、无重复；
+    /// `managed_index` 与表一一对应，Notify 与表外卡种都拿不到受管下标。
     #[test]
     fn managed_kinds_are_the_fixed_nine_without_notify() {
         assert_eq!(MANAGED_CARD_KINDS.len(), 9);
         assert!(
             !MANAGED_CARD_KINDS.contains(&CardKind::Notify),
-            "Notify 走 Dock 通知融合，不能进添加面板"
+            "Notify 不进九种受管模板；仅按启用记录尾随"
         );
         for (i, k) in MANAGED_CARD_KINDS.iter().enumerate() {
             assert_eq!(managed_index(k), Some(i), "{k:?} 行号对不上");

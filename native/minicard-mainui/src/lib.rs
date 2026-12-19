@@ -11,15 +11,17 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
 pub mod anim;
+pub mod app_dialog;
 pub mod appearance;
-pub mod add_panel;
 pub mod data;
 pub mod desk;
 pub mod dock;
+pub mod edit;
 pub mod icons;
 pub mod imgcache;
 pub mod layout;
 pub mod preview;
+pub mod scroll;
 pub mod settings;
 pub mod state;
 pub mod theme;

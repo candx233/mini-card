@@ -79,6 +79,7 @@ mod native_embed {
 mod display;
 mod dock;
 mod icons;
+mod installed_apps;
 mod media;
 mod native_main;
 mod shell;
@@ -886,13 +887,6 @@ fn sync_cards(cfg: &Config) {
     }
 }
 
-/// Dock 配置改动后的统一收尾（native_main 保存 Dock 设置后直接调用）。
-/// 0.1.6 起 Dock 只有原生一条路：窗口与绘制都在 `minicard-bin --live` 里，
-/// 它按 config mtime 自己热载；本进程只需刷新原生主窗，让 Dock 页预览跟着变。
-fn dock_after_change(_cfg: &Config) {
-    native_main::refresh();
-}
-
 /// Dock 配置同步入口（native_main 直接调用）。
 /// 原生 Dock 没有本进程的窗口需要同步：保留这个入口是为了 native_main 的调用链，
 /// 0.1.7 纯 Win32 壳若需要重启绘制进程，在这里加。
@@ -935,9 +929,9 @@ fn main() {
 
     // ③ 数据源预建：sampler 必须先于主窗（data_tick 一秒拍读共享快照）；天气 Arc 先建好交给轮询线程。
     let snap = data::spawn_sampler();
-    let weather_snap: weather::SharedWeather = std::sync::Arc::new(std::sync::RwLock::new(None));
-    let weather_seed = weather_snap.clone();
-    native_main::install_data_sources(snap, weather_snap);
+    let weather_service = std::sync::Arc::new(weather::WeatherService::new());
+    let weather_seed = weather_service.clone();
+    native_main::install_data_sources(snap, weather_service);
 
     // ④ P0（shell-plan-v1 §3）：壳是 settings/window 唯一写者；角色必须在第一次 Config::load
     // 之前声明，否则迁移会按 Standalone 把绘制进程的 cards/dock/runtime 也写了。

@@ -514,11 +514,18 @@ fn ensure_com() {
     });
 }
 
-/// `.lnk` → 目标路径（IShellLinkW；拿不到 = None）。带进程内缓存，非 lnk 直接 None
-pub fn lnk_target(path: &str) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LnkInfo {
+    pub target: String,
+    pub args: String,
+}
+
+/// `.lnk` → 启动目标 + 参数（IShellLinkW；同一次 COM 读取拿到两者，失败 = None）。
+/// 只读快捷方式，不启动、不访问文档内容。
+pub(crate) fn resolve_lnk(path: &str) -> Option<LnkInfo> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<LnkInfo>>>> = OnceLock::new();
     let p = win_path(path.trim());
     if !p.to_lowercase().ends_with(".lnk") {
         return None;
@@ -544,15 +551,29 @@ pub fn lnk_target(path: &str) -> Option<String> {
                     .ok()?;
                 let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                 if n == 0 {
-                    None
-                } else {
-                    Some(String::from_utf16_lossy(&buf[..n]))
+                    return None;
                 }
+                let target = String::from_utf16_lossy(&buf[..n]);
+                let mut abuf = [0u16; 2048];
+                let args = l
+                    .GetArguments(&mut abuf)
+                    .ok()
+                    .map(|_| {
+                        let an = abuf.iter().position(|&c| c == 0).unwrap_or(abuf.len());
+                        String::from_utf16_lossy(&abuf[..an])
+                    })
+                    .unwrap_or_default();
+                Some(LnkInfo { target, args })
             })
         })
     };
     cache.lock().unwrap().insert(key, resolved.clone());
     resolved
+}
+
+/// `.lnk` → 目标路径（兼容旧调用）。失败/非 lnk = None。
+pub fn lnk_target(path: &str) -> Option<String> {
+    resolve_lnk(path).map(|x| x.target)
 }
 
 /// 运行态比对用的键：`.lnk` 先解析到目标 exe，再统一成反斜杠 + 小写。

@@ -1,7 +1,8 @@
-//! Dock 页（P1 第三屏）。
+//! Dock 页（B3 v3）：固定页头 + 独立滚动正文。
 //!
-//! 几何取自 `rects-0.1.5.json`：stage 85,98.8,878×142；左控制卡 85..509、
-//! 右滑杆卡 523..963；底部应用列表从 y=592 开始。视觉继续 self-drawn。
+//! 全部几何由本文件的真实行模型推导：预览外框 98..312（舞台 98..240），左右控制卡
+//! 从 324 到 `CONTENT_BOTTOM`；绘制、命中、滚动上限、渐隐和 EDIT 跟随都消费同一份
+//! `ScrollSpec`/`DockMetrics`/`DockControls`，不再各自复制坐标。
 
 use minicard_draw::color::Palette;
 use minicard_draw::image::Image;
@@ -13,11 +14,12 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
 use crate::desk::{
-    d, fill, mix, r, slider_thumb_top, stroke, switch, text, SLIDER_TRACK_H,
+    d, fill, mix, r, slider_thumb_top, stroke, switch, text, text_aligned, SLIDER_TRACK_H,
 };
 use crate::icons::{self, Icon};
 use crate::imgcache;
 use crate::layout::Layout;
+use crate::scroll::ScrollSpec;
 use crate::state::MainState;
 use crate::theme;
 
@@ -32,15 +34,181 @@ pub const ID_MAG: u32 = 308;
 pub const ID_SYS_AUDIO: u32 = 309;
 pub const ID_SYS_NETWORK: u32 = 310;
 pub const ID_SYS_BATTERY: u32 = 311;
-/// Dock 页内容底（左右控制卡底）。E 段三行状态开关加在左卡通知行之后，
-/// 高度从 578.5 涨到 754.5；滚动条/渐隐/壳侧 `dock_scroll_max` 共用此常量。
-pub const CONTENT_BOTTOM: f32 = 754.5;
+/// 固定页头：标题 30..62、副标题 64..84；正文视口从副标题下方 92 开始。
+pub const HEADER_TITLE_Y: f32 = 30.0;
+pub const HEADER_SUBTITLE_Y: f32 = 64.0;
+pub const VIEWPORT_TOP: f32 = 92.0;
+/// 预览外框 98..312（舞台 98..240 为透明洞），标题/旁注/控制卡按紧凑节奏排。
+pub const PREVIEW_TOP: f32 = 98.0;
+pub const PREVIEW_H: f32 = 214.0;
+pub const STAGE_H: f32 = 142.0;
+pub const STAGE_BOTTOM: f32 = PREVIEW_TOP + STAGE_H;
+pub const PREVIEW_TITLE_Y: f32 = 248.0;
+pub const PREVIEW_INFO_Y: f32 = 250.0;
+pub const PREVIEW_NOTE_Y: f32 = 276.0;
+pub const CARDS_TOP: f32 = 324.0;
+/// 紧凑行：首行=卡顶+8、节拍54；最后一行电量 710，说明底 752。
+pub const COMPACT_ROW_PITCH: f32 = 54.0;
+pub const ROW_HINT_DY: f32 = 22.0;
+pub const ROW_BLOCK_H: f32 = 42.0;
+pub const ROW_SEP_DY: f32 = 47.0;
+/// 左卡 8 行（含静态自动避让说明）的末块底 + 16 = 768。右卡最后一行说明底 752
+/// 也在 768 内，因此这是两边真实行模型推导出的唯一内容底。
+pub const CONTENT_BOTTOM: f32 = CARDS_TOP + 8.0 + 7.0 * COMPACT_ROW_PITCH + ROW_BLOCK_H + 16.0;
+pub const CARD_H: f32 = CONTENT_BOTTOM - CARDS_TOP;
+pub const SLIDER_ROW1_Y: f32 = CARDS_TOP + 16.0;
+pub const SLIDER_ROW_PITCH: f32 = 92.0;
+pub const SLIDER_TRACK_DY: f32 = 30.0;
+pub const SLIDER_HIT_H: f32 = 32.0;
+pub const PREVIEW_HINT: &str = "示意图标，实际数据以桌面 Dock 为准";
+
 pub const ID_ICON0: u32 = 340;
 /// 主界面 Dock 页最多画/命中/可点击的图标数。绘制、命中、native 点击共用这一张表；
 /// 24 个图标占 `340..364`，与 `ID_DOCK_ADD(300..312)`、设置页 500+ 不重叠。
 pub const MAX_ICONS: u32 = 24;
 
+/// 一套滑杆的绘制轨道与命中/拖动区：轨道高 4，命中为轨道中心上下各 16、左右各外扩 8。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderSpec {
+    pub track: minicard_ui::Rect,
+    pub hit: minicard_ui::Rect,
+}
+
+impl SliderSpec {
+    pub fn from_track(track: minicard_ui::Rect) -> Self {
+        let hit = minicard_ui::Rect::new(
+            track.x - 8.0,
+            track.y + track.h * 0.5 - SLIDER_HIT_H * 0.5,
+            track.w + 16.0,
+            SLIDER_HIT_H,
+        );
+        Self { track, hit }
+    }
+
+    /// 指针 x → 0..1（出界按端点夹取）；命中宽度与轨道同源。
+    pub fn fraction(&self, x: f32) -> f32 {
+        ((x - self.track.x) / self.track.w.max(1.0)).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockRow {
+    pub id: Option<u32>,
+    pub y: f32,
+    pub title: &'static str,
+    pub hint: &'static str,
+}
+
+/// 左卡真实行模型（绘制、命中、末行可达测试共用，不再另写一套 y）。
+pub fn left_rows() -> [DockRow; 8] {
+    let y = |i: usize| CARDS_TOP + 8.0 + i as f32 * COMPACT_ROW_PITCH;
+    [
+        DockRow { id: Some(ID_ENABLE), y: y(0), title: "启用 Dock", hint: "在桌面底部显示玻璃启动栏" },
+        DockRow { id: Some(ID_PIN), y: y(1), title: "固定位置", hint: "固定后拖动不会移动 Dock" },
+        DockRow { id: None, y: y(2), title: "自动避让", hint: "普通窗口最大化时自动下潜，鼠标碰到屏幕底部再出现。" },
+        DockRow { id: Some(ID_HIDE_ICONS), y: y(3), title: "隐藏系统桌面图标", hint: "让 Dock 代替桌面那堆快捷方式" },
+        DockRow { id: Some(ID_NOTIFY), y: y(4), title: "通知融合", hint: "右端常驻铃铛；新通知在 Dock 上方提示，点铃铛查看" },
+        DockRow { id: Some(ID_SYS_AUDIO), y: y(5), title: "音频状态", hint: "右端显示音量格；点按打开声音面板调音量与设备" },
+        DockRow { id: Some(ID_SYS_NETWORK), y: y(6), title: "网络状态", hint: "右端显示 Wi-Fi / 有线 / 未连接" },
+        DockRow { id: Some(ID_SYS_BATTERY), y: y(7), title: "电量状态", hint: "只在笔记本上出现；台式机自动隐藏" },
+    ]
+}
+
+/// 右卡尺寸预览的图标几何说明（行模型测试用）。
+pub const SIZE_ICON_Y: f32 = 554.0;
+pub const SIZE_LABEL_Y: f32 = 526.0;
+pub const SYS_LABEL_Y: f32 = 626.0;
+pub const SYS_LINES: [&str; 5] = [
+    "左边的三项开关决定 Dock 右端常驻哪些格子：",
+    "音频看音量档位，网络看 Wi-Fi / 有线 / 未连接，",
+    "电量看剩余百分比（无电池的机器不出现）。",
+    "点音频、网络、电量格可打开对应页面并操作。",
+    "上面的预览只是示意图，不显示真实数值。",
+];
+pub const SYS_FIRST_LINE_Y: f32 = 652.0;
+pub const SYS_LINE_PITCH: f32 = 20.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockControls {
+    pub left: minicard_ui::Rect,
+    pub right: minicard_ui::Rect,
+    pub switch_x: f32,
+    pub size_slider: SliderSpec,
+    pub mag_slider: SliderSpec,
+    pub header: minicard_ui::Rect,
+    pub add_button: minicard_ui::Rect,
+}
+
+pub fn controls(l: &Layout) -> DockControls {
+    let left = minicard_ui::Rect::new(l.dock_left_x(), CARDS_TOP, l.panel_x() + 424.0 - l.dock_left_x(), CARD_H);
+    let rx = l.dock_right_x();
+    let rw = l.dock_right_w();
+    let right = minicard_ui::Rect::new(rx, CARDS_TOP, rw, CARD_H);
+    let track_w = (rw - 32.0).max(40.0);
+    let track_x = rx + 16.0;
+    let row1_track_y = SLIDER_ROW1_Y + SLIDER_TRACK_DY;
+    let row2_track_y = SLIDER_ROW1_Y + SLIDER_ROW_PITCH + SLIDER_TRACK_DY;
+    let add_x = l.dock_add_btn_x();
+    DockControls {
+        left,
+        right,
+        switch_x: left.x + 378.0,
+        size_slider: SliderSpec::from_track(minicard_ui::Rect::new(track_x, row1_track_y, track_w, SLIDER_TRACK_H)),
+        mag_slider: SliderSpec::from_track(minicard_ui::Rect::new(track_x, row2_track_y, track_w, SLIDER_TRACK_H)),
+        header: minicard_ui::Rect::new(64.0, 30.0, (l.w - 64.0).max(0.0), VIEWPORT_TOP - 30.0),
+        add_button: minicard_ui::Rect::new(add_x, 38.9, 109.0, 34.0),
+    }
+}
+
+pub fn scroll_spec(l: &Layout) -> ScrollSpec {
+    ScrollSpec::new(
+        minicard_ui::Rect::new(
+            64.0,
+            VIEWPORT_TOP,
+            (l.w - 64.0).max(0.0),
+            (l.h - VIEWPORT_TOP).max(0.0),
+        ),
+        PREVIEW_TOP,
+        CONTENT_BOTTOM,
+    )
+}
+
+/// `mainui` 导出的唯一定位来源：视口、内容底/可滚上限、当前显示偏移、固定页头/按钮。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockMetrics {
+    pub spec: ScrollSpec,
+    pub header: minicard_ui::Rect,
+    pub add_button: minicard_ui::Rect,
+    pub display_offset: f32,
+    pub controls: DockControls,
+}
+
+/// 绘制/命中每帧调用一次：目标先由同一 `ScrollSpec` 夹取，再取页面滚动补间当前值。
+pub fn metrics(l: &Layout, target_scroll: f32) -> DockMetrics {
+    let spec = scroll_spec(l);
+    let target = spec.clamp(target_scroll);
+    let display_offset = crate::anim::tween(crate::anim::SCROLL_NS, target, 0.18);
+    let controls = controls(l);
+    DockMetrics {
+        spec,
+        header: controls.header,
+        add_button: controls.add_button,
+        display_offset,
+        controls,
+    }
+}
+
+/// 尺寸规整到合法四档（非法旧配置不会把滑轨/预览画出界）；放大强度夹到 0..100。
+pub fn normalize_dock_size(v: u32) -> u32 {
+    const VALID: [u32; 4] = [32, 40, 48, 56];
+    *VALID
+        .iter()
+        .min_by_key(|&&x| (x as i32 - v as i32).abs())
+        .unwrap_or(&48)
+}
+
 type Rgb = (u8, u8, u8);
+const BG: Rgb = theme::BG;
 const PANEL: Rgb = (255, 255, 255);
 const LINE: Rgb = (227, 229, 233);
 const LINE_SOFT: Rgb = (239, 241, 244);
@@ -48,7 +216,7 @@ const FG: Rgb = (28, 32, 39);
 const MUTED: Rgb = theme::MUTED;
 const MUTED2: Rgb = theme::MUTED2;
 
-fn app_icon(
+pub(crate) fn app_icon(
     g: &Gfx,
     te: &TextEngine,
     icon: Option<&Image>,
@@ -88,56 +256,13 @@ fn app_icon(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn row(
-    g: &Gfx,
-    te: &TextEngine,
-    st: &MainState,
-    x: f32,
-    y: f32,
-    title: &str,
-    hint: &str,
-    on: bool,
-    accent: Rgb,
-    switch_x: f32,
-    id: u32,
-    sep_y: Option<f32>,
-    hits: &mut HitTable,
-) -> Result<()> {
-    text(g, te, title, theme::FS_LABEL, theme::LH_LABEL, 400, x, y, 340.0, theme::LH_LABEL, FG)?;
-    text(
-        g,
-        te,
-        hint,
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        x,
-        y + 21.0,
-        360.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    switch(g, st, id, switch_x, y + 9.0, on, accent)?;
-    hits.push(Hit {
-        id,
-        rect: r(switch_x, y + 9.0, 38.0, 23.0),
-        clip: None,
-        z: 100,
-    });
-    if let Some(sy) = sep_y {
-        fill(g, x - 16.0, sy, 392.0, 1.0, 0.0, LINE_SOFT)?;
-    }
-    Ok(())
-}
-
 /// 预览舞台（页内坐标）：`(x, y, w, h)`。
 ///
 /// `desk::paint_body` 进滚动图层**之前**要用它把这块挖成透明洞，让主窗 WUC 背板
 /// （当前桌面 + 同一档 blur）透上来；`paint_content` 自己不再挖洞 —— 在
 /// `push_clip_round` 图层里用 COPY 只会清图层，合成时又被页面底色盖回去。
 pub fn preview_stage(l: &Layout) -> (f32, f32, f32, f32) {
-    (l.panel_x(), 98.8, l.panel_w(), 142.0)
+    (l.panel_x(), PREVIEW_TOP, l.panel_w(), STAGE_H)
 }
 
 /// 预览的页内布局：把桌面 Dock 的**窗内几何**整体缩放进 stage。
@@ -209,12 +334,14 @@ pub fn preview_layout(
     stage: (f32, f32, f32, f32),
 ) -> DockPreview {
     let mut dock = cfg.clone();
-    dock.size = size.clamp(32, 56) as u8;
+    dock.size = normalize_dock_size(size) as u8;
     dock.mag = mag.min(100) as u8;
     dock.notify = notify;
     dock.sys_audio = sys_audio;
     dock.sys_network = sys_network;
     dock.sys_battery = sys_battery;
+    // 绘制/命中/图标数组全部只认前 MAX_ICONS 项，底层不会再多画可见却点不到的图标。
+    dock.items.truncate(MAX_ICONS as usize);
     // 预览电量格按「有电池」占位（示意图，不读真实 has_battery）：Tokens::dock 内部如此解析
     let t = minicard_cards::dock::Tokens::dock(&dock);
     // 预览是**静止态**：与桌面 Dock 静置（指针不在）那一帧同口径，不做放大
@@ -223,7 +350,7 @@ pub fn preview_layout(
     let bar_w = (geo.bar.right - geo.bar.left) * scale;
     let bar_h = t.bar_h * scale;
     let bar_left = stage.0 + (stage.2 - bar_w) / 2.0;
-    let bar_top = stage.1 + 49.2 + 32.0 - bar_h / 2.0;
+    let bar_top = stage.1 + 81.2 - bar_h / 2.0;
     let origin = (
         bar_left - geo.bar.left * scale,
         bar_top - geo.bar.top * scale,
@@ -243,7 +370,47 @@ pub fn preview_layout(
     }
 }
 
-/// 只画内容；rail/标题栏已由 `desk::paint_body` 画好。
+/// 固定页头：标题、副标题和「添加应用」入口都在正文滚动层之外，任何滚动位置都不动。
+pub fn paint_header(
+    g: &Gfx,
+    te: &TextEngine,
+    st: &MainState,
+    l: &Layout,
+    hits: &mut HitTable,
+) -> Result<()> {
+    let accent = (st.accent[0], st.accent[1], st.accent[2]);
+    let c = controls(l);
+    // 页头不透底：滚动正文在自己的视口里被裁切，页头底色再明确隔开一条。
+    fill(g, c.header.x, c.header.y, c.header.w, c.header.h, 0.0, BG)?;
+    text(
+        g, te, "Dock", theme::FS_PAGE_TITLE, theme::LH_PAGE_TITLE, 400,
+        l.x, HEADER_TITLE_Y, 300.0, theme::LH_PAGE_TITLE, FG,
+    )?;
+    text(
+        g, te, "桌面底部的一条玻璃启动栏", theme::FS_HINT, theme::LH_HINT, 400,
+        l.x, HEADER_SUBTITLE_Y, 500.0, theme::LH_HINT, MUTED,
+    )?;
+    let b = c.add_button;
+    let add_h = crate::anim::hover(ID_DOCK_ADD, st.hover == Some(ID_DOCK_ADD));
+    let add_bg = mix(theme::primary_bg(accent), (255, 255, 255), 0.10 * add_h);
+    let add_bg = if st.pressed == Some(ID_DOCK_ADD) {
+        mix(add_bg, (20, 26, 34), 0.18)
+    } else {
+        add_bg
+    };
+    fill(g, b.x, b.y, b.w, b.h, 8.0, add_bg)?;
+    icons::draw(g, Icon::Plus, b.x + 12.0, b.y + 10.0, 14.0, (255, 255, 255), 1.6)?;
+    text(
+        g, te, "添加应用", theme::FS_BUTTON, theme::LH_BUTTON, 400,
+        b.x + 32.0, b.y + (b.h - theme::LH_BUTTON) * 0.5, 72.0, theme::LH_BUTTON,
+        (255, 255, 255),
+    )?;
+    hits.push(Hit { id: ID_DOCK_ADD, rect: b, clip: None, z: 200 });
+    Ok(())
+}
+
+/// 只画 Dock 页正文；调用方（desk.rs）在页头下方的独立视口内裁剪并施加唯一显示偏移，
+/// 固定页头用 [`paint_header`] 另画。命中与绘制共用同一坐标和偏移。
 pub fn paint_content(
     g: &Gfx,
     te: &TextEngine,
@@ -251,80 +418,19 @@ pub fn paint_content(
     data: &crate::data::PreviewData,
     l: &Layout,
     hits: &mut HitTable,
+    outer_dy: f32,
 ) -> Result<()> {
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
-
+    let c = controls(l);
     let px = l.panel_x();
     let dw = l.panel_w();
 
-    text(
-        g,
-        te,
-        "Dock",
-        theme::FS_PAGE_TITLE,
-        theme::LH_PAGE_TITLE,
-        400,
-        l.x,
-        30.0,
-        300.0,
-        theme::LH_PAGE_TITLE,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        "桌面底部的一条玻璃启动栏",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        l.x,
-        60.0,
-        360.0,
-        21.0,
-        MUTED,
-    )?;
-    let add_x = l.dock_add_btn_x();
-    let add_h = crate::anim::hover(ID_DOCK_ADD, st.hover == Some(ID_DOCK_ADD));
-    let add_bg = mix(
-        theme::primary_bg(accent),
-        (255, 255, 255),
-        0.10 * add_h,
-    );
-    let add_bg = if st.pressed == Some(ID_DOCK_ADD) {
-        mix(add_bg, (20, 26, 34), 0.18)
-    } else {
-        add_bg
-    };
-    fill(g, add_x, 38.9, 109.0, 34.0, 8.0, add_bg)?;
-    icons::draw(g, Icon::Plus, add_x + 12.0, 48.9, 14.0, (255, 255, 255), 1.6)?;
-    text(
-        g,
-        te,
-        "添加应用",
-        theme::FS_BUTTON,
-        theme::LH_BUTTON,
-        400,
-        add_x + 32.0,
-        46.0,
-        72.0,
-        theme::LH_BUTTON,
-        (255, 255, 255),
-    )?;
-    hits.push(Hit {
-        id: ID_DOCK_ADD,
-        rect: r(add_x, 38.9, 109.0, 34.0),
-        clip: None,
-        z: 90,
-    });
-
-    // ── 预览舞台（P0-1）：数据/几何/绘制/命中全部复用桌面 Dock ──
-    // stage 是**透明洞**：透出主窗 WUC 背板（窗口背后的当前桌面 + 同一档模糊），
-    // 面板白底只铺 stage 以下的 meta 区。洞由 `desk::paint_body` 在滚动图层外挖。
-    let stage = preview_stage(l);
-    g.push_clip_round(d(px, 98.8, dw, 193.2), 14.0)?;
-    fill(g, px, 98.8 + 142.0, dw, 193.2 - 142.0, 0.0, PANEL)?;
+    // ── 预览外框 98..312：舞台 98..240 是透明洞，底部 meta 区铺白；标题/旁注均在面板内 ──
+    g.push_clip_round(d(px, PREVIEW_TOP, dw, PREVIEW_H), theme::R_PANEL)?;
+    fill(g, px, STAGE_BOTTOM, dw, PREVIEW_H - STAGE_H, 0.0, PANEL)?;
     g.pop_clip_round();
 
+    let stage = preview_stage(l);
     let lay = preview_layout(
         &data.dock,
         st.dock_size,
@@ -335,26 +441,17 @@ pub fn paint_content(
         st.dock_sys_battery,
         stage,
     );
-    // 浅色白纱：Dock 页是浅色稿；**避开 Dock 条**——条自己走真 Dock 的玻璃材质
-    // （WUC 背板 + `pal.veil`），再垫一层白纱会双倍发白、模糊被冲淡，与桌面上的真条对不上。
     g.push_clip_round_hole(
         d(stage.0, stage.1, stage.2, stage.3),
         12.0,
         lay.bar,
         (lay.t.radius * lay.scale).max(0.0),
     )?;
-    theme::fill_a(
-        g,
-        d(stage.0, stage.1, stage.2, stage.3),
-        12.0,
-        (245, 248, 252),
-        0.24,
-    )?;
+    theme::fill_a(g, d(stage.0, stage.1, stage.2, stage.3), 12.0, (245, 248, 252), 0.24)?;
     g.pop_clip_round();
-    stroke(g, px, 98.8, dw, 193.2, 14.0, LINE, 1.0)?;
+    stroke(g, px, PREVIEW_TOP, dw, PREVIEW_H, theme::R_PANEL, LINE, 1.0)?;
     stroke(g, stage.0, stage.1, stage.2, stage.3, 12.0, LINE, 1.0)?;
 
-    // 与桌面 Dock 同一套材质/图标/运行点/铃铛：直接调 `paint_inner`（它不含 begin/end）
     let pal = Palette::new(st.glass_thickness as f32, false)
         .with_dark_text(!st.text_light)
         .with_accent([accent.0, accent.1, accent.2])
@@ -362,16 +459,15 @@ pub fn paint_content(
     let bitmaps: Vec<Option<ID2D1Bitmap1>> = data
         .dock_icons
         .iter()
+        .take(MAX_ICONS as usize)
         .map(|o| {
-            o.as_ref()
-                .and_then(|img| minicard_draw::image::bitmap(g, img).ok())
+            o.as_ref().and_then(|img| minicard_draw::image::bitmap(g, img).ok())
         })
         .collect();
     let refs: Vec<Option<&ID2D1Bitmap1>> = bitmaps.iter().map(|o| o.as_ref()).collect();
-    let shown = lay.geo.cx.len();
+    let shown = lay.geo.cx.len().min(MAX_ICONS as usize);
     let badges = vec![0usize; shown];
     let badge_k = vec![1.0f32; shown];
-    // 预览拿不到每应用未读数（视图层不碰通知数据）→ 角标全 0、铃铛只表达「开着」
     let notify = minicard_cards::dock::NotifyDraw {
         badges: &badges,
         badge_k: &badge_k,
@@ -384,11 +480,14 @@ pub fn paint_content(
         ticker: None,
     };
     g.push_clip_round(d(stage.0, stage.1, stage.2, stage.3), 12.0)?;
-    // 窗内 → 页内：等比缩放 + 平移。`set_anim_transform` 会把 ss 基础变换一起乘进去，
-    // 文字也按有效设备像素重新栅格（缩小预览不会先把字糊掉再缩）。
-    g.set_anim_transform((0.0, 0.0), lay.scale, 0.0, lay.origin);
-    // 状态格只画占位图标：不显示真实 SSID/音量/电量（视图层不碰采样数据，
-    // 也不新建绘制→壳反向通道；见 goal E4）
+    // `set_anim_transform` 是覆盖而非嵌套：预览的窗内→页内缩放必须把父级正文显示偏移
+    // 合进平移，否则预览会停在旧位置；画完还要恢复父级偏移给后续文字/控制卡用。
+    g.set_anim_transform(
+        (0.0, 0.0),
+        lay.scale,
+        0.0,
+        (lay.origin.0, lay.origin.1 + outer_dy),
+    );
     let ph_net = minicard_core::sysstatus::NetState::Wifi { ssid: None };
     let ph_power = minicard_core::sysstatus::PowerState {
         has_battery: Some(true),
@@ -415,10 +514,10 @@ pub fn paint_content(
     g.reset_transform();
     g.pop_clip_round();
     drawn?;
+    g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, outer_dy));
 
-    // 命中：盒子与桌面 Dock 同源（`dock::hit_rect`），只做一次窗内→页内变换；
-    // `ID_ICON0 + i` 只代表「第 i 个图标」，点击按 index 启动（不再靠 id 反查）。
-    for i in 0..shown.min(MAX_ICONS as usize) {
+    // 预览的绘制与命中都只认前 MAX_ICONS 项。
+    for i in 0..shown {
         hits.push(Hit {
             id: ID_ICON0 + i as u32,
             rect: lay.icon_hit_rect(i),
@@ -427,422 +526,151 @@ pub fn paint_content(
         });
     }
     text(
-        g,
-        te,
-        "预览",
-        theme::FS_SECTION,
-        theme::LH_SECTION,
-        400,
-        px + 16.0,
-        255.5,
-        80.0,
-        theme::LH_SECTION,
-        FG,
+        g, te, "预览", theme::FS_SECTION, theme::LH_SECTION, 400,
+        px + 16.0, PREVIEW_TITLE_Y, 80.0, theme::LH_SECTION, FG,
+    )?;
+    let info = format!(
+        "玻璃条 {} + 放大余量 28 · {} 个应用",
+        lay.t.bar_h.round() as i32,
+        shown
+    );
+    text_aligned(
+        g, te, &info, theme::FS_HINT, theme::LH_HINT, 400, 1,
+        px + dw - 16.0 - 360.0, PREVIEW_INFO_Y, 360.0, theme::LH_HINT, MUTED2,
     )?;
     text(
-        g,
-        te,
-        &format!(
-            "玻璃条 {} + 放大余量 28 · {} 个应用",
-            lay.t.bar_h.round() as i32,
-            shown
-        ),
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        px + dw - 288.0,
-        255.5,
-        280.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    text(
-        g,
-        te,
-        "示意图标，实际数据以桌面 Dock 为准",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        px + 16.0,
-        274.0,
-        280.0,
-        theme::LH_HINT,
-        MUTED2,
+        g, te, PREVIEW_HINT, theme::FS_HINT, theme::LH_HINT, 400,
+        px + 16.0, PREVIEW_NOTE_Y, 360.0, theme::LH_HINT, MUTED2,
     )?;
 
-    // 左控制卡（0.1.5：302..578.5；E 段三行状态开关后底边到 CONTENT_BOTTOM=754.5）
-    let left_x = l.dock_left_x();
-    let card_h = CONTENT_BOTTOM - 302.0;
-    fill(g, left_x, 302.0, 424.0, card_h, 14.0, PANEL)?;
-    stroke(g, left_x, 302.0, 424.0, card_h, 14.0, LINE, 1.0)?;
-    let switch_x = left_x + 378.0;
-    row(
-        g,
-        te,
-        st,
-        left_x + 16.0,
-        309.0,
-        "启用 Dock",
-        "在桌面底部显示玻璃启动栏",
-        st.dock_enabled,
-        accent,
-        switch_x,
-        ID_ENABLE,
-        Some(356.0),
-        hits,
-    )?;
-    row(
-        g,
-        te,
-        st,
-        left_x + 16.0,
-        363.0,
-        "固定位置",
-        "固定后拖动不会移动 Dock",
-        st.dock_pin,
-        accent,
-        switch_x,
-        ID_PIN,
-        Some(411.0),
-        hits,
-    )?;
-    // 0.1.7 智能避让：原「层级」分段控件移除（不再有可点击命中），原位只留静态说明。
-    // 标题/说明沿用原 y=418/440 与下方 465 分隔线节奏，不改其它控件位置和页面高度。
-    text(
-        g,
-        te,
-        "自动避让",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        left_x + 16.0,
-        418.0,
-        200.0,
-        21.0,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        "普通窗口最大化时自动下潜，鼠标碰到屏幕底部再出现。",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        left_x + 16.0,
-        440.0,
-        392.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    fill(g, left_x + 16.0, 465.0, 392.0, 1.0, 0.0, LINE_SOFT)?;
-    row(
-        g,
-        te,
-        st,
-        left_x + 16.0,
-        472.0,
-        "隐藏系统桌面图标",
-        "让 Dock 代替桌面那堆快捷方式",
-        st.dock_hide_icons,
-        accent,
-        switch_x,
-        ID_HIDE_ICONS,
-        Some(520.0),
-        hits,
-    )?;
-    row(
-        g,
-        te,
-        st,
-        left_x + 16.0,
-        527.0,
-        "通知融合",
-        "右端常驻铃铛；新通知在 Dock 上方提示，点铃铛查看",
-        st.dock_notify,
-        accent,
-        switch_x,
-        ID_NOTIFY,
-        Some(580.5),
-        hits,
-    )?;
-    // 系统状态区三格（E 段）：行距与上方开关同一节拍（55/行），最终排版归 B3
-    row(
-        g,
-        te,
-        st,
-        left_x + 16.0,
-        588.0,
-        "音频状态",
-        "右端显示音量格；点按打开声音面板调音量与设备",
-        st.dock_sys_audio,
-        accent,
-        switch_x,
-        ID_SYS_AUDIO,
-        Some(635.5),
-        hits,
-    )?;
-    row(
-        g,
-        te,
-        st,
-        left_x + 16.0,
-        643.0,
-        "网络状态",
-        "右端显示 Wi-Fi / 有线 / 未连接",
-        st.dock_sys_network,
-        accent,
-        switch_x,
-        ID_SYS_NETWORK,
-        Some(690.5),
-        hits,
-    )?;
-    row(
-        g,
-        te,
-        st,
-        left_x + 16.0,
-        698.0,
-        "电量状态",
-        "只在笔记本上出现；台式机自动隐藏",
-        st.dock_sys_battery,
-        accent,
-        switch_x,
-        ID_SYS_BATTERY,
-        None,
-        hits,
-    )?;
+    // ── 左控制卡：8 行统一紧凑行模型（静态「自动避让」无开关） ──
+    fill(g, c.left.x, c.left.y, c.left.w, c.left.h, theme::R_PANEL, PANEL)?;
+    stroke(g, c.left.x, c.left.y, c.left.w, c.left.h, theme::R_PANEL, LINE, 1.0)?;
+    let tx = c.left.x + 16.0;
+    for (i, row_def) in left_rows().iter().enumerate() {
+        text(
+            g, te, row_def.title, theme::FS_LABEL, theme::LH_LABEL, 400,
+            tx, row_def.y, 340.0, theme::LH_LABEL, FG,
+        )?;
+        text(
+            g, te, row_def.hint, theme::FS_HINT, theme::LH_HINT, 400,
+            tx, row_def.y + ROW_HINT_DY, 360.0, theme::LH_HINT, MUTED2,
+        )?;
+        if let Some(id) = row_def.id {
+            let on = match id {
+                ID_ENABLE => st.dock_enabled,
+                ID_PIN => st.dock_pin,
+                ID_HIDE_ICONS => st.dock_hide_icons,
+                ID_NOTIFY => st.dock_notify,
+                ID_SYS_AUDIO => st.dock_sys_audio,
+                ID_SYS_NETWORK => st.dock_sys_network,
+                ID_SYS_BATTERY => st.dock_sys_battery,
+                _ => false,
+            };
+            let sw = r(c.switch_x, row_def.y + 9.5, 38.0, 23.0);
+            switch(g, st, id, sw.x, sw.y, on, accent)?;
+            hits.push(Hit { id, rect: sw, clip: None, z: 100 });
+        }
+        if i + 1 < left_rows().len() {
+            fill(g, tx, row_def.y + ROW_SEP_DY, c.left.w - 32.0, 1.0, 0.0, LINE_SOFT)?;
+        }
+    }
 
-    // 右滑杆卡（与左卡同高到 CONTENT_BOTTOM；0.1.5 的控件 y 全部保留）
-    let rx2 = l.dock_right_x();
-    let rw2 = l.dock_right_w();
-    let track_x = rx2 + 24.0;
-    let track_w = rw2 - 40.0;
-    fill(g, rx2, 302.0, rw2, card_h, 14.0, PANEL)?;
-    stroke(g, rx2, 302.0, rw2, card_h, 14.0, LINE, 1.0)?;
+    // ── 右滑杆卡：与外框同高，值右对齐到 inner_right；轨道/命中同一 SliderSpec ──
+    let rx = c.right.x;
+    let rw = c.right.w;
+    let inner_right = rx + rw - 16.0;
+    fill(g, rx, c.right.y, rw, c.right.h, theme::R_PANEL, PANEL)?;
+    stroke(g, rx, c.right.y, rw, c.right.h, theme::R_PANEL, LINE, 1.0)?;
+    let row1 = SLIDER_ROW1_Y;
+    let row2 = row1 + SLIDER_ROW_PITCH;
     text(
-        g,
-        te,
-        "图标大小",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        track_x,
-        315.0,
-        200.0,
-        21.0,
-        FG,
+        g, te, "图标大小", theme::FS_LABEL, theme::LH_LABEL, 400,
+        c.size_slider.track.x, row1, 200.0, theme::LH_LABEL, FG,
     )?;
-    text(
-        g,
-        te,
-        &st.dock_size.to_string(),
-        theme::FS_META,
-        theme::LH_META,
-        400,
-        rx2 + rw2 - 30.0,
-        315.3,
-        30.0,
-        theme::LH_META,
-        FG,
+    text_aligned(
+        g, te, &st.dock_size.to_string(), theme::FS_META, theme::LH_META, 400, 1,
+        inner_right - 80.0, row1 + 0.5, 80.0, theme::LH_META, FG,
     )?;
-    fill(g, track_x, 345.8, track_w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
-    fill(
-        g,
-        track_x,
-        345.8,
-        track_w * (st.dock_size.saturating_sub(32) as f32 / 24.0),
-        SLIDER_TRACK_H,
-        2.0,
-        accent,
-    )?;
+    let size_track = c.size_slider.track;
+    let size_frac = st.dock_size.saturating_sub(32) as f32 / 24.0;
+    fill(g, size_track.x, size_track.y, size_track.w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
+    fill(g, size_track.x, size_track.y, size_track.w * size_frac.clamp(0.0, 1.0), SLIDER_TRACK_H, 2.0, accent)?;
     let size_hot = st.hover == Some(ID_SIZE) || st.pressed == Some(ID_SIZE);
     for (i, v) in [32u32, 40, 48, 56].iter().enumerate() {
-        let fx = track_x + track_w * i as f32 / 3.0;
+        let fx = size_track.x + size_track.w * i as f32 / 3.0;
         let selected = *v == st.dock_size;
-        let d = if selected && size_hot { 10.0 } else { 8.0 };
-        // 圆心落在轨道中心（以前多加了 4px，圆点整体压在条下方）。
-        let fy = slider_thumb_top(345.8, d);
-        fill(
-            g,
-            fx - d * 0.5,
-            fy,
-            d,
-            d,
-            d * 0.5,
-            if selected { PANEL } else { (205, 211, 219) },
-        )?;
+        let dia = if selected && size_hot { 10.0 } else { 8.0 };
+        let fy = slider_thumb_top(size_track.y, dia);
+        fill(g, fx - dia * 0.5, fy, dia, dia, dia * 0.5, if selected { PANEL } else { (205, 211, 219) })?;
         stroke(
-            g,
-            fx - d * 0.5,
-            fy,
-            d,
-            d,
-            d * 0.5,
-            if selected { accent } else { (205, 211, 219) },
-            1.0,
+            g, fx - dia * 0.5, fy, dia, dia, dia * 0.5,
+            if selected { accent } else { (205, 211, 219) }, 1.0,
         )?;
     }
-    hits.push(Hit {
-        id: ID_SIZE,
-        rect: r(track_x - 8.0, 338.0, track_w + 16.0, 24.0),
-        clip: None,
-        z: 95,
-    });
-    // 0.1.5 在两档滑杆之间有一条分隔线
-    fill(g, rx2 + 16.0, 362.0, rw2 - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    hits.push(Hit { id: ID_SIZE, rect: c.size_slider.hit, clip: None, z: 95 });
+    fill(g, rx + 16.0, row1 + 81.0, rw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+
     text(
-        g,
-        te,
-        "放大强度",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        track_x,
-        375.0,
-        200.0,
-        21.0,
-        FG,
+        g, te, "放大强度", theme::FS_LABEL, theme::LH_LABEL, 400,
+        c.mag_slider.track.x, row2, 200.0, theme::LH_LABEL, FG,
     )?;
-    text(
-        g,
-        te,
-        &st.dock_mag.to_string(),
-        theme::FS_META,
-        theme::LH_META,
-        400,
-        rx2 + rw2 - 30.0,
-        375.5,
-        30.0,
-        theme::LH_META,
-        FG,
+    text_aligned(
+        g, te, &st.dock_mag.to_string(), theme::FS_META, theme::LH_META, 400, 1,
+        inner_right - 80.0, row2 + 0.5, 80.0, theme::LH_META, FG,
     )?;
-    fill(g, track_x, 408.0, track_w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
-    fill(
-        g,
-        track_x,
-        408.0,
-        track_w * st.dock_mag as f32 / 100.0,
-        SLIDER_TRACK_H,
-        2.0,
-        accent,
-    )?;
+    let mag_track = c.mag_slider.track;
+    let mag_frac = (st.dock_mag as f32 / 100.0).clamp(0.0, 1.0);
+    fill(g, mag_track.x, mag_track.y, mag_track.w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
+    fill(g, mag_track.x, mag_track.y, mag_track.w * mag_frac, SLIDER_TRACK_H, 2.0, accent)?;
     let mag_hot = st.hover == Some(ID_MAG) || st.pressed == Some(ID_MAG);
     let md = if mag_hot { 17.0 } else { 15.0 };
-    let mx = track_x + track_w * st.dock_mag as f32 / 100.0 - md * 0.5;
-    fill(g, mx, slider_thumb_top(408.0, md), md, md, md * 0.5, PANEL)?;
+    let mx = mag_track.x + mag_track.w * mag_frac - md * 0.5;
+    fill(g, mx, slider_thumb_top(mag_track.y, md), md, md, md * 0.5, PANEL)?;
     stroke(
-        g,
-        mx,
-        slider_thumb_top(408.0, md),
-        md,
-        md,
-        md * 0.5,
-        if mag_hot { accent } else { (201, 207, 216) },
-        1.0,
+        g, mx, slider_thumb_top(mag_track.y, md), md, md, md * 0.5,
+        if mag_hot { accent } else { (201, 207, 216) }, 1.0,
     )?;
-    hits.push(Hit {
-        id: ID_MAG,
-        rect: r(track_x - 8.0, 400.0, track_w + 16.0, 24.0),
-        clip: None,
-        z: 95,
-    });
+    hits.push(Hit { id: ID_MAG, rect: c.mag_slider.hit, clip: None, z: 95 });
     text(
-        g,
-        te,
-        "0 = 关闭放大；50 时中心图标约 1.5 倍",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        track_x,
-        425.0,
-        track_w,
-        theme::LH_HINT,
-        MUTED2,
+        g, te, "0 = 关闭放大；50 时中心图标约 1.5 倍", theme::FS_HINT, theme::LH_HINT, 400,
+        mag_track.x, row2 + 50.0, mag_track.w, theme::LH_HINT, MUTED2,
     )?;
-    fill(g, rx2 + 16.0, 460.0, rw2 - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, rx + 16.0, row2 + 82.0, rw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+
     text(
-        g,
-        te,
-        "尺寸预览",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        track_x,
-        474.0,
-        200.0,
-        theme::LH_LABEL,
-        FG,
+        g, te, "尺寸预览", theme::FS_LABEL, theme::LH_LABEL, 400,
+        c.mag_slider.track.x, SIZE_LABEL_Y, 200.0, theme::LH_LABEL, FG,
     )?;
-    let sz = (st.dock_size as f32).clamp(32.0, 56.0);
+    let sz = st.dock_size as f32;
     for (i, item) in data.dock.items.iter().take(4).enumerate() {
         app_icon(
-            g,
-            te,
-            data.dock_icons.get(i).and_then(|o| o.as_deref()),
-            &item.name,
-            track_x + i as f32 * (sz + 18.0),
-            507.0,
-            sz,
+            g, te, data.dock_icons.get(i).and_then(|o| o.as_deref()), &item.name,
+            c.mag_slider.track.x + i as f32 * (sz + 18.0), SIZE_ICON_Y, sz,
         )?;
     }
     if data.dock.items.is_empty() {
         text(
-            g,
-            te,
-            "还没有 Dock 应用",
-            theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-            track_x,
-            520.0,
-            track_w,
-            theme::LH_HINT,
-            MUTED2,
+            g, te, "还没有 Dock 应用", theme::FS_HINT, theme::LH_HINT, 400,
+            c.mag_slider.track.x, SIZE_ICON_Y + 8.0, c.mag_slider.track.w, theme::LH_HINT, MUTED2,
         )?;
     }
 
-    // 系统状态区说明（E 段）：开关在左卡，数值只在桌面 Dock 上是真的
-    fill(g, rx2 + 16.0, 588.0, rw2 - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    fill(g, rx + 16.0, 616.0, rw - 32.0, 1.0, 0.0, LINE_SOFT)?;
     text(
-        g,
-        te,
-        "系统状态格",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        track_x,
-        602.0,
-        200.0,
-        theme::LH_LABEL,
-        FG,
+        g, te, "系统状态格", theme::FS_LABEL, theme::LH_LABEL, 400,
+        c.mag_slider.track.x, SYS_LABEL_Y, 200.0, theme::LH_LABEL, FG,
     )?;
-    for (i, line) in [
-        "左边的三项开关决定 Dock 右端常驻哪些格子：",
-        "音频看音量档位，网络看 Wi-Fi / 有线 / 未连接，",
-        "电量看剩余百分比（无电池的机器不出现）。",
-        "点音频、网络、电量格可打开对应页面并操作。",
-        "上面的预览只是示意图，不显示真实数值。",
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (i, line) in SYS_LINES.iter().enumerate() {
         text(
-            g,
-            te,
-            line,
-            theme::FS_HINT,
-            theme::LH_HINT,
-            400,
-            track_x,
-            628.0 + i as f32 * 19.0,
-            track_w,
-            theme::LH_HINT,
-            MUTED2,
+            g, te, line, theme::FS_HINT, theme::LH_HINT, 400,
+            c.mag_slider.track.x, SYS_FIRST_LINE_Y + i as f32 * SYS_LINE_PITCH,
+            c.mag_slider.track.w, theme::LH_HINT, MUTED2,
         )?;
     }
-
     Ok(())
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -932,5 +760,160 @@ mod tests {
         assert_eq!(lay.scale, 1.0);
         assert!((lay.bar.right - lay.bar.left - minicard_cards::dock::EMPTY_MIN_W).abs() < 0.01);
         assert_eq!(lay.index_at(STAGE.0 + STAGE.2 / 2.0, STAGE.1 + 81.2), None);
+    }
+
+    #[test]
+    fn fixed_header_and_add_button_do_not_move_with_scroll_at_min_windows() {
+        for h in [670.0_f32, 672.0] {
+            let l = Layout::new(992.0, h);
+            let s = scroll_spec(&l);
+            let c = controls(&l);
+            assert_eq!(c.header, minicard_ui::Rect::new(64.0, 30.0, 928.0, 62.0));
+            assert_eq!(c.add_button, minicard_ui::Rect::new(855.0, 38.9, 109.0, 34.0));
+            // `metrics` 仅用 target 影响 display_offset；固定几何与 target 无关。
+            let m0 = metrics(&l, 0.0);
+            let mmax = metrics(&l, s.max());
+            assert_eq!(m0.header, mmax.header);
+            assert_eq!(m0.add_button, mmax.add_button);
+            assert_eq!(m0.controls, mmax.controls);
+            assert!(s.max() > 0.0);
+            assert_eq!(s.viewport.y, VIEWPORT_TOP);
+            assert!(s.viewport.bottom() == h);
+        }
+    }
+
+    #[test]
+    fn scroll_range_is_derived_from_row_model_and_ends_exactly_at_max() {
+        let l670 = Layout::new(992.0, 670.0);
+        let l672 = Layout::new(992.0, 672.0);
+        let s670 = scroll_spec(&l670);
+        let s672 = scroll_spec(&l672);
+        assert_eq!(s670.max(), 98.0);
+        assert_eq!(s672.max(), 96.0);
+        let tall = Layout::new(992.0, 900.0);
+        assert_eq!(scroll_spec(&tall).max(), 0.0);
+        assert_eq!(scroll_spec(&tall).fade_strength(0.0), 0.0);
+
+        // 显示偏移随目标单调递增并在 max 精确夹住；不同窗口下同一行模型算出不同上限。
+        let mut prev = -1.0;
+        for t in [0.0, 20.0, 49.5, s670.max(), 999.0] {
+            let cur = s670.clamp(t);
+            assert!(cur >= prev);
+            prev = cur;
+        }
+        assert_eq!(s670.clamp(999.0), 98.0);
+        assert_eq!(s670.fade_strength(s670.max()), 0.0);
+        assert!(s670.fade_strength(0.0) > 0.0);
+    }
+
+    #[test]
+    fn last_battery_row_and_right_note_are_fully_visible_at_max_without_fade() {
+        for h in [670.0_f32, 672.0] {
+            let l = Layout::new(992.0, h);
+            let s = scroll_spec(&l);
+            let c = controls(&l);
+            let max = s.max();
+            let dy = -max; // 动画终点
+            let rows = left_rows();
+            let last = rows[7];
+            assert_eq!(last.id, Some(ID_SYS_BATTERY));
+            assert_eq!(last.title, "电量状态");
+            let mapped = |y: f32, hh: f32| {
+                let rr = s.map_rect(minicard_ui::Rect::new(c.left.x + 16.0, y, 360.0, hh), dy);
+                rr.intersect(s.viewport)
+            };
+            let title = mapped(last.y, 20.0);
+            let hint = mapped(last.y + 20.0 + 2.0, 20.0);
+            let sw_content = r(c.switch_x, last.y + 9.5, 38.0, 23.0);
+            let sw = s.map_rect(sw_content, dy);
+            assert_eq!(title.h, 20.0, "标题不能被视口裁掉");
+            assert_eq!(hint.h, 20.0, "说明不能被视口裁掉");
+            assert_eq!(sw.h, 23.0, "开关不能被视口裁掉");
+            assert!(sw.bottom() <= h && sw.y >= s.viewport.y);
+            assert_eq!(s.fade_strength(max), 0.0, "到 max 渐隐必须精确为 0，不能靠 CG 盖字");
+
+            // 模型自身：每行标题/说明不与下一行或分隔线相交；末块底保留 16 呼吸。
+            for (i, row_def) in rows.iter().enumerate() {
+                assert!(row_def.y + 20.0 <= row_def.y + ROW_HINT_DY, "row {i} 标题与说明重叠");
+                assert!(row_def.y + ROW_HINT_DY + 20.0 < row_def.y + ROW_SEP_DY + 1.0);
+                if i + 1 < rows.len() {
+                    assert!(row_def.y + ROW_SEP_DY < rows[i + 1].y, "row {i} 分隔线压到下一行");
+                }
+            }
+            assert_eq!(last.y + ROW_HINT_DY + 20.0, 752.0);
+            assert_eq!(CONTENT_BOTTOM - 16.0 >= 752.0, true);
+            assert_eq!(CONTENT_BOTTOM, c.left.bottom());
+            assert_eq!(CONTENT_BOTTOM, c.right.bottom());
+
+            // 右卡五行说明步距 ≥ 行高，最后一行底 752 也在内容底内。
+            assert!(SYS_LINE_PITCH >= theme::LH_HINT);
+            let last_line_bottom = SYS_FIRST_LINE_Y + (SYS_LINES.len() - 1) as f32 * SYS_LINE_PITCH + theme::LH_HINT;
+            assert_eq!(last_line_bottom, 752.0);
+            assert!(last_line_bottom <= CONTENT_BOTTOM - 16.0 + 0.01);
+            assert!(SYS_LABEL_Y + theme::LH_LABEL <= SYS_FIRST_LINE_Y);
+        }
+    }
+
+    #[test]
+    fn dock_slider_paint_track_and_hit_drag_rect_are_one_spec() {
+        let l = Layout::new(992.0, 670.0);
+        let c = controls(&l);
+        for (slider, row_y) in [(c.size_slider, SLIDER_ROW1_Y), (c.mag_slider, SLIDER_ROW1_Y + SLIDER_ROW_PITCH)] {
+            assert_eq!(slider.track.y, row_y + SLIDER_TRACK_DY);
+            assert_eq!(slider.track.h, SLIDER_TRACK_H);
+            // 绘制命中 = 外壳拖动：轨道左右各 8、上下各 16。
+            assert_eq!(slider.hit.x, slider.track.x - 8.0);
+            assert_eq!(slider.hit.w, slider.track.w + 16.0);
+            assert_eq!(slider.hit.y + slider.hit.h * 0.5, slider.track.y + slider.track.h * 0.5);
+            assert_eq!((slider.hit.y, slider.hit.h), (row_y + 16.0, SLIDER_HIT_H));
+            // 边缘内外和端点分数都有效，出界按端点夹取。
+            assert_eq!(slider.fraction(slider.hit.x), 0.0);
+            assert_eq!(slider.fraction(slider.track.x), 0.0);
+            assert!(slider.fraction(slider.track.x + 1.0) > 0.0);
+            assert!(slider.fraction(slider.track.right() - 1.0) < 1.0);
+            assert_eq!(slider.fraction(slider.hit.right()), 1.0);
+            assert_eq!(slider.fraction(-9999.0), 0.0);
+            assert_eq!(slider.fraction(9999.0), 1.0);
+        }
+        // 通过实际 HitTable 对账：命中盒中心返回自身 ID；点轨道外 7px 仍在盒内。
+        let mut hits = HitTable::default();
+        hits.push(Hit { id: ID_SIZE, rect: c.size_slider.hit, clip: None, z: 95 });
+        hits.push(Hit { id: ID_MAG, rect: c.mag_slider.hit, clip: None, z: 95 });
+        let s = c.size_slider;
+        assert_eq!(hits.hit_at(s.track.right() + 7.0, s.track.y + 2.0), Some(ID_SIZE));
+        assert_eq!(hits.hit_at(s.track.x - 7.0, s.track.y + 2.0), Some(ID_SIZE));
+        assert_eq!(hits.hit_at(s.track.right() + 9.0, s.track.y + 2.0), None);
+    }
+
+    #[test]
+    fn dock_helpers_handle_offset_hover_and_invalid_legacy_values() {
+        let l = Layout::new(992.0, 670.0);
+        let c = controls(&l);
+        let s = scroll_spec(&l);
+        let off = 51.0;
+        let dy = s.display_dy(off, 0.0);
+        for row_def in left_rows().into_iter().filter_map(|r| r.id.map(|id| (id, r))) {
+            let content = r(c.switch_x, row_def.1.y + 9.5, 38.0, 23.0);
+            let mut hits = HitTable::default();
+            hits.set_offset(0.0, dy);
+            hits.set_clip(Some(s.viewport));
+            hits.push(Hit { id: row_def.0, rect: content, clip: None, z: 100 });
+            let drawn = s.map_rect(content, dy);
+            let cx = drawn.x + drawn.w * 0.5;
+            let cy = drawn.y + drawn.h * 0.5;
+            if cy >= s.viewport.y && cy < s.viewport.bottom() {
+                assert_eq!(hits.hit_at(cx, cy), Some(row_def.0), "滚动后静止指针必须按新命中重算 hover");
+            } else {
+                assert_eq!(hits.hit_at(cx, cy), None);
+            }
+        }
+        for (raw, expect) in [(0, 32), (1, 32), (35, 32), (36, 32), (37, 40), (48, 48), (64, 56), (255, 56)] {
+            assert_eq!(normalize_dock_size(raw), expect);
+        }
+        let d = dock_of(30);
+        let lay = preview_layout(&d, 255, 180, false, false, false, false, STAGE);
+        assert_eq!(lay.dock.items.len(), MAX_ICONS as usize);
+        assert!(lay.geo.cx.len() <= MAX_ICONS as usize);
+        assert_eq!((lay.dock.size, lay.dock.mag), (56, 100));
     }
 }

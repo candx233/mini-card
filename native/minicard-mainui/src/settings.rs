@@ -1,6 +1,8 @@
 //! 设置页（P1 第五屏）：启动/窗口/通知/城市/热键。
 
 use minicard_draw::text::TextEngine;
+use minicard_draw::layout::TextSpec;
+use minicard_draw::text::{draw_text, Mode};
 use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable};
 use windows::core::Result;
@@ -55,6 +57,28 @@ fn button(
     w: f32,
     label: &str,
 ) -> Result<()> {
+    button_ex(g, te, st, id, x, y, w, label, false)
+}
+
+fn button_ex(
+    g: &Gfx,
+    te: &TextEngine,
+    st: &MainState,
+    id: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: &str,
+    disabled: bool,
+) -> Result<()> {
+    if disabled {
+        fill(g, x, y, w, 32.0, 7.0, (239, 242, 246))?;
+        stroke(g, x, y, w, 32.0, 7.0, theme::LINE_SOFT, 1.0)?;
+        return text_aligned(
+            g, te, label, theme::FS_HINT, theme::LH_HINT, 400, 2,
+            x, y + 6.0, w, theme::LH_HINT, theme::MUTED2,
+        );
+    }
     let pressed = st.pressed == Some(id);
     let h = crate::anim::hover(id, st.hover == Some(id));
     let bg = mix(PANEL, (250, 251, 252), h);
@@ -76,6 +100,26 @@ fn button(
         theme::LH_HINT,
         mix(MUTED, FG, if pressed { 1.0 } else { h }),
     )
+}
+
+/// 动态摘要允许显式省略号（固定文案不靠它过关）：超宽时真实末尾出现三点。
+#[allow(clippy::too_many_arguments)]
+fn text_ellipsis(
+    g: &Gfx,
+    te: &TextEngine,
+    s: &str,
+    size: f32,
+    line: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    col: Rgb,
+) -> Result<()> {
+    let mut spec = TextSpec::new(s, size, line);
+    spec.weight = 400;
+    draw_text(g, &spec, x, y, w, h, Mode::Ellipsis, theme::color(col), te)?;
+    Ok(())
 }
 
 /// 固定页头（S2）：滚动时标题不跟着走，内容在 y=90 以下滚动。
@@ -414,84 +458,114 @@ pub fn paint_content(
         theme::LH_LABEL,
         FG,
     )?;
-    let weather_line = if data.weather.empty {
-        format!("手动指定 · {} · 等待天气数据", st.city)
-    } else if data.weather.error {
-        format!("手动指定 · {} · 数据异常，稍后重试", st.city)
+    let (weather_line, weather_col) = if let Some(msg) = st.weather_lookup.message.as_deref() {
+        let col = if st.weather_lookup.tone == Some(crate::state::WeatherTone::Error) {
+            theme::DANGER
+        } else {
+            MUTED2
+        };
+        (msg.to_string(), col)
     } else {
-        format!(
-            "手动指定 · {} · {:.0}° {} · 湿度 {}%",
-            data.weather.city,
-            data.weather.temp.unwrap_or(0.0),
-            data.weather.air.clone().unwrap_or_else(|| "—".into()),
-            data.weather.humidity.unwrap_or(0)
-        )
+        let auto = st.city.trim().is_empty() || st.city == "自动检测";
+        let prefix = if auto { "自动检测" } else { "手动指定" };
+        let shown_city = if data.weather.empty {
+            if auto { String::new() } else { st.city.clone() }
+        } else {
+            data.weather.city.clone()
+        };
+        let line = if data.weather.empty {
+            if shown_city.is_empty() {
+                format!("{prefix} · 等待天气数据")
+            } else {
+                format!("{prefix} · {shown_city} · 等待天气数据")
+            }
+        } else if data.weather.error {
+            format!("{prefix} · {shown_city} · 数据异常，稍后重试")
+        } else {
+            format!(
+                "{prefix} · {} · {:.0}° {} · 湿度 {}%",
+                shown_city,
+                data.weather.temp.unwrap_or(0.0),
+                data.weather.air.clone().unwrap_or_else(|| "—".into()),
+                data.weather.humidity.unwrap_or(0)
+            )
+        };
+        (line, MUTED2)
     };
-    text(
+    text_ellipsis(
         g,
         te,
         &weather_line,
         theme::FS_HINT,
         theme::LH_HINT,
-        400,
         inner,
         564.0,
         500.0,
         theme::LH_HINT,
-        MUTED2,
+        weather_col,
     )?;
-    let city_x = right - 348.0;
+    let city_box = crate::edit::city_box_rect(l);
+    let city_style = crate::edit::EditStyle::city();
+    let city_x = city_box.x;
+    let city_y = city_box.y;
     let search_btn_x = right - 180.0;
     let auto_btn_x = right - 113.0;
-    fill(g, city_x, 547.0, 160.0, 32.0, 7.0, (246, 247, 249))?;
-    stroke(g, city_x, 547.0, 160.0, 32.0, 7.0, LINE, 1.0)?;
+    fill(g, city_x, city_y, city_box.w, city_box.h, city_style.radius, city_style.background)?;
+    stroke(g, city_x, city_y, city_box.w, city_box.h, city_style.radius, city_style.border, 1.0)?;
     let (q, qc) = if st.city_input.is_empty() {
         ("搜索城市，如 绍兴", MUTED2)
     } else {
         (st.city_input.as_str(), FG)
     };
-    text(
-        g,
-        te,
-        q,
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        city_x + 12.0,
-        553.0,
-        140.0,
-        theme::LH_HINT,
-        qc,
-    )?;
-    button(g, te, st, ID_CITY_SEARCH, search_btn_x, 547.0, 59.0, "搜索")?;
-    button(
-        g,
-        te,
-        st,
-        ID_CITY_AUTO,
-        auto_btn_x,
-        547.0,
-        88.0,
-        "自动检测",
-    )?;
+    // 编辑期间静态文字让位给原生 EDIT；原生框使用同一 EditSpec 的矩形/字号/底色/内边距。
+    if !crate::edit::is_editing(st, crate::edit::EditTarget::City) {
+        text_aligned(
+            g,
+            te,
+            q,
+            city_style.font_size_dip,
+            city_style.line_height_dip,
+            400,
+            if city_style.align_right { 1 } else { 0 },
+            city_x + city_style.pad_x_dip,
+            city_y + (city_box.h - city_style.line_height_dip) * 0.5,
+            city_box.w - city_style.pad_x_dip * 2.0,
+            city_style.line_height_dip,
+            qc,
+        )?;
+    }
+    let busy = st.weather_lookup.is_searching();
+    let auto_busy = matches!(st.weather_lookup.phase, crate::state::WeatherLookupPhase::Searching { auto: true, .. });
+    if busy {
+        button_ex(g, te, st, ID_CITY_SEARCH, search_btn_x, 547.0, 59.0, "搜索中", true)?;
+        button_ex(
+            g, te, st, ID_CITY_AUTO, auto_btn_x, 547.0, 88.0,
+            if auto_busy { "定位中…" } else { "自动检测" }, true,
+        )?;
+    } else {
+        button(g, te, st, ID_CITY_SEARCH, search_btn_x, 547.0, 59.0, "搜索")?;
+        button(g, te, st, ID_CITY_AUTO, auto_btn_x, 547.0, 88.0, "自动检测")?;
+    }
     hits.push(Hit {
         id: ID_CITY_INPUT,
         rect: r(city_x, 547.0, 160.0, 32.0),
         clip: None,
         z: 90,
     });
-    hits.push(Hit {
-        id: ID_CITY_SEARCH,
-        rect: r(search_btn_x, 547.0, 59.0, 32.0),
-        clip: None,
-        z: 90,
-    });
-    hits.push(Hit {
-        id: ID_CITY_AUTO,
-        rect: r(auto_btn_x, 547.0, 88.0, 32.0),
-        clip: None,
-        z: 90,
-    });
+    if !busy {
+        hits.push(Hit {
+            id: ID_CITY_SEARCH,
+            rect: r(search_btn_x, 547.0, 59.0, 32.0),
+            clip: None,
+            z: 90,
+        });
+        hits.push(Hit {
+            id: ID_CITY_AUTO,
+            rect: r(auto_btn_x, 547.0, 88.0, 32.0),
+            clip: None,
+            z: 90,
+        });
+    }
     fill(g, inner, 596.2, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
 
     text(

@@ -1038,13 +1038,13 @@ pub struct Intent {
 /// 意图的语义（`op` 字符串 ↔ 枚举，一一对应）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
-    /// `card.enable`：按绝对目标值设卡片的启用状态（壳的主界面「显示在桌面」/ 添加面板）
+    /// `card.enable`：按绝对目标值设卡片的启用状态（主界面「显示在桌面」）
     CardEnable {
         id: Option<String>,
         kind: Option<CardKind>,
         enabled: bool,
     },
-    /// `card.add`：新建一张卡（添加面板「添加」缺记录时用；同 id 重放只替换不重复建）
+    /// `card.add`：新建一张卡（模板预览打开「显示在桌面」时用；同 id 重放只替换不重复建）
     CardAdd {
         card: CardInstance,
         insert: Option<usize>,
@@ -1315,12 +1315,17 @@ impl Op {
             }
             Op::DockReplace { dock } => cfg.dock = dock.clone(),
             Op::DockItemAdd { item, insert } => {
-                // 幂等：同路径已存在就不再塞一条
+                // 幂等两层：
+                // ① 非空稳定 id 已存在（应用列表按启动目标派生 id，双击/过期视图重放）；
+                // ② 同路径已存在——斜杠/大小写/尾部分隔符不影响比较。
+                let norm = |p: &str| p.trim().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+                let want = norm(&item.path);
                 if cfg
                     .dock
                     .items
                     .iter()
-                    .any(|it| it.path.eq_ignore_ascii_case(&item.path))
+                    .any(|it| (!item.id.is_empty() && it.id == item.id)
+                        || norm(&it.path) == want)
                 {
                     return Ok(());
                 }
@@ -1796,8 +1801,8 @@ pub fn enqueue(op: Op) -> Result<u64, String> {
 
 /// 某条意图（按 `enqueue` 返回的 seq）是否已经**失败**（被消费方移进了 `inbox/failed/`）。
 ///
-/// 壳的添加面板拿它做 pending 确认的另一半口径：消费成功看渲染游标是否越过 seq，
-/// 文件出现在 `failed/` 就是失败、要把按钮从忙态放回来并按盘上真值刷新。不读文件内容、
+/// 壳的显隐 pending 拿它做确认的另一半口径：消费成功看渲染游标是否越过 seq，
+/// 文件出现在 `failed/` 就是失败、要撤掉目标态并按盘上真值刷新。不读文件内容、
 /// 不拿锁，只按文件名前缀判断——失败目录里的意图不会再被任何人等。
 pub fn intent_failed(seq: u64) -> bool {
     let prefix = format!("{seq:010}-");
@@ -2298,6 +2303,53 @@ divider_before = true
         });
     }
 
+    /// 应用列表双击/陈旧视图重放：同稳定 id 或同启动路径（大小写/斜杠不同）只插入一条。
+    #[test]
+    fn dock_item_add_is_idempotent_by_stable_id_and_normalized_path() {
+        let mut cfg = Config::default();
+        cfg.dock.items.clear();
+        let first = Op::DockItemAdd {
+            item: DockItem {
+                id: "app-0123456789abcdef".into(),
+                name: "演示应用".into(),
+                path: r"C:\Apps\Demo.exe".into(),
+                args: "--profile work".into(),
+                ..Default::default()
+            },
+            insert: Some(0),
+        };
+        first.apply(&mut cfg).unwrap();
+        first.apply(&mut cfg).unwrap();
+        assert_eq!(cfg.dock.items.len(), 1, "同 id 重复提交不新增");
+        // 旧调用方生成别的 id、路径写法也不同：规范化后仍是同一条。
+        let same_path = Op::DockItemAdd {
+            item: DockItem {
+                id: "legacy-different-id".into(),
+                name: "Demo".into(),
+                path: "c:/apps/demo.EXE".into(),
+                ..Default::default()
+            },
+            insert: None,
+        };
+        same_path.apply(&mut cfg).unwrap();
+        assert_eq!(cfg.dock.items.len(), 1, "同路径大小写/斜杠不同仍幂等");
+        assert_eq!(cfg.dock.items[0].name, "演示应用");
+        assert_eq!(cfg.dock.items[0].id, "app-0123456789abcdef");
+        // 不同目标正常加入；insert=0 仍由调用方掌控（主界面传回收站前下标）。
+        let other = Op::DockItemAdd {
+            item: DockItem {
+                id: "app-fedcba9876543210".into(),
+                name: "另一个应用".into(),
+                path: r"C:\Apps\Other.exe".into(),
+                ..Default::default()
+            },
+            insert: Some(0),
+        };
+        other.apply(&mut cfg).unwrap();
+        assert_eq!(cfg.dock.items.len(), 2);
+        assert_eq!(cfg.dock.items[0].name, "另一个应用");
+    }
+
     /// 幂等：同一批意图重复消费不会生效第二次（模拟「落盘成功、删文件前被杀」）。
     #[test]
     fn applied_seq_prevents_replay() {
@@ -2783,7 +2835,7 @@ divider_before = true
         });
     }
 
-    /// 添加面板的 `card.add`（0.1.7 B2）：壳直接投意图（不经 load→改→save 差量），
+    /// 模板预览打开时的 `card.add`：壳直接投意图（不经 load→改→save 差量），
     /// 绘制进程消费后卡片真的落盘；同一条意图重放（同 id 再投一次）只替换、不重复建卡；
     /// 随后 `card.enable{enabled:false}` 按 id 把它关掉。顺带钉住 `intent_failed` 的口径。
     #[test]

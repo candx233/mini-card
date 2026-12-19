@@ -5,30 +5,34 @@
 //!
 //! 0.1.6 起主界面**只有原生一条路**：运行时不再创建任何 WebView 窗口。
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use minicard_core::config::{enqueue, CardInstance, CardKind, Config, Op, managed_index};
+use minicard_core::config::{enqueue, CardInstance, Config};
 use minicard_core::data::{DataSnapshot, SharedSnap};
 use minicard_core::media::MusicSnap;
 use minicard_core::weather::WeatherSnap;
 use minicard_draw::image::Image;
 use minicard_draw::text::TextEngine;
 use minicard_mainui::{
-    add_panel, appearance, desk, dock, settings, CardPending, Layout, MainState, Page,
-    PreviewData, NAV_ITEMS,
+    appearance, data::plan_visibility_intent, desk, dock, settings, CardPending, Layout,
+    MainState, Page, PreviewData, NAV_ITEMS,
 };
+use minicard_mainui::edit::{self, EditSpec, EditStyle, EditTarget};
+use minicard_mainui::state::pending_slot_for;
+use minicard_mainui::app_dialog::{self, AppDialogPhase, AppDialogRow, AppDialogView};
 use minicard_mainui::desk::Anim;
 use minicard_shell::gfx::{BackdropMode, Gfx};
 use minicard_ui::HitTable;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, SetWindowRgn,
-    ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
+    ClientToScreen, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, FillRect,
+    SetBkColor, SetTextColor, SetWindowRgn, ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
+    OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -54,6 +58,100 @@ const WM_APP_REFRESH: u32 = WM_APP + 0x205;
 const WM_APP_CLOSE_EDIT: u32 = WM_APP + 0x206;
 const WM_APP_SAVE: u32 = WM_APP + 0x207;
 const WM_APP_UPDATE: u32 = WM_APP + 0x208;
+const WM_APP_APPS_EVENT: u32 = WM_APP + 0x209;
+const WM_APP_WEATHER_EVENT: u32 = WM_APP + 0x20a;
+
+/// 「添加应用到 Dock」外壳异步状态：扫描/图标 worker 只投事件，不碰窗口状态；
+/// 代次不符/弹层已关的事件直接丢弃。绘制走只读的 `AppDialogView`。
+struct AppDialogState {
+    open: bool,
+    generation: u64,
+    phase: AppDialogPhase,
+    items: Vec<crate::installed_apps::InstalledApp>,
+    icons: HashMap<String, Option<Arc<Image>>>,
+    pending_key: Option<String>,
+    row_errors: HashMap<String, String>,
+    error: String,
+    scroll: f32,
+}
+
+impl Default for AppDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            generation: 0,
+            phase: AppDialogPhase::Loading,
+            items: Vec::new(),
+            icons: HashMap::new(),
+            pending_key: None,
+            row_errors: HashMap::new(),
+            error: String::new(),
+            scroll: 0.0,
+        }
+    }
+}
+
+enum AppBackendEvent {
+    Scanned {
+        generation: u64,
+        result: Result<Vec<crate::installed_apps::InstalledApp>, String>,
+    },
+    Icon {
+        generation: u64,
+        key: String,
+        icon: Option<Arc<Image>>,
+    },
+}
+
+static APP_EVENTS: Mutex<Vec<AppBackendEvent>> = Mutex::new(Vec::new());
+static APP_ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn push_app_event(ev: AppBackendEvent) {
+    if let Ok(mut q) = APP_EVENTS.lock() {
+        q.push(ev);
+    }
+    let main = HWND_MAIN.load(Ordering::Relaxed);
+    if main != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(main as *mut core::ffi::c_void)), WM_APP_APPS_EVENT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn spawn_installed_scan(generation: u64) {
+    APP_ACTIVE_GEN.store(generation, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let result = match crate::installed_apps::programs_roots() {
+            roots if roots.is_empty() => Err("未找到开始菜单 Programs 目录".to_string()),
+            roots => crate::installed_apps::scan_installed_apps(&roots),
+        };
+        if APP_ACTIVE_GEN.load(Ordering::SeqCst) == generation {
+            push_app_event(AppBackendEvent::Scanned { generation, result });
+        }
+    });
+}
+
+fn spawn_app_icon_load(generation: u64, apps: Vec<crate::installed_apps::InstalledApp>) {
+    std::thread::spawn(move || {
+        for app in apps {
+            if APP_ACTIVE_GEN.load(Ordering::SeqCst) != generation {
+                break;
+            }
+            let item = crate::installed_apps::app_icon_request(&app);
+            let icon = crate::dock::ensure_icon(&item)
+                .and_then(|p| minicard_mainui::imgcache::load_file(&p))
+                .map(|img| Arc::new(minicard_draw::image::downscale(&img, 64)));
+            if APP_ACTIVE_GEN.load(Ordering::SeqCst) != generation {
+                break;
+            }
+            push_app_event(AppBackendEvent::Icon {
+                generation,
+                key: app.key.clone(),
+                icon,
+            });
+        }
+    });
+}
 
 #[derive(Clone, Default)]
 struct UpdateUi {
@@ -77,72 +175,13 @@ fn settings_scroll_max(h: f32) -> f32 {
     (792.0 + 16.0 - h).max(0.0)
 }
 
-/// Dock 页内容底 = 左右控制卡底（`minicard_mainui::dock::CONTENT_BOTTOM`，E 段加三行状态开关后变高）；
-/// 视口从 y=30 开始。与 `desk.rs` 的滚动/渐隐共用同一常量，别两处各写一个数。
-fn dock_scroll_max(h: f32) -> f32 {
-    (minicard_mainui::dock::CONTENT_BOTTOM - h).max(0.0)
+/// 外壳不自己算 Dock 可滚上限：只转调 `mainui::dock::scroll_spec`。
+fn dock_scroll_max(w: f32, h: f32) -> f32 {
+    dock::scroll_spec(&Layout::new(w, h)).max()
 }
 
-fn default_refresh(kind: &CardKind) -> u64 {
-    match kind {
-        CardKind::Disks => 5000,
-        CardKind::Weather | CardKind::Calendar => 60_000,
-        _ => 1000,
-    }
-}
-
-/// 添加面板一行点击的决策（纯函数）：按盘上真值算出**绝对目标态**与要投的意图，
-/// 返回 `(目标启用态, 意图)`。
-///
-/// - 已有启用记录 → `card.enable{enabled:false}`（按 id 精确定位，重复卡种也只关第一张启用的）；
-/// - 只有禁用记录 → `card.enable{enabled:true}` 把它重新启用（位置/待办原样保留，不新建）；
-/// - 完全没有记录 → `card.add` 新建一张（壳生成 id，冲突/重放由绘制侧按 id 幂等吸收）。
-///
-/// 不再是旧卡片库的「读盘取反」：目标态在这里一次算定，投递后由 pending 拦住重复点击，
-/// 绘制进程再忙/重启按 seq 顺序吃意图，最终一致且不会多建卡或点反状态。
-fn plan_card_action(cfg: &Config, kind: &CardKind, now_ms: u64) -> (bool, Op) {
-    let enabled_rec = cfg.cards.iter().find(|c| &c.kind == kind && c.enabled);
-    let any_rec = cfg.cards.iter().find(|c| &c.kind == kind);
-    match (enabled_rec, any_rec) {
-        (Some(rec), _) => (
-            false,
-            Op::CardEnable {
-                id: Some(rec.id.clone()),
-                kind: Some(kind.clone()),
-                enabled: false,
-            },
-        ),
-        (None, Some(rec)) => (
-            true,
-            Op::CardEnable {
-                id: Some(rec.id.clone()),
-                kind: Some(kind.clone()),
-                enabled: true,
-            },
-        ),
-        (None, None) => {
-            let n = cfg.cards.len() as f32;
-            let slug = format!("{kind:?}").to_lowercase();
-            let card = CardInstance {
-                id: format!("{slug}-{now_ms}"),
-                kind: kind.clone(),
-                enabled: true,
-                size: kind.default_size(),
-                pos: [80.0 + n * 26.0, 80.0 + n * 26.0],
-                refresh_ms: default_refresh(kind),
-                pinned: false,
-                show_gpu: true,
-                warn90: true,
-                todo: Vec::new(),
-            };
-            (true, Op::CardAdd { card, insert: None })
-        }
-    }
-}
-
-/// 卡片集合指纹（id + 启用态 + 几何）：添加面板打开期间用它察觉「绘制进程已把意图
-/// 落盘/外部改了卡片」，变化就重读配置刷新面板与底页。只在面板打开/有 pending
-/// 时每秒算一次（1s 数据拍里），不做常态轮询。
+/// 卡片集合指纹（id + 启用态 + 几何）：主窗打开期间用它察觉绘制进程已把意图落盘
+/// 或外部改了卡片，变化就重读配置、按新真值重建统一卡堆并按同类型优先保住选择。
 fn cards_fingerprint(cards: &[CardInstance]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -153,6 +192,9 @@ fn cards_fingerprint(cards: &[CardInstance]) -> u64 {
         c.size[1].to_bits().hash(&mut h);
         c.pos[0].to_bits().hash(&mut h);
         c.pos[1].to_bits().hash(&mut h);
+        c.pinned.hash(&mut h);
+        c.refresh_ms.hash(&mut h);
+        c.todo.len().hash(&mut h);
     }
     h.finish()
 }
@@ -160,11 +202,44 @@ fn cards_fingerprint(cards: &[CardInstance]) -> u64 {
 /// 数据 plumbing（A1 去 Tauri State）：主进程启动时注入，与旧 `app.manage(...)` 同口径；
 /// 未注入或读锁失败时快照返回 default / 天气返回 None，不 panic。
 static SNAP: OnceLock<SharedSnap> = OnceLock::new();
-static WEATHER: OnceLock<crate::weather::SharedWeather> = OnceLock::new();
+static WEATHER_SERVICE: OnceLock<Arc<crate::weather::WeatherService>> = OnceLock::new();
 
-pub fn install_data_sources(snap: SharedSnap, weather: crate::weather::SharedWeather) {
+enum WeatherUiMsg {
+    SearchDone {
+        generation: u64,
+        query: String,
+        outcome: minicard_core::weather::SearchOutcome,
+    },
+}
+
+static WEATHER_UI_MSGS: Mutex<Vec<WeatherUiMsg>> = Mutex::new(Vec::new());
+
+/// worker 只往无锁队列推消息并唤醒 UI 线程；不等待、不轮询、不直接改状态。
+fn push_weather_ui(msg: WeatherUiMsg) {
+    if let Ok(mut q) = WEATHER_UI_MSGS.lock() {
+        q.push(msg);
+    }
+    notify_weather_event();
+}
+
+pub(crate) fn notify_weather_event() {
+    let main = HWND_MAIN.load(Ordering::Relaxed);
+    if main != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(main as *mut core::ffi::c_void)),
+                WM_APP_WEATHER_EVENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+pub fn install_data_sources(snap: SharedSnap, weather: Arc<crate::weather::WeatherService>) {
     let _ = SNAP.set(snap);
-    let _ = WEATHER.set(weather);
+    weather.set_wake(Arc::new(notify_weather_event));
+    let _ = WEATHER_SERVICE.set(weather);
 }
 
 static HWND_MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -545,21 +620,28 @@ struct EditCtx {
     edit: HWND,
     font: HFONT,
     brush: HBRUSH,
-    target: u32,
+    target: EditTarget,
+    style: EditStyle,
+    dpi: f32,
 }
 
-/// 编辑框浮窗的客户区物理像素矩形 `(x, y, w, h)`。
-///
-/// `rect` 来自布局/命中表，单位是 DIP。`ClientToScreen` 只搬原点、不改尺寸，
-/// 所以必须在进 Win32 之前先乘 `dpi / 96`；否则 125%/150% 下浮窗会偏左上、变小。
-fn edit_rect_px(rect: D2D_RECT_F, dpi: f32) -> (i32, i32, i32, i32) {
-    let s = dpi.max(96.0) / 96.0;
-    (
-        (rect.left * s).round() as i32,
-        (rect.top * s).round() as i32,
-        (((rect.right - rect.left) * s).round() as i32 - 2).max(1),
-        (((rect.bottom - rect.top) * s).round() as i32 - 2).max(1),
-    )
+fn colorref((r, g, b): (u8, u8, u8)) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+/// GDI 字体高度（逻辑单位，负 = 字符框高度），与静态 D2D 的 14/20 正文字号同源。
+fn edit_font_height_px(style: &EditStyle, dpi: f32) -> i32 {
+    -((style.font_size_dip * dpi.max(96.0) / 96.0).round() as i32).max(1)
+}
+
+/// `EM_SETMARGINS` 的左右内边距打包（物理像素，低字左、高字右），与静态框 pad 同源。
+fn edit_margin_lparam(style: &EditStyle, dpi: f32) -> u32 {
+    let p = (style.pad_x_dip * dpi.max(96.0) / 96.0).round().clamp(0.0, 1024.0) as u32;
+    (p & 0xffff) | ((p & 0xffff) << 16)
+}
+
+fn edit_region_diameter(style: &EditStyle, dpi: f32) -> i32 {
+    ((style.radius * 2.0 * dpi.max(96.0) / 96.0).round() as i32).max(1)
 }
 
 /// 主窗收到 `WM_ACTIVATE(WA_INACTIVE)` 时，是否该提交并关掉编辑框。
@@ -646,7 +728,6 @@ struct NativeMain {
     hover: Option<u32>,
     pressed: Option<u32>,
     edit: Option<EditCtx>,
-    edit_rect: D2D_RECT_F,
     field_text: String,
     last_bounds_save: Instant,
     frame_count: u64,
@@ -660,6 +741,7 @@ struct NativeMain {
     /// 绘制进程按 config mtime 热载并逐帧补间，滑杆拖动即可实时看到白纱/模糊变化
     /// （2026-12-06 用户：以前只在松手时落盘 + 重启绘制进程，卡片会消失再出现）。
     last_glass_save: Option<Instant>,
+    app_dialog: AppDialogState,
 }
 
 unsafe fn create_window() -> windows::core::Result<HWND> {
@@ -807,14 +889,14 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         hover: None,
         pressed: None,
         edit: None,
-        edit_rect: D2D_RECT_F::default(),
         field_text: String::new(),
         last_bounds_save: Instant::now(),
         frame_count: 0,
         deck_acc: 0.0,
         deck_wheel_at: None,
         deck_lock_until: None,
-        last_glass_save: None,
+            last_glass_save: None,
+            app_dialog: AppDialogState::default(),
         dock_recycle_full: minicard_core::recycle::is_full(),
     });
     let ptr = Box::into_raw(me);
@@ -841,7 +923,227 @@ fn ptr(hwnd: HWND) -> *mut NativeMain {
 }
 
 impl NativeMain {
+    fn current_page_dy(&self) -> f32 {
+        match &self.anim {
+            Some(a) => {
+                let t = a.t0.elapsed().as_secs_f32() / PAGE_ANIM_SECS;
+                if t >= 1.0 {
+                    0.0
+                } else {
+                    6.0 * (1.0 - ease_out(t))
+                }
+            }
+            None => 0.0,
+        }
+    }
+
+    fn edit_spec_for(&self, target: EditTarget) -> Option<EditSpec> {
+        let l = Layout::new(self.gfx.w, self.gfx.h);
+        edit::spec_current(&l, &self.state, target, self.current_page_dy())
+    }
+
+    fn sync_app_dialog_view(&mut self) {
+        if !self.app_dialog.open {
+            self.state.app_dialog.open = false;
+            return;
+        }
+        let l = Layout::new(self.gfx.w, self.gfx.h);
+        let count = self.app_dialog.items.len();
+        self.app_dialog.scroll = app_dialog::clamp_scroll(self.app_dialog.scroll, count, &l);
+        // 「已添加」永远按当前 Dock 真值重算（外壳内存配置随保存/刷新更新），不是按钮记忆。
+        let added_keys: std::collections::HashSet<String> = self
+            .app_dialog
+            .items
+            .iter()
+            .filter(|a| crate::installed_apps::is_app_in_dock(a, &self.config.dock))
+            .map(|a| a.key.clone())
+            .collect();
+        let rows = self
+            .app_dialog
+            .items
+            .iter()
+            .map(|a| AppDialogRow {
+                key: a.key.clone(),
+                name: a.name.clone(),
+                icon: self.app_dialog.icons.get(&a.key).and_then(|o| o.clone()),
+            })
+            .collect();
+        self.state.app_dialog = AppDialogView {
+            open: true,
+            phase: self.app_dialog.phase,
+            items: rows,
+            added_keys,
+            pending_key: self.app_dialog.pending_key.clone(),
+            row_errors: self.app_dialog.row_errors.clone(),
+            error: self.app_dialog.error.clone(),
+            scroll: self.app_dialog.scroll,
+        };
+    }
+
+    fn begin_app_scan(&mut self, generation: u64) {
+        self.app_dialog.open = true;
+        self.app_dialog.generation = generation;
+        self.app_dialog.phase = AppDialogPhase::Loading;
+        self.app_dialog.items.clear();
+        self.app_dialog.icons.clear();
+        self.app_dialog.pending_key = None;
+        self.app_dialog.row_errors.clear();
+        self.app_dialog.error.clear();
+        self.app_dialog.scroll = 0.0;
+        spawn_installed_scan(generation);
+    }
+
+    fn open_app_dialog(&mut self) {
+        if self.app_dialog.open {
+            return;
+        }
+        self.hover = None;
+        self.pressed = None;
+        self.state.hover = None;
+        self.state.pressed = None;
+        let generation = self.app_dialog.generation.wrapping_add(1).max(1);
+        self.begin_app_scan(generation);
+        self.sync_app_dialog_view();
+        let _ = self.paint();
+    }
+
+    fn retry_app_dialog(&mut self) {
+        if !self.app_dialog.open || self.app_dialog.phase != AppDialogPhase::Error {
+            return;
+        }
+        let generation = self.app_dialog.generation.wrapping_add(1).max(1);
+        self.begin_app_scan(generation);
+        self.sync_app_dialog_view();
+        let _ = self.paint();
+    }
+
+    fn close_app_dialog(&mut self) {
+        if !self.app_dialog.open {
+            return;
+        }
+        self.app_dialog.open = false;
+        APP_ACTIVE_GEN.store(0, Ordering::SeqCst);
+        self.hover = None;
+        self.pressed = None;
+        self.state.hover = None;
+        self.state.pressed = None;
+        // 只关弹层：底页 dock_scroll / settings_scroll 原样保留，不退出主界面。
+        self.sync_app_dialog_view();
+        let _ = self.paint();
+    }
+
+    fn handle_app_events(&mut self) {
+        let events: Vec<AppBackendEvent> = match APP_EVENTS.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => return,
+        };
+        let mut changed = false;
+        for ev in events {
+            match ev {
+                AppBackendEvent::Scanned { generation, result } => {
+                    if !self.app_dialog.open || generation != self.app_dialog.generation {
+                        continue;
+                    }
+                    self.app_dialog.pending_key = None;
+                    match result {
+                        Ok(apps) => {
+                            self.app_dialog.phase = if apps.is_empty() {
+                                AppDialogPhase::Empty
+                            } else {
+                                AppDialogPhase::Ready
+                            };
+                            self.app_dialog.icons.clear();
+                            self.app_dialog.row_errors.clear();
+                            self.app_dialog.scroll = 0.0;
+                            let load = apps.clone();
+                            self.app_dialog.items = apps;
+                            if !load.is_empty() {
+                                spawn_app_icon_load(generation, load);
+                            }
+                        }
+                        Err(e) => {
+                            log(&format!("installed-apps scan ERR {e}"));
+                            self.app_dialog.phase = AppDialogPhase::Error;
+                            self.app_dialog.error = e;
+                            self.app_dialog.items.clear();
+                            self.app_dialog.icons.clear();
+                        }
+                    }
+                }
+                AppBackendEvent::Icon { generation, key, icon } => {
+                    if !self.app_dialog.open
+                        || generation != self.app_dialog.generation
+                        || !self.app_dialog.items.iter().any(|a| a.key == key)
+                    {
+                        continue;
+                    }
+                    self.app_dialog.icons.insert(key, icon);
+                }
+            }
+            changed = true;
+        }
+        if changed && self.app_dialog.open {
+            self.sync_app_dialog_view();
+            let _ = self.paint();
+        }
+    }
+
+    /// 结构化添加唯一提交：重新读盘 → 按解析后的启动目标真值再去重 → 构造现有
+    /// DockItem 插在回收站之前 → 走既有 Config::save 意图/通知语义并更新内存预览。
+    fn commit_installed_app(&mut self, app: &crate::installed_apps::InstalledApp) -> Result<(), String> {
+        let fresh = Config::load();
+        if crate::installed_apps::is_app_in_dock(app, &fresh.dock) {
+            self.config = fresh;
+            self.rebuild_preview();
+            return Ok(());
+        }
+        let item = crate::installed_apps::dock_item_for(app);
+        let mut candidate = fresh;
+        match candidate.dock.items.iter().position(|it| it.is_recycle_bin()) {
+            Some(i) => candidate.dock.items.insert(i, item),
+            None => candidate.dock.items.push(item),
+        }
+        candidate.save()?;
+        self.config = candidate;
+        self.rebuild_preview();
+        Ok(())
+    }
+
+    fn add_installed_app_at(&mut self, idx: usize) {
+        if !self.app_dialog.open || self.app_dialog.phase != AppDialogPhase::Ready {
+            return;
+        }
+        let Some(app) = self.app_dialog.items.get(idx).cloned() else {
+            return;
+        };
+        if self.app_dialog.pending_key.is_some() {
+            log("添加应用：已有条目在添加中，吸收重复触发");
+            return;
+        }
+        if crate::installed_apps::is_app_in_dock(&app, &self.config.dock) {
+            let _ = self.paint();
+            return;
+        }
+        self.app_dialog.pending_key = Some(app.key.clone());
+        self.app_dialog.row_errors.remove(&app.key);
+        match self.commit_installed_app(&app) {
+            Ok(()) => {
+                self.app_dialog.pending_key = None;
+                self.app_dialog.row_errors.remove(&app.key);
+                log(&format!("添加应用：{} → {}", app.name, app.launch_path()));
+            }
+            Err(e) => {
+                log(&format!("添加应用失败 {}：{e}", app.name));
+                self.app_dialog.pending_key = None;
+                self.app_dialog.row_errors.insert(app.key.clone(), format!("添加失败：{e}"));
+            }
+        }
+        self.sync_app_dialog_view();
+        let _ = self.paint();
+    }
+
     fn paint(&mut self) -> windows::core::Result<()> {
+        self.sync_app_dialog_view();
         let paint_t0 = Instant::now();
         // 主窗背板（WUC 合成根）= 预览区里的「当前背景」：σ 跟外观页「毛玻璃模糊强度」
         // 同一档，和桌面卡完全一致；滑条一变，预览区里的背景立刻跟着糊/清。
@@ -904,6 +1206,16 @@ impl NativeMain {
         let end_res = self.gfx.end();
         paint_res?;
         end_res?;
+        // 绘制变换与命中变换共用同一显示偏移；滚动/补间后指针即使没动也要按新命中重算
+        // hover。变了就再请求一帧把新 hover/补间画出来，不能高亮留在旧行。
+        let now_hover = self.hits.hit_at(self.mouse.0, self.mouse.1);
+        if now_hover != self.hover {
+            self.hover = now_hover;
+            self.state.hover = now_hover;
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_PAINT, WPARAM(0), LPARAM(0));
+            }
+        }
         self.frame_count += 1;
         if self.frame_count <= 8 || paint_log_enabled() {
             log(&format!(
@@ -937,9 +1249,7 @@ impl NativeMain {
     }
 
     /// 切页（带动画）；同页重复点击不重播。导航、托盘切页都走这里。
-    /// 切页顺带关掉添加面板（待确认意图不跟着关，确认轮询独立于面板存活）。
     fn go_page(&mut self, page: Page) {
-        self.state.add_open = false;
         if self.state.page == page {
             return;
         }
@@ -963,7 +1273,10 @@ impl NativeMain {
     fn is_scroll_strip(&self, x: f32, y: f32) -> bool {
         let (top, max) = match self.state.page {
             Page::Settings => (90.0, settings_scroll_max(self.gfx.h)),
-            Page::Dock => (30.0, dock_scroll_max(self.gfx.h)),
+            Page::Dock => {
+                let spec = dock::scroll_spec(&Layout::new(self.gfx.w, self.gfx.h));
+                (spec.viewport.y, spec.max())
+            }
             _ => (0.0, 0.0),
         };
         max > 0.5 && x >= self.gfx.w - 18.0 && y >= top && y <= self.gfx.h
@@ -972,7 +1285,7 @@ impl NativeMain {
     fn clamp_settings_scroll(&mut self) {
         let max = settings_scroll_max(self.gfx.h);
         self.state.settings_scroll = self.state.settings_scroll.clamp(0.0, max);
-        let dmax = dock_scroll_max(self.gfx.h);
+        let dmax = dock_scroll_max(self.gfx.w, self.gfx.h);
         self.state.dock_scroll = self.state.dock_scroll.clamp(0.0, dmax);
     }
 
@@ -984,8 +1297,8 @@ impl NativeMain {
     }
 
     fn weather_snap() -> Option<WeatherSnap> {
-        let st = WEATHER.get()?;
-        st.read().ok().and_then(|g| g.clone())
+        let svc = WEATHER_SERVICE.get()?;
+        svc.shared().read().ok().and_then(|g| g.clone())
     }
 
     fn ensure_cover(&mut self, music: Option<&MusicSnap>) -> Option<Arc<Image>> {
@@ -1015,7 +1328,10 @@ impl NativeMain {
         let weather = Self::weather_snap();
         let music = crate::media::music_state();
         let cover = self.ensure_cover(music.as_ref());
-        self.preview = PreviewData::build(
+        // 外部增删/确认显隐后：优先保留同类型的选中（记录被整个删掉也落在同类型
+        // 模板上）；该类型不在了（如通知被删）则由 build 的默认规则选第一张启用卡。
+        let want_kind = self.preview.selected_card().map(|c| c.kind().clone());
+        let mut next = PreviewData::build(
             &self.config,
             &snap,
             weather.as_ref(),
@@ -1024,6 +1340,12 @@ impl NativeMain {
             env!("CARGO_PKG_VERSION"),
             Instant::now(),
         );
+        if let Some(kind) = &want_kind {
+            if let Some(idx) = next.desk_cards().iter().position(|c| c.kind() == kind) {
+                next.select(idx);
+            }
+        }
+        self.preview = next;
         // Dock 页预览与桌面 Dock 同一份数据：图标沿用外壳的 `ensure_icon`（与 live 同一套
         // 缓存命名），这里先降到 96（桌面 Dock 的最大视觉尺寸 84），绘制每帧只需建位图。
         self.preview.dock_icons = self
@@ -1040,7 +1362,7 @@ impl NativeMain {
             .collect();
         self.refresh_dock_running();
         self.dock_recycle_full = minicard_core::recycle::is_full();
-        self.state.cards_on_desk = self.preview.cards.len();
+        self.state.cards_on_desk = self.preview.enabled_count();
         self.sync_selected();
         self.last_data_hash = self.preview.dynamic_hash();
     }
@@ -1086,49 +1408,63 @@ impl NativeMain {
         }
     }
 
-    /// 把当前选中卡的字段搬到 MainState（右侧面板/命中写回都读它）。
+    /// 把当前选中条目的字段搬到 MainState（右侧面板/命中写回都读它）。
+    /// 待确认的显隐目标覆盖真实 enabled，且不会被配置刷新改回。
     fn sync_selected(&mut self) {
-        let n = self.preview.cards.len();
-        if n == 0 {
+        self.state.cards_on_desk = self.preview.enabled_count();
+        let selected = self.preview.selected_card().cloned();
+        let Some(card) = selected else {
+            self.preview.select(0);
             self.state.selected_card = 0;
             self.state.show_on_desk = false;
-            self.preview.selected = 0;
+            self.state.selected_id.clear();
+            self.state.selected_is_template = true;
             return;
-        }
-        let idx = self.state.selected_card.min(n - 1);
-        self.state.selected_card = idx;
-        self.preview.select(idx);
-        if let Some(c) = self.preview.selected_card() {
-            let (pin, pos, refresh, id) = (c.pinned, c.pos, c.refresh_ms, c.id.clone());
-            self.state.selected_id = id;
-            self.state.show_on_desk = true;
-            self.state.pin = pin;
-            self.state.x = pos[0].round() as i32;
-            self.state.y = pos[1].round() as i32;
-            self.state.rate_secs = match refresh {
-                0..=1499 => 1,
-                1500..=3499 => 2,
-                _ => 5,
-            };
-        }
+        };
+        self.state.selected_card = self.preview.selected;
+        self.state.selected_is_template = card.is_template();
+        self.state.selected_id = if card.is_template() {
+            String::new()
+        } else {
+            card.view.id.clone()
+        };
+        self.state.show_on_desk = self
+            .state
+            .pending_for(card.kind())
+            .map(|p| p.target_enabled)
+            .unwrap_or(card.view.enabled);
+        self.state.pin = card.view.pinned;
+        self.state.x = card.view.pos[0].round() as i32;
+        self.state.y = card.view.pos[1].round() as i32;
+        self.state.rate_secs = match card.view.refresh_ms {
+            0..=1499 => 1,
+            1500..=3499 => 2,
+            _ => 5,
+        };
     }
 
-    /// 切选中卡：同步右侧面板字段，不写盘。
-    fn select_card(&mut self, idx: usize) {
-        if self.preview.cards.is_empty() {
-            return;
-        }
-        self.state.selected_card = idx.min(self.preview.cards.len() - 1);
-        self.sync_selected();
-        // 选卡是 UI 操作：把卡片字段同步进 baseline，避免下一次点击把它当成「用户改了位置」回写。
+    /// 选卡/配置刷新后，只把「当前选中是谁/显示什么」同步进 baseline，
+    /// 不把其它页尚未保存的差分冲掉。
+    fn sync_selection_baseline(&mut self) {
         self.baseline.selected_card = self.state.selected_card;
         self.baseline.selected_id = self.state.selected_id.clone();
+        self.baseline.selected_is_template = self.state.selected_is_template;
         self.baseline.cards_on_desk = self.state.cards_on_desk;
         self.baseline.show_on_desk = self.state.show_on_desk;
         self.baseline.pin = self.state.pin;
         self.baseline.rate_secs = self.state.rate_secs;
         self.baseline.x = self.state.x;
         self.baseline.y = self.state.y;
+    }
+
+    /// 切选中条目（亮、灰、模板都一样）：只同步右侧面板字段，不写盘。
+    fn select_card(&mut self, idx: usize) {
+        if idx >= self.preview.desk_cards().len() {
+            return;
+        }
+        self.preview.select(idx);
+        self.sync_selected();
+        self.sync_selection_baseline();
         let _ = self.paint();
     }
 
@@ -1179,7 +1515,7 @@ impl NativeMain {
         // 滚轮往前（delta > 0）= 上一张，往后 = 下一张。
         let dir = if self.deck_acc > 0.0 { -1i32 } else { 1i32 };
         self.deck_acc = 0.0;
-        let n = self.preview.cards.len();
+        let n = self.preview.desk_cards().len();
         if n == 0 {
             return;
         }
@@ -1193,8 +1529,10 @@ impl NativeMain {
     }
 
     fn data_tick(&mut self, hwnd: HWND) {
-        // 添加面板确认轮询先于可见性判断：关着面板去托盘也别把忙态挂死，
-        // 下次打开主窗看到的是盘上真值（有 pending/开着面板时才读盘，空转不读）。
+        // 兜底唤醒丢失：每秒拍也顺手收口搜索/天气结果（正常由 WM_APP 即时唤醒）。
+        self.handle_weather_events();
+        // 显隐确认/外部卡片变化先于可见性判断：即使主窗缩到托盘也要收口 pending，
+        // 下次打开看到的是盘上真值。
         self.poll_card_pending();
         let visible = unsafe { !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() };
         if !visible {
@@ -1240,109 +1578,70 @@ impl NativeMain {
         });
     }
 
-    fn add_dock_path(&mut self, text: &str) {
-        let path = text.trim();
-        if path.is_empty() {
-            return;
-        }
-        let name = std::path::Path::new(path)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| path.to_string());
-        let id = format!(
-            "dock-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        );
-        let mut cfg = Config::load();
-        let new_item = minicard_core::config::DockItem {
-            id,
-            name,
-            path: path.to_string(),
-            args: String::new(),
-            icon: String::new(),
-            divider_before: false,
-        };
-        // 内置回收站固定在应用行末尾：新应用插在它前面；没有回收站条目（旧配置首次写）就照旧追加
-        match cfg.dock.items.iter().position(|it| it.is_recycle_bin()) {
-            Some(i) => cfg.dock.items.insert(i, new_item),
-            None => cfg.dock.items.push(new_item),
-        }
-        match cfg.save() {
-            Ok(()) => {
-                crate::dock_after_change(&cfg);
-                self.config = cfg;
-                self.rebuild_preview();
-                let _ = self.paint();
-            }
-            Err(e) => log(&format!("dock add ERR {e}")),
-        }
-    }
-
-    /// 打开添加面板（桌面页右侧灰胶囊是唯一入口，右上角按钮已删）：
-    /// 当前页上弹模态；打开时清掉底页 hover/pressed，免得关掉面板后旧悬停
-    /// 补间还挂在底页控件上（命中拦截本身由面板的高 z 遮罩保证）。
-    fn open_add_panel(&mut self) {
-        self.state.add_open = true;
-        self.hover = None;
-        self.pressed = None;
-        self.state.hover = None;
-        self.state.pressed = None;
-    }
-
-    /// 添加面板行按钮：把该卡种**设为期望状态**（不删 config 记录；缺记录才建卡）。
-    ///
-    /// 点击时按盘上真值用 [`plan_card_action`] 算定目标态并投一条绝对值意图
-    /// （`card.enable`/`card.add`），然后记 pending：确认前该行置忙、重复点击直接
-    /// 忽略，所以连点/双击不会重复建卡、也不会读盘取反点回原状态。确认（绘制进程
-    /// 消费或失败）由 [`Self::poll_card_pending`] 在 1s 数据拍里收口并刷新。
-    fn set_card_kind_desired(&mut self, kind: &CardKind) {
-        let Some(idx) = managed_index(kind) else {
+    /// 唯一显隐开关：按当前选中条目的种类投一条**绝对目标**意图。
+    /// 待确认时只在 UI 显示目标态并吸收重复触发；确认/失败/超时由
+    /// [`Self::poll_card_pending`] 按盘上真值收口。字段写回不在这里。
+    fn toggle_visibility(&mut self) {
+        let Some(card) = self.preview.selected_card().cloned() else {
             return;
         };
-        if self.state.pending_at(idx).is_some() {
-            log(&format!("add-panel: {:?} 已在确认中，忽略重复点击", kind));
+        let kind = card.kind().clone();
+        let Some(slot) = pending_slot_for(&kind) else {
+            return;
+        };
+        if self.state.card_pending[slot].is_some() {
+            log(&format!("显示在桌面：{kind:?} 待确认中，忽略重复触发"));
             return;
         }
+        let want = !self.state.show_on_desk;
+        let record_id = if card.is_template() {
+            None
+        } else {
+            Some(card.view.id.as_str())
+        };
         let fresh = Config::load();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let (target, op) = plan_card_action(&fresh, kind, now_ms);
+        let Some((target, op)) = plan_visibility_intent(&fresh, &kind, record_id, want, now_ms) else {
+            log(&format!(
+                "显示在桌面：{kind:?} 盘上已是目标态或选择已失效，等待配置刷新收口"
+            ));
+            return;
+        };
         match enqueue(op) {
             Ok(seq) => {
-                self.state.card_pending[idx] = Some(CardPending {
+                self.state.card_pending[slot] = Some(CardPending {
                     target_enabled: target,
                     seq,
                     since: Instant::now(),
                 });
+                self.state.show_on_desk = target;
                 log(&format!(
-                    "add-panel: {:?} → enabled={target}（意图 seq={seq}，等绘制确认）",
-                    kind
+                    "显示在桌面：{kind:?} → {target}（意图 seq={seq}，待绘制确认）"
                 ));
-                // 绘制进程若已退出/还没起来，借 sync_cards 拉起：它启动后会吃 inbox，
-                // 迟到的意图按同 id 幂等生效，不用在壳这边重投（pending 也不提前解除）。
+                // 绘制进程若已退出/还没起来，借 sync_cards 拉起；意图在 inbox 里
+                // 由它按顺序幂等消费，这里不预写 config，也不提前解除 pending。
                 crate::sync_cards(&self.config);
+                let _ = self.paint();
             }
-            Err(e) => log(&format!("add-panel set {:?} ERR {e}", kind)),
+            Err(e) => {
+                log(&format!("显示在桌面 set {kind:?} ERR {e}"));
+                // 投递失败：立刻回到盘上真值，绝不能把假目标留在界面。
+                self.sync_selected();
+                self.sync_selection_baseline();
+                let _ = self.paint();
+            }
         }
     }
 
-    /// 添加面板 pending 确认轮询（1s 数据拍调用；面板关着但有 pending 时也跑）。
+    /// pending 确认 + 外部卡片变化收口（每秒数据拍调用，托盘隐藏时也先跑）。
     ///
-    /// 确认口径（按序）：意图进了 `inbox/failed/` = 失败；绘制进程的消费游标
-    /// （`runtime.toml` 的 render seq）越过本条 seq = 成功；挂满 30s = 超时兜底。
-    /// 任一成立（或期间卡片集合指纹变了，如迟到意图在面板关着时被新拉起的绘制进程
-    /// 吃掉）就重读配置、重建预览并收口所有已确认的 pending——面板与底页卡数
-    /// 都以盘上真值为准，迟到生效也不会被壳当成没发生。
+    /// 确认口径（按序）：意图进 `inbox/failed/` = 失败；绘制游标越过 seq = 成功；
+    /// 挂满 30s = 超时。任一成立或盘上卡片指纹变化就重读配置、用落盘真值重建预览；
+    /// 仍待确认的其他卡种继续按目标态展示，绝不被这次刷新改回。
     fn poll_card_pending(&mut self) {
-        if !self.state.add_open && !self.state.has_pending() {
-            return;
-        }
         let fresh = Config::load();
         let mut pending = self.state.card_pending;
         let mut changed = false;
@@ -1350,7 +1649,7 @@ impl NativeMain {
             let Some(p) = *slot else { continue };
             if minicard_core::config::intent_failed(p.seq) {
                 log(&format!(
-                    "add-panel: 意图 seq={} 已失败（inbox/failed），按盘上真值刷新",
+                    "显示在桌面：意图 seq={} 已失败（inbox/failed），按盘上真值刷新",
                     p.seq
                 ));
                 *slot = None;
@@ -1360,7 +1659,7 @@ impl NativeMain {
                 changed = true;
             } else if p.since.elapsed() > Duration::from_secs(30) {
                 log(&format!(
-                    "add-panel: 意图 seq={} 超过 30s 未确认，按盘上真值刷新",
+                    "显示在桌面：意图 seq={} 超过 30s 未确认，按盘上真值刷新",
                     p.seq
                 ));
                 *slot = None;
@@ -1373,21 +1672,11 @@ impl NativeMain {
         if !changed {
             return;
         }
-        let keep_open = self.state.add_open;
         self.config = fresh;
-        self.rebuild_preview();
-        self.state.add_open = keep_open;
+        // 先撤掉已确认/失败的 pending，再重建并由 sync_selected 读取剩余目标态。
         self.state.card_pending = pending;
-        // 只把选中卡相关字段同步进 baseline（与 select_card 同口径）：这次刷新源于
-        // 「别人改了卡片集合」，不能把用户在外观/设置页还没落盘的差量一并冲掉。
-        self.baseline.selected_card = self.state.selected_card;
-        self.baseline.selected_id = self.state.selected_id.clone();
-        self.baseline.cards_on_desk = self.state.cards_on_desk;
-        self.baseline.show_on_desk = self.state.show_on_desk;
-        self.baseline.pin = self.state.pin;
-        self.baseline.rate_secs = self.state.rate_secs;
-        self.baseline.x = self.state.x;
-        self.baseline.y = self.state.y;
+        self.rebuild_preview();
+        self.sync_selection_baseline();
         let _ = self.paint();
     }
 
@@ -1396,66 +1685,167 @@ impl NativeMain {
         self.state.z_top = mode == 2;
     }
 
-    fn commit_city(&mut self, city: Option<String>) {
+    fn cancel_city_draft(&mut self) {
+        let _ = self.state.weather_lookup.cancel_draft();
+        self.state.city_input = self.state.city.clone();
+    }
+
+    fn weather_service() -> Option<Arc<crate::weather::WeatherService>> {
+        WEATHER_SERVICE.get().cloned()
+    }
+
+    /// 点搜索/Enter 的同一入口：草稿只读 `city_input`，空输入不联网；发起后立即显示
+    /// 「正在搜索…」，worker 只解析候选并回消息，保存/切地点/失效旧显示都在 UI 线程。
+    fn city_search(&mut self) {
+        // 原生 EDIT 还开着时先取到最新文本（城市提交只保留草稿，不触发刷新）。
+        if self.edit.is_some() {
+            self.close_edit(true);
+        }
+        let draft = self.state.city_input.clone();
+        let Some((generation, query)) = self.state.weather_lookup.begin_search(&draft) else {
+            let _ = self.paint();
+            return;
+        };
+        log(&format!("city: 搜索 {query}…（ui gen={generation}）"));
+        self.state.weather_lookup.tone = Some(minicard_mainui::state::WeatherTone::Info);
+        let _ = self.paint();
+        std::thread::spawn(move || {
+            // 搜索 worker 只解析地点并返回候选，绝不 Config::load→改→save，也不改共享快照。
+            let outcome = minicard_core::weather::search_places(&query);
+            push_weather_ui(WeatherUiMsg::SearchDone { generation, query, outcome });
+        });
+    }
+
+    /// UI 线程唯一的地点提交：重新读最新配置，一次写城市名+经纬度并清旧 wxid，
+    /// 保存成功才通知服务切换地点（旧代次/旧显示/旧缓存立即失效并安排新抓取）。
+    fn commit_weather_place(&mut self, generation: u64, place: &minicard_core::weather::Place) {
         let mut cfg = Config::load();
-        match city {
-            Some(c) if !c.trim().is_empty() && c != "自动检测" => {
-                cfg.settings.weather_city = c.trim().to_string();
-                self.state.city = c.trim().to_string();
-                self.state.city_input = self.state.city.clone();
+        minicard_core::weather::apply_place_to_config(&mut cfg, place);
+        match cfg.save() {
+            Ok(()) => {
+                let actual = place.city.trim().to_string();
+                self.config = cfg;
+                self.state.city = actual.clone();
+                self.state.city_input = actual;
+                self.baseline.city = self.state.city.clone();
+                let service_generation = Self::weather_service()
+                    .map(|svc| svc.location_changed())
+                    .unwrap_or(0);
+                let accepted = self.state.weather_lookup.on_place_saved(generation, place, service_generation);
+                log(&format!(
+                    "city: 已提交 {}（weather service gen={service_generation}, accepted={accepted}）",
+                    place.label
+                ));
+                // 共享快照已同步清空，重建预览让天气卡也立刻回到等待新地点数据，不贴旧城。
+                self.rebuild_preview();
             }
-            _ => {
-                cfg.settings.weather_city.clear();
-                self.state.city = "自动检测".into();
-                self.state.city_input = "自动检测".into();
+            Err(e) => {
+                log(&format!("city: 保存城市失败 {e}"));
+                let _ = self.state.weather_lookup.on_save_failed(generation, &e);
             }
         }
+        let _ = self.paint();
+    }
+
+    /// 自动检测：同一状态机显示进度，一次清空城市/两坐标/旧代码，保存成功才切换服务。
+    fn city_auto(&mut self) {
+        if self.state.weather_lookup.is_searching() {
+            return;
+        }
+        if self.edit.is_some() {
+            self.close_edit(true);
+        }
+        let generation = self.state.weather_lookup.begin_auto();
+        let _ = self.paint();
+        let mut cfg = Config::load();
+        minicard_core::weather::apply_auto_to_config(&mut cfg);
         match cfg.save() {
             Ok(()) => {
                 self.config = cfg;
+                self.state.city = "自动检测".into();
+                self.state.city_input = "自动检测".into();
                 self.baseline.city = self.state.city.clone();
-                self.refresh_weather_async();
-                let _ = self.paint();
+                let service_generation = Self::weather_service()
+                    .map(|svc| svc.location_changed())
+                    .unwrap_or(0);
+                let accepted = self.state.weather_lookup.on_auto_saved(generation, service_generation);
+                log(&format!("city: 自动检测已提交（service gen={service_generation}, accepted={accepted}）"));
+                self.rebuild_preview();
             }
-            Err(e) => log(&format!("commit_city ERR {e}")),
+            Err(e) => {
+                log(&format!("city: 自动检测保存失败 {e}"));
+                let _ = self.state.weather_lookup.on_auto_save_failed(generation, &e);
+            }
         }
+        let _ = self.paint();
     }
 
-    fn refresh_weather_async(&self) {
-        let Some(shared) = WEATHER.get().cloned() else {
-            return;
+    /// UI 线程处理搜索 worker 的候选回包：代次对不上的直接丢弃，不提交/不刷新。
+    fn handle_weather_ui_messages(&mut self) -> bool {
+        let messages: Vec<WeatherUiMsg> = match WEATHER_UI_MSGS.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => return false,
         };
-        std::thread::spawn(move || {
-            let _ = minicard_core::weather::refresh_local(&shared);
-        });
-    }
-
-    fn city_search(&mut self) {
-        let q = self.state.city_input.trim().to_string();
-        if q.is_empty() {
-            return;
-        }
-        log(&format!("city: 搜索 {q}…"));
-        std::thread::spawn(move || {
-            let places = minicard_core::weather::search(&q);
-            let Some(p) = places.first() else {
-                log(&format!("city: 未找到 {q}"));
-                return;
-            };
-            let mut cfg = Config::load();
-            cfg.settings.weather_city = p.city.clone();
-            let _ = cfg.save();
-            if let Some(shared) = WEATHER.get().cloned() {
-                let _ = minicard_core::weather::refresh_local(&shared);
+        let mut any = false;
+        for msg in messages {
+            any = true;
+            match msg {
+                WeatherUiMsg::SearchDone { generation, query, outcome } => {
+                    let Some(place) = self.state.weather_lookup.on_search_outcome(generation, &query, outcome) else {
+                        continue;
+                    };
+                    // 同步函数里完成保存 + 地点失效/新抓取调度；不在这里阻塞网络。
+                    self.commit_weather_place(generation, &place);
+                }
             }
-            refresh();
-        });
+        }
+        any
     }
 
-    fn city_auto(&mut self) {
-        self.commit_city(None);
+    /// 处理天气服务的发布/失败事件：只接受当前 Fetching 期望地点/代次，更新可见状态；
+    /// 成功时立刻把新地点快照同步进主界面预览，摘要/天气卡同一拍切到真实新数据。
+    fn handle_weather_service_events(&mut self) -> bool {
+        let Some(svc) = Self::weather_service() else {
+            return false;
+        };
+        let events = svc.drain_events();
+        if events.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut got_snapshot = false;
+        for ev in events {
+            let outcome = match &ev.outcome {
+                Ok(snap) if ev.location.matches_snapshot(snap) => Ok(()),
+                Ok(_) => Err("天气快照地点与当前选择不一致".to_string()),
+                Err(e) => Err(e.clone()),
+            };
+            if self.state.weather_lookup.on_fetch_event(ev.generation, &ev.location, outcome) {
+                changed = true;
+            }
+            if ev.outcome.is_ok() {
+                got_snapshot = true;
+            }
+        }
+        if got_snapshot {
+            let snap = Self::snapshot();
+            let weather = Self::weather_snap();
+            let music = crate::media::music_state();
+            self.preview.tick(&snap, weather.as_ref(), music.as_ref());
+            changed = true;
+        }
+        if changed {
+            let _ = self.paint();
+        }
+        changed
     }
 
+    fn handle_weather_events(&mut self) {
+        if self.handle_weather_ui_messages() {
+            let _ = self.paint();
+        }
+        let _ = self.handle_weather_service_events();
+    }
     fn record_hotkey(&mut self, vk: u32) {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
@@ -1582,19 +1972,26 @@ impl NativeMain {
         }
     }
 
-    fn open_edit(&mut self, target: u32, initial: &str, rect: D2D_RECT_F) {
+    /// 打开原生 EDIT：只消费 `mainui` 的 [`EditSpec`]（当前页显示偏移、切页位移、
+    /// 窗口宽高、DPI 全部已计入）。外观/内边距/字体基线也来自同一 `EditStyle`。
+    fn open_edit(&mut self, target: EditTarget, initial: &str) {
         if self.edit.is_some() {
+            return;
+        }
+        let Some(spec) = self.edit_spec_for(target) else {
+            return;
+        };
+        if !spec.visible {
             return;
         }
         let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
         self.field_text = initial.to_string();
-        self.edit_rect = rect;
         unsafe {
             let hinst: HINSTANCE = match GetModuleHandleW(None) {
                 Ok(h) => h.into(),
                 Err(_) => return,
             };
-            let (cx, cy, w, h) = edit_rect_px(rect, self.dpi);
+            let (cx, cy, w, h) = edit::popup_rect_px(spec.shown_rect, self.dpi);
             let mut tl = POINT { x: cx, y: cy };
             let _ = ClientToScreen(hwnd, &mut tl);
             let (x, y) = (tl.x + 1, tl.y + 1);
@@ -1618,6 +2015,7 @@ impl NativeMain {
                     return;
                 }
             };
+            let align_style = if spec.style.align_right { ES_RIGHT } else { ES_LEFT };
             let edit = match CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("EDIT"),
@@ -1625,7 +2023,7 @@ impl NativeMain {
                 WS_CHILD
                     | WS_VISIBLE
                     | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
-                    | WINDOW_STYLE(ES_LEFT as u32),
+                    | WINDOW_STYLE(align_style as u32),
                 0,
                 0,
                 w,
@@ -1643,7 +2041,7 @@ impl NativeMain {
                 }
             };
             let font = CreateFontW(
-                -((13.5 * self.dpi / 96.0).round() as i32),
+                edit_font_height_px(&spec.style, self.dpi),
                 0,
                 0,
                 0,
@@ -1658,7 +2056,7 @@ impl NativeMain {
                 DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
                 w!("Microsoft YaHei"),
             );
-            let brush = CreateSolidBrush(COLORREF(0x00FF_FFFF));
+            let brush = CreateSolidBrush(colorref(spec.style.background));
             let _ = SendMessageW(
                 edit,
                 WM_SETFONT,
@@ -1673,7 +2071,7 @@ impl NativeMain {
                 edit,
                 EM_SETMARGINS,
                 Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)),
-                Some(LPARAM(0x0008_0008)),
+                Some(LPARAM(edit_margin_lparam(&spec.style, self.dpi) as isize)),
             );
             let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
             let _ = SetWindowLongPtrW(popup, GWLP_USERDATA, self as *mut NativeMain as isize);
@@ -1685,7 +2083,14 @@ impl NativeMain {
             );
             let _ = SetWindowRgn(
                 popup,
-                Some(CreateRoundRectRgn(0, 0, w + 1, h + 1, 7, 7)),
+                Some(CreateRoundRectRgn(
+                    0,
+                    0,
+                    w + 1,
+                    h + 1,
+                    edit_region_diameter(&spec.style, self.dpi),
+                    edit_region_diameter(&spec.style, self.dpi),
+                )),
                 true,
             );
             self.edit = Some(EditCtx {
@@ -1694,7 +2099,10 @@ impl NativeMain {
                 font,
                 brush,
                 target,
+                style: spec.style,
+                dpi: self.dpi,
             });
+            self.state.edit_target = Some(target);
             let _ = ShowWindow(popup, SW_SHOW);
             let _ = SetForegroundWindow(popup);
             let _ = SetFocus(Some(edit));
@@ -1703,7 +2111,7 @@ impl NativeMain {
             let ime_open = ImmGetOpenStatus(ime).as_bool();
             let _ = ImmReleaseContext(edit, ime);
             log(&format!(
-                "EDIT open target={target} popup={popup:?} edit={edit:?} rect=({x},{y},{w},{h}) ime_open={ime_open}"
+                "EDIT open target={target:?} popup={popup:?} edit={edit:?} rect=({x},{y},{w},{h}) ime_open={ime_open}"
             ));
         }
         let _ = self.paint();
@@ -1746,44 +2154,42 @@ impl NativeMain {
 
     fn close_edit(&mut self, commit: bool) {
         let Some(e) = self.edit.take() else { return };
+        self.state.edit_target = None;
         let edit_alive = unsafe { IsWindow(Some(e.edit)).as_bool() };
-        if commit && edit_alive {
+        if edit_alive {
             let n = unsafe { GetWindowTextLengthW(e.edit) };
             let mut buf = vec![0u16; n as usize + 1];
             unsafe {
                 let _ = GetWindowTextW(e.edit, &mut buf);
             }
             let text = String::from_utf16_lossy(&buf[..n as usize]);
-            match e.target {
-                settings::ID_CITY_INPUT => {
-                    if !text.is_empty() {
-                        self.state.city_input = text.clone();
-                        self.state.city = text;
+            if e.target == EditTarget::City {
+                // 草稿只活在输入状态里：失焦/提交保留草稿，绝不直接改有效城市或触发刷新。
+                if commit {
+                    self.state.city_input = text;
+                } else {
+                    self.cancel_city_draft();
+                }
+            } else if commit && self.state.selected_controls_enabled() {
+                match e.target {
+                    EditTarget::DeskX => {
+                        if let Ok(v) = text.trim().parse::<i32>() {
+                            self.state.x = v;
+                        }
                     }
-                }
-                dock::ID_DOCK_ADD => {
-                    self.add_dock_path(&text);
-                }
-                desk::ID_X => {
-                    if let Ok(v) = text.trim().parse::<i32>() {
-                        self.state.x = v;
+                    EditTarget::DeskY => {
+                        if let Ok(v) = text.trim().parse::<i32>() {
+                            self.state.y = v;
+                        }
                     }
-                }
-                desk::ID_Y => {
-                    if let Ok(v) = text.trim().parse::<i32>() {
-                        self.state.y = v;
+                    EditTarget::DeskGap => {
+                        if let Ok(v) = text.trim().parse::<i32>() {
+                            self.state.gap = v.clamp(0, 100);
+                        }
                     }
+                    EditTarget::City => {}
                 }
-                desk::ID_GAP => {
-                    if let Ok(v) = text.trim().parse::<i32>() {
-                        self.state.gap = v.clamp(0, 100);
-                    }
-                }
-                _ => {}
-            }
-            self.save_state();
-            if e.target == settings::ID_CITY_INPUT {
-                self.refresh_weather_async();
+                self.save_state();
             }
         }
         unsafe {
@@ -1796,32 +2202,110 @@ impl NativeMain {
         let _ = self.paint();
     }
 
-    fn reposition_edit(&self) {
-        let Some(e) = &self.edit else { return };
+    /// 每帧/移动/改宽/DPI 改变时按最新 [`EditSpec`] 同步原生浮窗。样式（14/20、
+    /// 左右内边距、浅灰底、圆角、右对齐）与静态框同源；滚出正文视口则提交关闭。
+    fn reposition_edit(&mut self) {
+        let Some((target, style, dpi)) = self
+            .edit
+            .as_ref()
+            .map(|e| (e.target, e.style, e.dpi))
+        else {
+            return;
+        };
+        let Some(spec) = self.edit_spec_for(target) else {
+            self.close_edit(true);
+            return;
+        };
+        if !spec.visible {
+            self.close_edit(true);
+            return;
+        }
         let hwnd = HWND(HWND_MAIN.load(Ordering::Relaxed) as *mut core::ffi::c_void);
         unsafe {
             if IsIconic(hwnd).as_bool() {
                 return;
             }
-            let (cx, cy, w, h) = edit_rect_px(self.edit_rect, self.dpi);
+            let need_restyle = dpi != self.dpi || style != spec.style;
+            if need_restyle {
+                if let Some(e) = self.edit.as_mut() {
+                    let new_font = CreateFontW(
+                        edit_font_height_px(&spec.style, self.dpi),
+                        0,
+                        0,
+                        0,
+                        FW_NORMAL.0 as i32,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET,
+                        OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS,
+                        CLEARTYPE_QUALITY,
+                        DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
+                        w!("Microsoft YaHei"),
+                    );
+                    let new_brush = CreateSolidBrush(colorref(spec.style.background));
+                    if !new_font.0.is_null() {
+                        let _ = SendMessageW(
+                            e.edit,
+                            WM_SETFONT,
+                            Some(WPARAM(new_font.0 as usize)),
+                            Some(LPARAM(1)),
+                        );
+                        let _ = DeleteObject(e.font.into());
+                        e.font = new_font;
+                    }
+                    if !new_brush.0.is_null() {
+                        let _ = DeleteObject(e.brush.into());
+                        e.brush = new_brush;
+                    }
+                    let _ = SendMessageW(
+                        e.edit,
+                        EM_SETMARGINS,
+                        Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)),
+                        Some(LPARAM(edit_margin_lparam(&spec.style, self.dpi) as isize)),
+                    );
+                    e.style = spec.style;
+                    e.dpi = self.dpi;
+                }
+            }
+            let (cx, cy, w, h) = edit::popup_rect_px(spec.shown_rect, self.dpi);
             let mut tl = POINT { x: cx, y: cy };
             let _ = ClientToScreen(hwnd, &mut tl);
-            let _ = SetWindowPos(
-                e.popup,
-                None,
-                tl.x + 1,
-                tl.y + 1,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            // 主窗移动/DPI 改变后编辑框跟着挪：浮动 popup 是独立顶层窗，必须重投 IME 位置。
-            Self::position_ime(e.edit);
+            if let Some(e) = self.edit.as_mut() {
+                let _ = SetWindowPos(
+                    e.popup,
+                    None,
+                    tl.x + 1,
+                    tl.y + 1,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = SetWindowPos(
+                    e.edit,
+                    None,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let dia = edit_region_diameter(&e.style, e.dpi);
+                let _ = SetWindowRgn(
+                    e.popup,
+                    Some(CreateRoundRectRgn(0, 0, w + 1, h + 1, dia, dia)),
+                    true,
+                );
+                // 主窗移动/DPI 改变后编辑框跟着挪：浮动 popup 是独立顶层窗，必须重投 IME 位置。
+                Self::position_ime(e.edit);
+            }
         }
     }
 
     fn drag_for(&self, id: u32, x: f32) -> Option<Drag> {
         let l = Layout::new(self.gfx.w, self.gfx.h);
+        let dock_controls = dock::controls(&l);
         let (kind, tx, tw) = match id {
             desk::ID_X | desk::ID_Y | desk::ID_GAP => {
                 let tx = l.desk_rx() + 155.0;
@@ -1847,20 +2331,18 @@ impl NativeMain {
                 (DragKind::Blur, tx, tw)
             }
             dock::ID_SIZE => {
-                let tx = l.dock_right_x() + 24.0;
-                let tw = l.dock_right_w() - 40.0;
-                if x < tx - 6.0 || x > tx + tw + 6.0 {
+                let s = dock_controls.size_slider;
+                if x < s.hit.x || x > s.hit.right() {
                     return None;
                 }
-                (DragKind::DockSize, tx, tw)
+                (DragKind::DockSize, s.track.x, s.track.w)
             }
             dock::ID_MAG => {
-                let tx = l.dock_right_x() + 24.0;
-                let tw = l.dock_right_w() - 40.0;
-                if x < tx - 6.0 || x > tx + tw + 6.0 {
+                let s = dock_controls.mag_slider;
+                if x < s.hit.x || x > s.hit.right() {
                     return None;
                 }
-                (DragKind::DockMag, tx, tw)
+                (DragKind::DockMag, s.track.x, s.track.w)
             }
             _ => return None,
         };
@@ -1944,8 +2426,20 @@ impl NativeMain {
     }
 
     fn handle_hit(&mut self, id: u32) {
-        let l = Layout::new(self.gfx.w, self.gfx.h);
         match id {
+            x if (app_dialog::ID_APP_BTN_BASE..app_dialog::ID_APP_BTN_BASE + 100_000).contains(&x) => {
+                self.add_installed_app_at((x - app_dialog::ID_APP_BTN_BASE) as usize);
+                return;
+            }
+            app_dialog::ID_APP_BACKDROP | app_dialog::ID_APP_CLOSE => {
+                self.close_app_dialog();
+                return;
+            }
+            app_dialog::ID_APP_DIALOG => return,
+            app_dialog::ID_APP_RETRY => {
+                self.retry_app_dialog();
+                return;
+            }
             x if (desk::ID_NAV0..desk::ID_NAV0 + NAV_ITEMS.len() as u32).contains(&x) => {
                 // 页序唯一来源是 mainui 的 NAV_ITEMS：删中间页后这里不会再错位。
                 if let Some(page) = Page::from_nav_index((x - desk::ID_NAV0) as usize) {
@@ -1975,96 +2469,66 @@ impl NativeMain {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             // 胶囊序 = PreviewData::desk_chips()（九种受管卡全量 + 可能的通知卡尾巴，
-            // 共至多 10 颗）：亮的 → 选中编辑；灰的（未启用/无记录）→ 开添加面板启动它。
-            // 面板没删库前禁用卡毫无入口，现在灰胶囊常驻就是删库后的启动入口。
+            // 共至多 10 颗）：亮、灰、模板都只改变选中，不打开任何模态、不写配置。
             x if (desk::ID_CHIP0..desk::ID_CHIP0 + 10).contains(&x) => {
                 let idx = (x - desk::ID_CHIP0) as usize;
                 let chips = self.preview.desk_chips();
-                match chips.get(idx) {
-                    Some(c) if c.enabled => {
-                        if let Some(pos) = c.select_pos {
-                            self.select_card(pos);
-                        }
-                        return;
-                    }
-                    Some(_) => self.open_add_panel(),
-                    None => return,
+                if let Some(pos) = chips.get(idx).and_then(|c| c.select_pos) {
+                    self.select_card(pos);
                 }
+                return;
             }
-            desk::ID_SHOW => self.state.show_on_desk = !self.state.show_on_desk,
-            desk::ID_PIN => self.state.pin = !self.state.pin,
+            desk::ID_SHOW => {
+                self.toggle_visibility();
+                return;
+            }
+            desk::ID_PIN => {
+                if !self.state.selected_controls_enabled() {
+                    return;
+                }
+                self.state.pin = !self.state.pin;
+            }
             desk::ID_CARD | desk::ID_LOCATE => {
-                if let Some(card) = self.preview.selected_card() {
-                    let id = card.id.clone();
+                if let Some(card) = self.preview.selected_card().filter(|c| c.enabled()) {
+                    let id = card.view.id.clone();
                     let ok = crate::card_locate(id);
                     log(&format!("locate {ok}"));
                 }
+                return;
             }
             desk::ID_X => {
+                if !self.state.selected_controls_enabled() {
+                    return;
+                }
                 let initial = self.state.x.to_string();
-                let x = l.desk_rx() + 62.0;
-                let rect = D2D_RECT_F {
-                    left: x,
-                    top: 498.3,
-                    right: x + 82.0,
-                    bottom: 528.3,
-                };
-                self.open_edit(desk::ID_X, &initial, rect);
+                self.open_edit(EditTarget::DeskX, &initial);
                 return;
             }
             desk::ID_Y => {
+                if !self.state.selected_controls_enabled() {
+                    return;
+                }
                 let initial = self.state.y.to_string();
-                let x = l.desk_rx() + 62.0;
-                let rect = D2D_RECT_F {
-                    left: x,
-                    top: 536.3,
-                    right: x + 82.0,
-                    bottom: 566.3,
-                };
-                self.open_edit(desk::ID_Y, &initial, rect);
+                self.open_edit(EditTarget::DeskY, &initial);
                 return;
             }
             desk::ID_GAP => {
+                if !self.state.selected_controls_enabled() {
+                    return;
+                }
                 let initial = self.state.gap.to_string();
-                let x = l.desk_rx() + 62.0;
-                let rect = D2D_RECT_F {
-                    left: x,
-                    top: 574.3,
-                    right: x + 82.0,
-                    bottom: 604.3,
-                };
-                self.open_edit(desk::ID_GAP, &initial, rect);
+                self.open_edit(EditTarget::DeskGap, &initial);
                 return;
             }
             x if (desk::ID_RATE0..desk::ID_RATE0 + desk::RATE_SECS.len() as u32).contains(&x) => {
+                if !self.state.selected_controls_enabled() {
+                    return;
+                }
                 self.state.rate_secs = desk::RATE_SECS[(x - desk::ID_RATE0) as usize];
             }
-            // 面板遮罩（底页空白处 / 右上角 ✕）：点外关闭。pending 不跟着清——
-            // 关面板只是不看了，确认轮询照常在数据拍里收口。
-            add_panel::ID_PANEL_BACKDROP => {
-                self.state.add_open = false;
-                self.hover = None;
-                self.pressed = None;
-                self.state.hover = None;
-                self.state.pressed = None;
-            }
-            // 面板本体空白：只吸收点击，不穿透到底页、也不误关面板。
-            add_panel::ID_PANEL_BODY => return,
-            // 行按钮：幂等设态（pending 中按钮不发命中、这里再拦一层，双保险防连点）。
-            x if (add_panel::ID_ADD0..add_panel::ID_ADD0 + 9).contains(&x) => {
-                if let Some(kind) = add_panel::kind_at((x - add_panel::ID_ADD0) as usize) {
-                    self.set_card_kind_desired(&kind);
-                }
-            }
             dock::ID_DOCK_ADD => {
-                let add_x = l.dock_add_btn_x();
-                let rect = D2D_RECT_F {
-                    left: add_x,
-                    top: 38.9,
-                    right: add_x + 109.0,
-                    bottom: 70.9,
-                };
-                self.open_edit(dock::ID_DOCK_ADD, "", rect);
+                // 固定页头入口：打开后台扫描的本机开始菜单桌面应用列表；绝不打开路径 EDIT。
+                self.open_app_dialog();
                 return;
             }
             x if (dock::ID_ICON0..dock::ID_ICON0 + dock::MAX_ICONS).contains(&x) => {
@@ -2122,15 +2586,7 @@ impl NativeMain {
             }
             settings::ID_CITY_INPUT => {
                 let initial = self.state.city_input.clone();
-                let l = Layout::new(self.gfx.w, self.gfx.h);
-                let y = 547.0 - self.state.settings_scroll;
-                let rect = D2D_RECT_F {
-                    left: l.right() - 348.0,
-                    top: y,
-                    right: l.right() - 188.0,
-                    bottom: y + 32.0,
-                };
-                self.open_edit(settings::ID_CITY_INPUT, &initial, rect);
+                self.open_edit(EditTarget::City, &initial);
                 return;
             }
             settings::ID_CITY_SEARCH => {
@@ -2191,6 +2647,25 @@ unsafe fn edit_popup_wndproc_inner(
     lp: LPARAM,
 ) -> LRESULT {
     crate::ffi_test::hit("native.edit_popup");
+    let p = ptr(hwnd);
+    if !p.is_null() {
+        if msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORSTATIC {
+            if let Some(e) = (*p).edit.as_ref() {
+                let hdc = HDC(wp.0 as *mut core::ffi::c_void);
+                SetTextColor(hdc, colorref(e.style.text));
+                SetBkColor(hdc, colorref(e.style.background));
+                return LRESULT(e.brush.0 as isize);
+            }
+        } else if msg == WM_ERASEBKGND {
+            if let Some(e) = (*p).edit.as_ref() {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let hdc = HDC(wp.0 as *mut core::ffi::c_void);
+                let _ = FillRect(hdc, &rc, e.brush);
+                return LRESULT(1);
+            }
+        }
+    }
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
@@ -2227,7 +2702,9 @@ unsafe fn edit_subclass_inner(
         if vk == VK_ESCAPE.0 as u32 || vk == VK_RETURN.0 as u32 {
             if let Ok(parent) = GetParent(hwnd) {
                 if let Ok(main) = GetParent(parent) {
-                    let commit = if vk == VK_ESCAPE.0 as u32 { 0 } else { 1 };
+                    // 0=取消（恢复实际城市/放弃草稿），1=失焦式提交（只保留草稿），
+                    // 2=Enter 提交并按目标触发（城市输入即发起同一个搜索）。
+                    let commit = if vk == VK_ESCAPE.0 as u32 { 0 } else { 2 };
                     let _ = PostMessageW(Some(main), WM_APP_CLOSE_EDIT, WPARAM(0), LPARAM(commit));
                 }
             }
@@ -2325,6 +2802,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     nm.dpi = dpi;
                     nm.clamp_settings_scroll();
                     let _ = nm.paint();
+                    nm.reposition_edit();
                 }
                 nm.save_bounds();
             }
@@ -2334,6 +2812,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             if !p.is_null() {
                 if wp.0 == PAGE_TIMER {
                     let _ = (*p).paint();
+                    // 滚动/切页补间每帧同步原生浮窗：不分离、不漂移；滚出视口即提交关闭。
+                    (*p).reposition_edit();
                 } else if wp.0 == SCROLL_TIMER {
                     // 滚轮停下 850ms：补一帧让滚动条开始淡出（之后由动画 timer 接管）。
                     let _ = KillTimer(Some(hwnd), SCROLL_TIMER);
@@ -2450,11 +2930,18 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         WM_MOUSEWHEEL => {
             if !p.is_null() {
                 let nm = &mut *p;
-                // 添加面板是模态：滚轮不许穿透到底页（卡堆翻页/设置滚动都不走）。
-                if nm.state.add_open {
+                let delta = ((wp.0 >> 16) as i16) as f32;
+                // 应用选择弹层自己持有滚动状态：滚轮只滚它的列表，底页不滚/不换 hover。
+                if nm.app_dialog.open {
+                    let l = Layout::new(nm.gfx.w, nm.gfx.h);
+                    let count = nm.app_dialog.items.len();
+                    nm.app_dialog.scroll = app_dialog::scroll_by_wheel(nm.app_dialog.scroll, delta, count, &l);
+                    nm.pressed = None;
+                    nm.state.pressed = None;
+                    nm.sync_app_dialog_view();
+                    let _ = nm.paint();
                     return LRESULT(0);
                 }
-                let delta = ((wp.0 >> 16) as i16) as f32;
                 if nm.state.page == Page::Settings {
                     let max = settings_scroll_max(nm.gfx.h);
                     nm.state.settings_scroll =
@@ -2465,15 +2952,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     }
                     let _ = nm.paint();
                 } else if nm.state.page == Page::Dock {
-                    let max = dock_scroll_max(nm.gfx.h);
-                    nm.state.dock_scroll =
-                        (nm.state.dock_scroll - delta / 120.0 * 40.0).clamp(0.0, max);
+                    let spec = dock::scroll_spec(&Layout::new(nm.gfx.w, nm.gfx.h));
+                    nm.state.dock_scroll = spec.clamp(nm.state.dock_scroll - delta / 120.0 * 40.0);
                     nm.last_scroll = Some(Instant::now());
                     unsafe {
                         let _ = SetTimer(Some(hwnd), SCROLL_TIMER, 850, None);
                     }
                     let _ = nm.paint();
-                } else if nm.state.page == Page::Desk && !nm.preview.cards.is_empty() {
+                } else if nm.state.page == Page::Desk && !nm.preview.desk_cards().is_empty() {
                     // 卡堆：在左边舞台上上下滚 = 前一张 / 后一张，整条轨道 460ms 滑过去。
                     nm.deck_wheel(delta);
                 }
@@ -2534,7 +3020,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 let hand = id.is_some_and(|v| {
                     (desk::ID_NAV0..desk::ID_NAV0 + NAV_ITEMS.len() as u32).contains(&v)
                         || (desk::ID_TB_MIN..=desk::ID_TB_CLOSE).contains(&v)
-                        || (add_panel::ID_ADD0..add_panel::ID_ADD0 + 9).contains(&v)
                         || v == dock::ID_ENABLE
                         || v == appearance::ID_THEME_LIGHT
                         || v == appearance::ID_TEXT_LIGHT
@@ -2556,12 +3041,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         WM_KEYDOWN => {
             if !p.is_null() {
                 let nm = &mut *p;
-                // 添加面板 Esc 关闭优先于一切（热键录制只在设置页、与面板互斥，顺序不冲突）。
-                if nm.state.add_open && wp.0 as u32 == VK_ESCAPE.0 as u32 {
-                    nm.state.add_open = false;
-                    nm.hover = None;
-                    nm.state.hover = None;
-                    let _ = nm.paint();
+                // Esc 只关应用选择弹层：不退出主界面、不触碰底页滚动。
+                if nm.app_dialog.open && wp.0 as u32 == VK_ESCAPE.0 as u32 {
+                    nm.close_app_dialog();
                     return LRESULT(0);
                 }
                 if nm.state.hotkey_recording {
@@ -2611,11 +3093,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 let old = nm.state.page;
                 let scroll = nm.state.settings_scroll;
                 let dock_scroll = nm.state.dock_scroll;
-                // 添加面板开着 + 有待确认意图时整表重建，不能把模态与忙态冲掉：
-                // 刷新后由 poll_card_pending 继续按游标收口（它读的就是这份状态）。
-                let add_open = nm.state.add_open;
                 let card_pending = nm.state.card_pending;
-                let sel_id = nm.preview.selected_card().map(|c| c.id.clone());
+                let edit_target = nm.state.edit_target;
+                let weather_lookup = nm.state.weather_lookup.clone();
                 // P0：先把绘制进程投进来的意图（改 settings/window 的那几条）吃掉再读盘。
                 // 壳极少收到意图，但通道要完整：不然「绘制进程改了设置」会一直躺在 inbox 里。
                 let mut cfg = Config::load();
@@ -2632,16 +3112,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 nm.state.page = old;
                 nm.state.settings_scroll = scroll;
                 nm.state.dock_scroll = dock_scroll;
-                nm.state.add_open = add_open;
                 nm.state.card_pending = card_pending;
+                nm.state.edit_target = edit_target;
+                nm.state.weather_lookup = weather_lookup;
                 nm.clamp_settings_scroll();
                 nm.rebuild_preview();
-                if let Some(id) = sel_id {
-                    if let Some(idx) = nm.preview.cards.iter().position(|c| c.id == id) {
-                        nm.state.selected_card = idx;
-                        nm.sync_selected();
-                    }
-                }
                 nm.baseline = nm.state.clone();
                 let _ = nm.paint();
             }
@@ -2650,6 +3125,18 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         WM_APP_SAVE => {
             if !p.is_null() {
                 (*p).save_state();
+            }
+            LRESULT(0)
+        }
+        WM_APP_APPS_EVENT => {
+            if !p.is_null() {
+                (*p).handle_app_events();
+            }
+            LRESULT(0)
+        }
+        WM_APP_WEATHER_EVENT => {
+            if !p.is_null() {
+                (*p).handle_weather_events();
             }
             LRESULT(0)
         }
@@ -2671,7 +3158,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         }
         WM_APP_CLOSE_EDIT => {
             if !p.is_null() {
-                (*p).close_edit(lp.0 != 0);
+                let nm = &mut *p;
+                let target = nm.edit.as_ref().map(|e| e.target);
+                let mode = lp.0;
+                nm.close_edit(mode != 0);
+                // 原生 EDIT 内按 Enter：提交草稿后立刻发起同一个城市查询；失焦只留草稿。
+                if mode == 2 && target == Some(EditTarget::City) {
+                    nm.city_search();
+                }
             }
             LRESULT(0)
         }
@@ -2722,6 +3216,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minicard_core::config::{CardKind, Op};
 
     fn hwnd(v: isize) -> HWND {
         HWND(v as *mut core::ffi::c_void)
@@ -2745,16 +3240,16 @@ mod tests {
 
     #[test]
     fn edit_rect_scales_dip_to_physical_pixels() {
-        let r = D2D_RECT_F {
-            left: 100.0,
-            top: 50.0,
-            right: 260.0,
-            bottom: 80.0,
-        };
+        let r = minicard_ui::Rect::new(100.0, 50.0, 160.0, 30.0);
         // 96dpi：DIP == 物理像素，只减 2px 内缩。
-        assert_eq!(edit_rect_px(r, 96.0), (100, 50, 158, 28));
+        assert_eq!(edit::popup_rect_px(r, 96.0), (100, 50, 158, 28));
         // 150%：左上和宽高一起乘 1.5。
-        assert_eq!(edit_rect_px(r, 144.0), (150, 75, 238, 43));
+        assert_eq!(edit::popup_rect_px(r, 144.0), (150, 75, 238, 43));
+        // 原生 EDIT 的字号/内边距与静态 EditStyle 同源（14/20、左右 8/12 DIP）。
+        assert_eq!(edit_font_height_px(&EditStyle::numeric(), 96.0), -14);
+        assert_eq!(edit_margin_lparam(&EditStyle::numeric(), 96.0), 0x0008_0008);
+        assert_eq!(edit_margin_lparam(&EditStyle::city(), 96.0), 0x000c_000c);
+        assert_eq!(edit_font_height_px(&EditStyle::city(), 144.0), -21);
     }
 
     fn card(id: &str, kind: CardKind, enabled: bool) -> CardInstance {
@@ -2772,18 +3267,17 @@ mod tests {
         }
     }
 
-    /// 添加面板行决策（绝对目标态，不读盘取反）：有启用记录→关它（按 id）；
-    /// 只有禁用记录→重新启用它（不新建）；完全没有→card.add 建卡。
+    /// 迁到 T1 的纯显隐规划：目标绝对值、按记录 id 精确命中、模板才 card.add。
     #[test]
-    fn plan_card_action_sets_absolute_target() {
+    fn visibility_intent_is_absolute_and_exact() {
         let mut cfg = Config::default();
         cfg.cards = vec![
             card("perf-1", CardKind::Performance, true),
             card("weather-1", CardKind::Weather, false),
         ];
-        // 已启用 → 目标隐藏，且精确到那条记录的 id（不误关别的卡）
-        let (target, op) = plan_card_action(&cfg, &CardKind::Performance, 42);
-        assert!(!target);
+        let (target, op) =
+            plan_visibility_intent(&cfg, &CardKind::Performance, Some("perf-1"), false, 42).unwrap();
+        assert!(!target, "关闭目标必须是绝对值 false，不能读盘取反");
         assert_eq!(
             op,
             Op::CardEnable {
@@ -2792,8 +3286,8 @@ mod tests {
                 enabled: false,
             }
         );
-        // 只有禁用记录 → 目标显示，重新启用原记录（位置/内容保留，不新建第二张）
-        let (target, op) = plan_card_action(&cfg, &CardKind::Weather, 42);
+        let (target, op) =
+            plan_visibility_intent(&cfg, &CardKind::Weather, Some("weather-1"), true, 42).unwrap();
         assert!(target);
         assert_eq!(
             op,
@@ -2803,40 +3297,48 @@ mod tests {
                 enabled: true,
             }
         );
-        // 完全没有记录 → card.add：id 由壳生成、默认启用、尺寸取卡种定死值
-        let (target, op) = plan_card_action(&cfg, &CardKind::Todo, 42);
+        // 已是目标态 / 模板关闭：无操作，重复触发不会反复写。
+        assert!(plan_visibility_intent(&cfg, &CardKind::Performance, Some("perf-1"), true, 42).is_none());
+        assert!(plan_visibility_intent(&cfg, &CardKind::Weather, Some("weather-1"), false, 42).is_none());
+        assert!(plan_visibility_intent(&cfg, &CardKind::Todo, None, false, 42).is_none());
+
+        // 模板打开：卡种默认尺寸/刷新，恰一条 CardAdd。
+        let (target, op) = plan_visibility_intent(&cfg, &CardKind::Todo, None, true, 42).unwrap();
         assert!(target);
-        match op {
-            Op::CardAdd { card, insert } => {
-                assert_eq!(card.id, "todo-42");
-                assert_eq!(card.kind, CardKind::Todo);
-                assert!(card.enabled);
-                assert_eq!(card.size, CardKind::Todo.default_size());
-                assert_eq!(card.refresh_ms, default_refresh(&CardKind::Todo));
-                assert_eq!(insert, None);
-            }
-            other => panic!("没有记录时必须走 card.add，实际 {other:?}"),
-        }
-        // 磁盘卡的默认刷新档是 5 秒（建卡也不能落成 1 秒档）
-        let (_, op) = plan_card_action(&cfg, &CardKind::Disks, 7);
+        let Op::CardAdd { card, insert } = op else { panic!("模板打开必须走 card.add") };
+        assert_eq!(card.id, "todo-42");
+        assert_eq!(card.kind, CardKind::Todo);
+        assert!(card.enabled);
+        assert_eq!(card.size, CardKind::Todo.default_size());
+        assert_eq!(card.refresh_ms, minicard_mainui::data::default_refresh_ms(&CardKind::Todo));
+        assert_eq!(insert, None);
+        let (_, op) = plan_visibility_intent(&cfg, &CardKind::Disks, None, true, 7).unwrap();
         match op {
             Op::CardAdd { card, .. } => assert_eq!(card.refresh_ms, 5000),
-            other => panic!("磁盘无记录应走 card.add，实际 {other:?}"),
+            other => panic!("磁盘模板打开应走 card.add，实际 {other:?}"),
         }
     }
 
-    /// 同卡种有多条启用记录（历史脏数据）时只关第一条启用的：与旧语义一致，
-    /// 面板确认后仍显示已启用、用户可再点一次关下一条，不会一次把状态猜错。
+    /// 同卡种有历史重复启用记录时仍只指向第一条启用的记录 id；绝不误写第二条。
     #[test]
-    fn plan_card_action_only_targets_first_enabled_duplicate() {
+    fn visibility_intent_targets_only_first_enabled_duplicate() {
         let mut cfg = Config::default();
         cfg.cards = vec![
             card("clock-off", CardKind::Clock, false),
             card("clock-1", CardKind::Clock, true),
             card("clock-2", CardKind::Clock, true),
         ];
-        let (target, op) = plan_card_action(&cfg, &CardKind::Clock, 1);
-        assert!(!target, "只要有任一启用记录，行语义就是「移除」");
+        // 统一卡堆定位第一条启用记录 clock-1。
+        let preview = PreviewData::build(&cfg, &minicard_core::data::DataSnapshot::default(), None, None, None, "test", Instant::now());
+        let selected = preview
+            .desk_cards()
+            .iter()
+            .find(|c| c.kind() == &CardKind::Clock)
+            .unwrap();
+        assert_eq!(selected.view.id, "clock-1");
+        let (target, op) =
+            plan_visibility_intent(&cfg, &CardKind::Clock, Some(selected.view.id.as_str()), false, 1).unwrap();
+        assert!(!target);
         assert_eq!(
             op,
             Op::CardEnable {
@@ -2845,6 +3347,10 @@ mod tests {
                 enabled: false,
             }
         );
+        let mut after = cfg.clone();
+        op.apply(&mut after).unwrap();
+        assert!(after.cards[2].enabled, "第二条重复启用记录本轮不整理、不被误关");
+        assert!(!after.cards[1].enabled);
     }
 
     /// 指纹只对卡片集合变化敏感：同集合恒等，翻启用态/挪位置必须变

@@ -90,14 +90,93 @@ pub struct WeatherSnap {
 
 pub type SharedWeather = Arc<RwLock<Option<WeatherSnap>>>;
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Place {
     /// "绍兴 · 浙江省"
     pub label: String,
     pub city: String,
     pub region: String,
+    pub country: String,
     pub lat: f64,
     pub lon: f64,
+}
+
+/// 可比较、可哈希的地点身份：只由持久化配置推导，供 UI 状态机/天气服务按代次核对。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum WeatherLocation {
+    Auto,
+    /// 旧配置只有城市名、没有坐标：按名字手动定位。
+    CityName(String),
+    /// 新提交路径：城市名 + 经纬度（bit 精确比较）。
+    Coordinates { city: String, lat_bits: u64, lon_bits: u64 },
+}
+
+impl WeatherLocation {
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        let city = cfg.settings.weather_city.trim().to_lowercase();
+        match (cfg.settings.weather_lat, cfg.settings.weather_lon) {
+            (Some(lat), Some(lon)) if lat.is_finite() && lon.is_finite() && !city.is_empty() => Self::Coordinates {
+                city,
+                lat_bits: lat.to_bits(),
+                lon_bits: lon.to_bits(),
+            },
+            _ if !city.is_empty() => Self::CityName(city),
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn from_place(p: &Place) -> Self {
+        Self::Coordinates {
+            city: p.city.trim().to_lowercase(),
+            lat_bits: p.lat.to_bits(),
+            lon_bits: p.lon.to_bits(),
+        }
+    }
+
+    pub fn city(&self) -> Option<&str> {
+        match self {
+            Self::Auto => None,
+            Self::CityName(c) | Self::Coordinates { city: c, .. } => Some(c),
+        }
+    }
+
+    pub fn matches_snapshot(&self, s: &WeatherSnap) -> bool {
+        match self {
+            Self::Auto => s.src == "ip",
+            Self::CityName(city) => s.src == "manual" && s.city.trim().to_lowercase() == *city,
+            Self::Coordinates { city, lat_bits, lon_bits } => {
+                s.src == "manual"
+                    && s.lat.to_bits() == *lat_bits
+                    && s.lon.to_bits() == *lon_bits
+                    && (city.is_empty() || s.city.trim().to_lowercase() == *city)
+            }
+        }
+    }
+}
+
+/// 原子应用一个解析成功的命名地点：城市显示名、经纬度一起换，并清掉旧城市代码。
+/// 不清其它设置、不写盘——写盘时机由外壳 UI 线程掌握。
+pub fn apply_place_to_config(cfg: &mut crate::config::Config, place: &Place) {
+    cfg.settings.weather_city = place.city.trim().to_string();
+    cfg.settings.weather_lat = Some(place.lat);
+    cfg.settings.weather_lon = Some(place.lon);
+    cfg.settings.weather_wxid = None;
+}
+
+/// 自动检测：一次清空城市、经纬度和旧天气代码，真正回到 IP 定位。
+pub fn apply_auto_to_config(cfg: &mut crate::config::Config) {
+    cfg.settings.weather_city.clear();
+    cfg.settings.weather_lat = None;
+    cfg.settings.weather_lon = None;
+    cfg.settings.weather_wxid = None;
+}
+
+/// 城市搜索的结果必须区分「查无结果」与「查询失败」，UI 才能给不同反馈。
+#[derive(Clone, Debug, PartialEq)]
+pub enum SearchOutcome {
+    Found(Vec<Place>),
+    NoResults,
+    Failed(String),
 }
 
 /// WMO 天气码 → 中文（卡片和图标的映射在 web 侧，这里只给文案）
@@ -462,18 +541,46 @@ fn ip_locate() -> Option<(String, f64, f64)> {
 /// 地理编码查「绍兴」只给四川一个小村，浙江绍兴根本没有，不能当主源）；
 /// Photon 不通时回退 Open-Meteo 地理编码。
 pub fn search(q: &str) -> Vec<Place> {
-    let mut out = photon(q);
-    if out.is_empty() {
-        out = openmeteo_geo(q);
+    match search_places(q) {
+        SearchOutcome::Found(v) => v,
+        SearchOutcome::NoResults | SearchOutcome::Failed(_) => Vec::new(),
     }
-    out
 }
 
-fn photon(q: &str) -> Vec<Place> {
+/// 可观测的城市搜索：主源 Photon（中文地名全），失败或空时回退 Open-Meteo 地理编码。
+/// 两者都成功且都为空才是 `NoResults`；网络/解析不可达返回 `Failed`，不再与空混为一谈。
+pub fn search_places(q: &str) -> SearchOutcome {
+    let q = q.trim();
+    if q.is_empty() {
+        return SearchOutcome::NoResults;
+    }
+    classify_search_results(photon(q), openmeteo_geo(q))
+}
+
+/// 纯分类器：把两个 provider 的假响应/真响应统一成可区分结果，单测不访问网络。
+pub fn classify_search_results(
+    primary: Result<Vec<Place>, String>,
+    fallback: Result<Vec<Place>, String>,
+) -> SearchOutcome {
+    match &primary {
+        Ok(v) if !v.is_empty() => return SearchOutcome::Found(v.clone()),
+        _ => {}
+    }
+    match fallback {
+        Ok(v) if !v.is_empty() => SearchOutcome::Found(v),
+        Ok(_) => SearchOutcome::NoResults,
+        Err(e2) => match &primary {
+            Ok(_) => SearchOutcome::Failed(format!("备用地理编码不可达：{e2}")),
+            Err(e1) => SearchOutcome::Failed(format!("地理编码不可达：{e1}；备用：{e2}")),
+        },
+    }
+}
+
+fn photon(q: &str) -> Result<Vec<Place>, String> {
     let url = format!("https://photon.komoot.io/api/?q={}&limit=10", urlencode(q));
-    let Some(v) = get_json(&url) else { return Vec::new() };
+    let v = get_json(&url).ok_or_else(|| "Photon 请求失败".to_string())?;
     let Some(arr) = v.get("features").and_then(|x| x.as_array()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out: Vec<Place> = Vec::new();
     for f in arr {
@@ -508,25 +615,25 @@ fn photon(q: &str) -> Vec<Place> {
         if out.iter().any(|o| o.label == label) {
             continue;   // OSM 里同名节点很多（车站/路口），按标签去重
         }
-        out.push(Place { label, city, region, lat, lon });
+        out.push(Place { label, city, region, country: country.to_string(), lat, lon });
         if out.len() >= 8 {
             break;
         }
     }
-    out
+    Ok(out)
 }
 
-fn openmeteo_geo(q: &str) -> Vec<Place> {
+fn openmeteo_geo(q: &str) -> Result<Vec<Place>, String> {
     let url = format!(
         "{}?name={}&count=8&language=zh&format=json",
         GEOCODE,
         urlencode(q)
     );
-    let Some(v) = get_json(&url) else { return Vec::new() };
+    let v = get_json(&url).ok_or_else(|| "Open-Meteo 地理编码请求失败".to_string())?;
     let Some(arr) = v.get("results").and_then(|x| x.as_array()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    arr.iter()
+    Ok(arr.iter()
         .filter_map(|r| {
             let city = r.get("name").and_then(|x| x.as_str())?.to_owned();
             let region = r
@@ -549,9 +656,9 @@ fn openmeteo_geo(q: &str) -> Vec<Place> {
                 label.push_str(" · ");
                 label.push_str(country);
             }
-            Some(Place { label, city, region, lat, lon })
+            Some(Place { label, city, region, country: country.to_string(), lat, lon })
         })
-        .collect()
+        .collect())
 }
 
 fn urlencode(s: &str) -> String {
@@ -708,6 +815,11 @@ pub fn write_cache(s: &WeatherSnap) {
     }
 }
 
+/// 地点已切换时清掉旧地点缓存，避免下次启动在抓取失败时把旧城市贴到新城市名下。
+pub fn clear_cache() {
+    let _ = std::fs::remove_file(cache_path());
+}
+
 /// 新快照缺预报时沿用上一份好 `days`（预报源抖动/不可达时卡面不再被清空）。
 /// 返回是否真的沿用了旧值。
 pub fn merge_missing_days(new: &mut WeatherSnap, old: Option<&WeatherSnap>) -> bool {
@@ -726,13 +838,15 @@ pub fn merge_missing_days(new: &mut WeatherSnap, old: Option<&WeatherSnap>) -> b
 pub fn refresh_local(shared: &SharedWeather) -> Result<WeatherSnap, String> {
     let cfg = crate::config::Config::load();
     let mut s = fetch(&cfg)?;
-    // 预报失败不能让「有实况、无预报」的快照覆盖掉上一次好的三日预报
+    // 预报失败只允许**同一地点**沿用上一次好的三日预报；不能把旧城市预报沿给新城市。
+    let location = WeatherLocation::from_config(&cfg);
     let old = shared
         .read()
         .map(|g| g.clone())
         .unwrap_or_default()
         .or_else(read_cache);
-    merge_missing_days(&mut s, old.as_ref());
+    let same_place = old.as_ref().filter(|o| location.matches_snapshot(o));
+    merge_missing_days(&mut s, same_place);
     *shared.write().unwrap() = Some(s.clone());
     write_cache(&s);
     Ok(s)
@@ -880,5 +994,103 @@ mod tests {
         assert_eq!(FORECAST_HOSTS[0], "https://api.open-meteo.com");
         assert_eq!(FORECAST_HOSTS.len(), 2);
         assert!(FORECAST_HOSTS[1].contains("historical-forecast-api"));
+    }
+
+    fn fake_place(city: &str, lat: f64, lon: f64) -> Place {
+        Place {
+            label: format!("{city} · 测试省"),
+            city: city.into(),
+            region: "测试省".into(),
+            country: "中国".into(),
+            lat,
+            lon,
+        }
+    }
+
+    #[test]
+    fn apply_named_place_atomically_replaces_city_coords_and_clears_old_wxid() {
+        let mut cfg = crate::config::Config::default();
+        cfg.settings.weather_city = "旧城".into();
+        cfg.settings.weather_lat = Some(10.0);
+        cfg.settings.weather_lon = Some(20.0);
+        cfg.settings.weather_wxid = Some("101999999".into());
+        let hz = fake_place("杭州", 30.25, 120.17);
+        apply_place_to_config(&mut cfg, &hz);
+        assert_eq!(cfg.settings.weather_city, "杭州");
+        assert_eq!(cfg.settings.weather_lat, Some(30.25));
+        assert_eq!(cfg.settings.weather_lon, Some(120.17));
+        assert_eq!(cfg.settings.weather_wxid, None, "旧 wxid 必须清掉，避免旧城市代码串新坐标");
+        let loc = WeatherLocation::from_config(&cfg);
+        assert_eq!(loc, WeatherLocation::from_place(&hz));
+        // 序列化往返保持坐标 bit 精确，代次地点键仍相等。
+        let json = serde_json::to_string(&cfg.settings).unwrap();
+        let back: crate::config::Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(WeatherLocation::from_config(&crate::config::Config { settings: back, ..Default::default() }), loc);
+    }
+
+    #[test]
+    fn apply_auto_clears_city_both_coordinates_and_wxid() {
+        let mut cfg = crate::config::Config::default();
+        cfg.settings.weather_city = "杭州".into();
+        cfg.settings.weather_lat = Some(30.25);
+        cfg.settings.weather_lon = Some(120.17);
+        cfg.settings.weather_wxid = Some("101210101".into());
+        apply_auto_to_config(&mut cfg);
+        assert!(cfg.settings.weather_city.is_empty());
+        assert_eq!(cfg.settings.weather_lat, None);
+        assert_eq!(cfg.settings.weather_lon, None);
+        assert_eq!(cfg.settings.weather_wxid, None);
+        assert_eq!(WeatherLocation::from_config(&cfg), WeatherLocation::Auto);
+    }
+
+    #[test]
+    fn search_outcomes_distinguish_success_no_result_and_failure_with_fake_responses() {
+        let hz = fake_place("杭州", 30.25, 120.17);
+        assert_eq!(
+            classify_search_results(Ok(vec![hz.clone()]), Err("备用也没网".into())),
+            SearchOutcome::Found(vec![hz.clone()])
+        );
+        let sh = fake_place("绍兴", 30.0, 120.58);
+        assert_eq!(
+            classify_search_results(Err("主源断网".into()), Ok(vec![sh.clone()])),
+            SearchOutcome::Found(vec![sh.clone()])
+        );
+        assert_eq!(
+            classify_search_results(Ok(vec![]), Ok(vec![])),
+            SearchOutcome::NoResults
+        );
+        assert_eq!(
+            classify_search_results(Ok(vec![]), Ok(vec![])),
+            SearchOutcome::NoResults
+        );
+        let failed = classify_search_results(Err("主源断网".into()), Err("备用断网".into()));
+        assert!(matches!(failed, SearchOutcome::Failed(e) if e.contains("主源断网") && e.contains("备用断网")));
+        let partial = classify_search_results(Ok(vec![]), Err("备用超时".into()));
+        assert!(matches!(partial, SearchOutcome::Failed(_)), "不能把备用不可达误报成查无结果");
+        assert_eq!(search_places("   "), SearchOutcome::NoResults, "空查询本地直接无结果，不联网");
+    }
+
+    #[test]
+    fn location_identity_and_forecast_merge_never_cross_city() {
+        let mut old_cfg = crate::config::Config::default();
+        old_cfg.settings.weather_city = "杭州".into();
+        old_cfg.settings.weather_lat = Some(30.25);
+        old_cfg.settings.weather_lon = Some(120.17);
+        let old_loc = WeatherLocation::from_config(&old_cfg);
+        let old_snap = WeatherSnap {
+            city: "杭州".into(), lat: 30.25, lon: 120.17, src: "manual".into(),
+            days: vec![DayOut { label: "今天".into(), code: 1, hi: 20.0, lo: 10.0 }],
+            ..Default::default()
+        };
+        assert!(old_loc.matches_snapshot(&old_snap));
+        let new_loc = WeatherLocation::from_place(&fake_place("绍兴", 30.0, 120.58));
+        assert!(!new_loc.matches_snapshot(&old_snap), "旧城市快照不能冒充新地点");
+        let mut fresh = WeatherSnap { city: "绍兴".into(), lat: 30.0, lon: 120.58, src: "manual".into(), ..Default::default() };
+        let old_for_new = new_loc.matches_snapshot(&old_snap).then_some(&old_snap);
+        assert!(!merge_missing_days(&mut fresh, old_for_new), "换城不得沿用旧城市预测");
+        assert!(fresh.days.is_empty());
+        let auto = WeatherSnap { src: "ip".into(), city: "温州".into(), ..Default::default() };
+        assert!(WeatherLocation::Auto.matches_snapshot(&auto));
+        assert!(!new_loc.matches_snapshot(&auto));
     }
 }

@@ -1,8 +1,9 @@
 //! 预览数据（真实快照 → 卡片绘制入参）。
 //!
 //! 主界面不直接读文件/系统；外壳每秒把 `DataSnapshot` / 天气 / 媒体快照喂进来，
-//! 这里统一映射成卡片 crate 能吃的类型。这样桌面页大卡与添加面板的状态判定
-//! 共用同一份数据，不会一边显示启用、一边显示没启用。
+//! 这里统一映射成卡片 crate 能吃的类型。桌面页卡堆、胶囊、右侧设置目标全部读
+//! [`PreviewData::desk_cards`] 这一份派生列表：亮/灰只表达是否显示在桌面，
+//! 选中表达正在预览哪一项；没有真实记录时用该类型的默认模板做只读预览。
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,7 +15,7 @@ use minicard_cards::music::Music;
 use minicard_cards::pomo::{Pomo, PomoMode};
 use minicard_cards::todo::Item;
 use minicard_cards::weather::{Day, Weather};
-use minicard_core::config::{CardInstance, CardKind, Config, Dock, MANAGED_CARD_KINDS};
+use minicard_core::config::{CardInstance, CardKind, Config, Dock, Op, MANAGED_CARD_KINDS};
 use minicard_core::data::DataSnapshot;
 use minicard_core::media::MusicSnap;
 use minicard_core::weather::WeatherSnap;
@@ -77,12 +78,9 @@ fn days_in_month(y: i32, m: u32) -> u32 {
 
 #[derive(Clone, Debug)]
 pub struct CardView {
-    /// 在 `Config.cards` 里的下标（写回时用）
-    pub config_index: usize,
     pub id: String,
     pub kind: CardKind,
     pub title: String,
-    pub desc: String,
     pub size: [f32; 2],
     pub enabled: bool,
     pub pinned: bool,
@@ -94,13 +92,11 @@ pub struct CardView {
 }
 
 impl CardView {
-    fn from_instance(idx: usize, c: &CardInstance) -> Self {
+    fn from_instance(c: &CardInstance) -> Self {
         Self {
-            config_index: idx,
             id: c.id.clone(),
             kind: c.kind.clone(),
             title: c.kind.display_name().to_string(),
-            desc: kind_desc(&c.kind).to_string(),
             size: c.size,
             enabled: c.enabled,
             pinned: c.pinned,
@@ -117,28 +113,121 @@ impl CardView {
     }
 }
 
-pub fn kind_desc(k: &CardKind) -> &'static str {
-    match k {
-        CardKind::Performance => "CPU、内存、GPU 占用",
-        CardKind::Disks => "各盘已用一目了然",
-        CardKind::Clock => "大号时间、日期与农历",
-        CardKind::Weather => "温度、三日预报与湿度",
-        CardKind::NetRate => "实时上下行 · 近 60 秒",
-        CardKind::Pomodoro => "专注倒计时与进度",
-        CardKind::Music => "封面、歌名与播放控制",
-        CardKind::Calendar => "全月视图，今天一眼可见",
-        CardKind::Todo => "桌面清单，勾选即时生效",
-        CardKind::Notify => "系统通知按应用归档",
+/// 某类型新建记录时的默认刷新间隔（毫秒）。模板预览也用它，保证新建前后
+/// 「刷新间隔」显示的是同一种默认值。
+pub fn default_refresh_ms(kind: &CardKind) -> u64 {
+    match kind {
+        CardKind::Disks => 5000,
+        CardKind::Weather | CardKind::Calendar => 60_000,
+        _ => 1000,
     }
+}
+
+/// 统一卡堆的一项：`config_index=None` 仅表示该类型当前没有任何落盘记录，
+/// `view` 是默认模板的只读预览；`enabled` 永远是记录的真实启用态。
+#[derive(Clone, Debug)]
+pub struct DeskCardView {
+    pub config_index: Option<usize>,
+    pub view: CardView,
+}
+
+impl DeskCardView {
+    pub fn kind(&self) -> &CardKind {
+        &self.view.kind
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.view.enabled
+    }
+
+    /// 模板预览（没有真实记录）才禁用位置/固定/刷新等写回控件。
+    pub fn is_template(&self) -> bool {
+        self.config_index.is_none()
+    }
+}
+
+fn template_card(kind: &CardKind) -> DeskCardView {
+    DeskCardView {
+        config_index: None,
+        view: CardView {
+            id: String::new(),
+            kind: kind.clone(),
+            title: kind.display_name().to_string(),
+            size: kind.default_size(),
+            enabled: false,
+            pinned: false,
+            pos: [0.0, 0.0],
+            refresh_ms: default_refresh_ms(kind),
+            show_gpu: true,
+            warn90: true,
+            todo: Vec::new(),
+        },
+    }
+}
+
+/// 纯显隐规划：目标是绝对值（`show`），不是「读当前值再取反」。
+///
+/// - 已有记录：按**这一条记录 id** 精确启停；已经处于目标态 → `None`。
+/// - 没有任何记录（模板预览）且打开 → 生成一条默认记录，`CardAdd` 恰新建一次。
+/// - 模板关闭、禁用记录关闭、启用记录打开 → 无可执行对象 → `None`。
+///
+/// 返回 `(确认前就展示的目标态, 意图)`；意图不直接落盘，由绘制进程消费
+/// `card.enable`/`card.add` 后，外壳按盘上真值收口。
+pub fn plan_visibility_intent(
+    cfg: &Config,
+    kind: &CardKind,
+    record_id: Option<&str>,
+    show: bool,
+    now_ms: u64,
+) -> Option<(bool, Op)> {
+    if let Some(id) = record_id.filter(|id| !id.is_empty()) {
+        // 精确按 id 定位；同类型其他记录（包括重复启用项）绝不能被误写。
+        let rec = cfg.cards.iter().find(|c| c.id == id && c.kind == *kind)?;
+        if rec.enabled == show {
+            return None;
+        }
+        return Some((
+            show,
+            Op::CardEnable {
+                id: Some(rec.id.clone()),
+                kind: Some(kind.clone()),
+                enabled: show,
+            },
+        ));
+    }
+    if !show {
+        // 模板本来就是关；关闭没有可停用的真实记录。
+        return None;
+    }
+    if cfg.cards.iter().any(|c| c.kind == *kind) {
+        // 视图是模板就不该存在同类型记录；多线程迟到/陈旧视图不新建第二条。
+        return None;
+    }
+    let n = cfg.cards.len() as f32;
+    let slug = format!("{kind:?}").to_lowercase();
+    let card = CardInstance {
+        id: format!("{slug}-{now_ms}"),
+        kind: kind.clone(),
+        enabled: true,
+        size: kind.default_size(),
+        pos: [80.0 + n * 26.0, 80.0 + n * 26.0],
+        refresh_ms: default_refresh_ms(kind),
+        pinned: false,
+        show_gpu: true,
+        warn90: true,
+        todo: Vec::new(),
+    };
+    Some((true, Op::CardAdd { card, insert: None }))
 }
 
 /// 桌面页一颗胶囊的静态信息（见 [`PreviewData::desk_chips`]）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeskChip {
     pub kind: CardKind,
-    /// 在桌面启用中（亮态）；否则灰态（点击开添加面板）。
+    /// 在桌面启用中（亮态）；否则灰态，只表达“未显示在桌面”，仍可点选预览。
     pub enabled: bool,
-    /// 启用时在 `PreviewData::cards`（启用列表）里的下标，点选编辑的目标；灰态为 `None`。
+    /// 在 [`PreviewData::desk_cards`] 里的下标；九种受管卡恒为 `Some`，
+    /// `Notify` 仅在有启用记录时尾随出现。点击它只改变选中，不写配置。
     pub select_pos: Option<usize>,
 }
 
@@ -150,10 +239,11 @@ pub struct Metric {
 }
 
 pub struct PreviewData {
-    /// 桌面上启用的卡（deck 芯片 / 大卡预览用）
-    pub cards: Vec<CardView>,
-    /// 全部卡（添加面板的行状态用，含已禁用但记录还在的卡）
-    pub all_cards: Vec<CardView>,
+    /// 统一卡堆：每种受管卡一项（优先启用记录，其次禁用记录，再次模板），
+    /// `Notify` 有启用记录时尾随。卡堆、胶囊、选中解析都只读这一份。
+    desk_cards: Vec<DeskCardView>,
+    /// 真实启用记录数（不是卡堆条目数；同类型重复启用会照实计数）。
+    enabled_total: usize,
     pub selected: usize,
     /// Dock 页预览的**唯一数据源**：直接用 config 的 `Dock`（与桌面 Dock 同一套语义与命中），
     /// 不再维护第二份 `id/name/path`。尺寸/放大/通知融合由 `MainState` 的控件状态在绘制时覆盖。
@@ -183,8 +273,8 @@ impl Default for PreviewData {
     fn default() -> Self {
         let clock = ClockView::now();
         Self {
-            cards: Vec::new(),
-            all_cards: Vec::new(),
+            desk_cards: Vec::new(),
+            enabled_total: 0,
             selected: 0,
             dock: Dock::default(),
             dock_icons: Vec::new(),
@@ -256,13 +346,40 @@ impl PreviewData {
         now: Instant,
     ) -> Self {
         let clock = ClockView::now();
-        let all_cards: Vec<CardView> = cfg
+        let mut desk_cards: Vec<DeskCardView> = Vec::with_capacity(10);
+        for kind in MANAGED_CARD_KINDS {
+            let idx = cfg
+                .cards
+                .iter()
+                .position(|c| c.kind == kind && c.enabled)
+                .or_else(|| cfg.cards.iter().position(|c| c.kind == kind));
+            match idx {
+                Some(i) => desk_cards.push(DeskCardView {
+                    config_index: Some(i),
+                    view: CardView::from_instance(&cfg.cards[i]),
+                }),
+                None => desk_cards.push(template_card(&kind)),
+            }
+        }
+        // Notify 按既有口径：只有启用记录才尾随；禁用 Notify 不占卡堆槽，
+        // 也不以模板形式进入受管九种。
+        if let Some((i, c)) = cfg
             .cards
             .iter()
             .enumerate()
-            .map(|(i, c)| CardView::from_instance(i, c))
-            .collect();
-        let cards: Vec<CardView> = all_cards.iter().filter(|c| c.enabled).cloned().collect();
+            .find(|(_, c)| c.kind == CardKind::Notify && c.enabled)
+        {
+            desk_cards.push(DeskCardView {
+                config_index: Some(i),
+                view: CardView::from_instance(c),
+            });
+        }
+        let enabled_total = cfg.cards.iter().filter(|c| c.enabled).count();
+        // 默认选中第一张启用卡；一张都没启用时落在第一项（性能）的灰态模板。
+        let selected = desk_cards
+            .iter()
+            .position(|c| c.view.enabled)
+            .unwrap_or(0);
 
         let mem_pct = if snap.mem_total > 0 {
             (snap.mem_used as f32 / snap.mem_total as f32 * 100.0).clamp(0.0, 100.0)
@@ -322,9 +439,9 @@ impl PreviewData {
         let dock_running = vec![false; dock.items.len()];
 
         Self {
-            cards,
-            all_cards,
-            selected: 0,
+            desk_cards,
+            enabled_total,
+            selected,
             dock,
             dock_icons,
             dock_running,
@@ -370,62 +487,42 @@ impl PreviewData {
         self.now = now;
     }
 
-    pub fn selected_card(&self) -> Option<&CardView> {
-        self.cards.get(self.selected.min(self.cards.len().saturating_sub(1)))
+    pub fn desk_cards(&self) -> &[DeskCardView] {
+        &self.desk_cards
+    }
+
+    pub fn selected_card(&self) -> Option<&DeskCardView> {
+        self.desk_cards
+            .get(self.selected.min(self.desk_cards.len().saturating_sub(1)))
+    }
+
+    pub fn enabled_count(&self) -> usize {
+        self.enabled_total
     }
 
     /// 桌面页右侧胶囊的组成（绘制与壳的点击分发共用这一份，禁止两边各排一遍）：
-    /// 九种受管卡**全量常驻**——启用的亮、未启用/无记录的灰。删卡片库后禁用卡
-    /// 不能在桌面页「隐身」：用户必须一眼看到全部卡和各自启停态，灰胶囊就是入口。
-    /// `Notify` 不在受管九种里，仅当它启用时在末尾加一颗（保住旧 deck 可选中它）。
+    /// 九种受管卡**全量常驻**——亮的在桌面显示，灰的只表示未显示。每一颗都能选中，
+    /// 选中只改预览/设置对象，不打开任何模态。`Notify` 仅在启用时尾随。
     pub fn desk_chips(&self) -> Vec<DeskChip> {
-        let mut v: Vec<DeskChip> = MANAGED_CARD_KINDS
+        self.desk_cards
             .iter()
-            .map(|kind| {
-                let pos = self.cards.iter().position(|c| &c.kind == kind);
+            .enumerate()
+            .map(|(pos, card)| {
                 DeskChip {
-                    kind: *kind,
-                    enabled: pos.is_some(),
-                    select_pos: pos,
+                    kind: card.view.kind.clone(),
+                    enabled: card.view.enabled,
+                    select_pos: Some(pos),
                 }
             })
-            .collect();
-        if let Some(pos) = self
-            .cards
-            .iter()
-            .position(|c| c.kind == CardKind::Notify)
-        {
-            v.push(DeskChip {
-                kind: CardKind::Notify,
-                enabled: true,
-                select_pos: Some(pos),
-            });
-        }
-        v
+            .collect()
     }
 
     pub fn select(&mut self, idx: usize) {
-        if self.cards.is_empty() {
+        if self.desk_cards.is_empty() {
             self.selected = 0;
         } else {
-            self.selected = idx.min(self.cards.len() - 1);
+            self.selected = idx.min(self.desk_cards.len() - 1);
         }
-    }
-
-    pub fn any_enabled(&self, kind: &CardKind) -> bool {
-        self.all_cards.iter().any(|c| c.enabled && &c.kind == kind)
-    }
-
-    pub fn first_enabled(&self, kind: &CardKind) -> Option<&CardView> {
-        self.all_cards.iter().find(|c| c.enabled && &c.kind == kind)
-    }
-
-    /// 任意状态（含仅存在于 config、当前没显示在桌面）的第一张同类型卡。
-    ///
-    /// 添加面板要用它：一张卡被「移除」（enabled=false）后 config 记录、位置与
-    /// 待办内容都还在，重新「添加」是把这条记录重新启用，而不是新建一张。
-    pub fn first_of_kind(&self, kind: &CardKind) -> Option<&CardView> {
-        self.all_cards.iter().find(|c| &c.kind == kind)
     }
 
     /// 仅用于视觉回归台架：九种卡 + 一组可信的示例快照。
@@ -747,7 +844,8 @@ fn map_pomo(cfg: &Config) -> Pomo {
 }
 
 #[cfg(test)]
-mod tests {    use super::*;
+mod tests {
+    use super::*;
 
     #[test]
     fn clock_view_formats_date_and_lunar() {
@@ -774,14 +872,6 @@ mod tests {    use super::*;
         assert_eq!(p.music.title, "未在播放");
     }
 
-    #[test]
-    fn kinds_have_descriptions() {
-        // 添加面板的九行全走这份描述（一句话说明），以白名单为唯一名单来源
-        for k in minicard_core::config::MANAGED_CARD_KINDS {
-            assert!(!kind_desc(&k).is_empty(), "{k:?} 缺一句描述");
-        }
-    }
-
     fn instance(id: &str, kind: CardKind, enabled: bool) -> CardInstance {
         CardInstance {
             id: id.into(),
@@ -797,46 +887,245 @@ mod tests {    use super::*;
         }
     }
 
-    /// 桌面页胶囊全量常驻（删库后禁用卡不许隐身）：九种受管卡恒在、顺序即白名单序；
-    /// 启用的亮态带正确的 select_pos（启用列表下标），未启用的灰态 pos=None；
-    /// Notify 只在启用时尾随一颗，禁用记录在场也不加。
+    fn preview(cards: Vec<CardInstance>) -> PreviewData {
+        let mut cfg = Config::default();
+        cfg.cards = cards;
+        PreviewData::build(
+            &cfg,
+            &DataSnapshot::default(),
+            None,
+            None,
+            None,
+            "test",
+            Instant::now(),
+        )
+    }
+
+    fn managed(kind: &CardKind) -> usize {
+        MANAGED_CARD_KINDS.iter().position(|k| k == kind).unwrap()
+    }
+
     #[test]
-    fn desk_chips_list_all_nine_kinds_with_states() {
-        let build = |cards: Vec<CardInstance>| {
-            let mut cfg = Config::default();
-            cfg.cards = cards;
-            PreviewData::build(
-                &cfg,
-                &DataSnapshot::default(),
-                None,
-                None,
-                None,
-                "test",
-                Instant::now(),
-            )
-        };
-        // 一张都没启用：九颗全灰，没有一颗能被选中
-        let p = build(vec![instance("w-1", CardKind::Weather, false)]);
+    fn zero_enabled_still_has_nine_selectable_entries_and_selected_template() {
+        let p = preview(Vec::new());
+        assert_eq!(p.desk_cards().len(), 9);
+        assert_eq!(p.enabled_count(), 0);
+        assert_eq!(p.selected, 0);
+        assert_eq!(p.selected_card().unwrap().kind(), &CardKind::Performance);
+        assert!(p.selected_card().unwrap().is_template());
+        assert!(!p.selected_card().unwrap().enabled());
+
         let chips = p.desk_chips();
-        assert_eq!(chips.len(), 9, "一张未启时九颗全在");
+        assert_eq!(chips.len(), 9);
         for (chip, kind) in chips.iter().zip(MANAGED_CARD_KINDS.iter()) {
-            assert_eq!(chip.kind, *kind, "胶囊序必须等于白名单序");
-            assert!(!chip.enabled && chip.select_pos.is_none(), "{kind:?} 应是灰态");
+            assert_eq!(chip.kind, *kind);
+            assert!(!chip.enabled, "未启用是灰态");
+            assert!(chip.select_pos.is_some(), "灰态仍可点选，不再是添加入口");
         }
-        // Weather+性能启用、通知启用：select_pos 指向启用列表内的真实下标，Notify 尾随
-        let p = build(vec![
-            instance("perf-1", CardKind::Performance, true),
+        // 选中灰态模板不产生任何真实记录或启用数。
+        let mut p = p;
+        let wi = managed(&CardKind::Weather);
+        p.select(wi);
+        assert_eq!(p.selected_card().unwrap().kind(), &CardKind::Weather);
+        assert!(p.selected_card().unwrap().is_template());
+        assert_eq!(p.enabled_count(), 0);
+    }
+
+    #[test]
+    fn selected_disabled_record_reads_its_own_fields_not_defaults() {
+        let mut w = instance("weather-off", CardKind::Weather, false);
+        w.pos = [321.0, 456.0];
+        w.refresh_ms = 5000;
+        w.pinned = true;
+        w.todo = vec![minicard_core::config::TodoItem {
+            text: "自己的待办".into(),
+            done: true,
+        }];
+        let mut p = preview(vec![w]);
+        assert_eq!(p.enabled_count(), 0);
+        p.select(managed(&CardKind::Weather));
+        let c = p.selected_card().unwrap();
+        assert_eq!(c.config_index, Some(0));
+        assert!(!c.is_template());
+        assert!(!c.enabled());
+        assert_eq!(c.view.id, "weather-off");
+        assert_eq!(c.view.pos, [321.0, 456.0]);
+        assert_eq!(c.view.refresh_ms, 5000);
+        assert!(c.view.pinned);
+        assert_eq!(c.view.todo.len(), 1);
+        assert_eq!(c.view.todo[0].text, "自己的待办");
+    }
+
+    #[test]
+    fn template_uses_kind_default_size_and_refresh() {
+        let mut p = preview(Vec::new());
+        for (i, kind) in MANAGED_CARD_KINDS.iter().enumerate() {
+            p.select(i);
+            let c = p.selected_card().unwrap();
+            assert!(c.is_template());
+            assert_eq!(c.view.kind, *kind);
+            assert_eq!(c.view.size, kind.default_size());
+            assert_eq!(c.view.refresh_ms, default_refresh_ms(kind));
+            assert!(c.view.todo.is_empty());
+        }
+    }
+
+    #[test]
+    fn enabled_perf_and_notify_follow_the_old_chip_order() {
+        let p = preview(vec![
             instance("n-1", CardKind::Notify, true),
             instance("w-1", CardKind::Weather, true),
+            instance("perf-1", CardKind::Performance, true),
         ]);
+        assert_eq!(p.enabled_count(), 3);
+        assert_eq!(p.selected_card().unwrap().view.id, "perf-1");
         let chips = p.desk_chips();
-        assert_eq!(chips.len(), 10, "通知启用时尾随一颗");
-        let by_kind = |k: CardKind| chips.iter().find(|c| c.kind == k).unwrap();
-        // 启用列表顺序 = cfg 顺序过滤：perf=0, notify=1, weather=2
-        assert_eq!(by_kind(CardKind::Performance).select_pos, Some(0));
-        assert_eq!(by_kind(CardKind::Weather).select_pos, Some(2));
+        assert_eq!(chips.len(), 10);
+        assert_eq!(&chips[..9].iter().map(|c| c.kind.clone()).collect::<Vec<_>>(), &MANAGED_CARD_KINDS);
         assert_eq!(chips[9].kind, CardKind::Notify);
-        assert_eq!(chips[9].select_pos, Some(1));
-        assert!(!by_kind(CardKind::Todo).enabled, "没启用的卡是灰态不是隐身");
+        assert!(chips[9].enabled);
+        assert_eq!(chips[9].select_pos, Some(p.desk_cards().len() - 1));
+        assert_eq!(p.desk_cards()[9].view.id, "n-1");
+        // 启用项在统一列表里的相对顺序与旧胶囊一致：性能在天气之前、通知尾随。
+        let on: Vec<_> = p
+            .desk_cards()
+            .iter()
+            .filter(|c| c.enabled())
+            .map(|c| c.kind().clone())
+            .collect();
+        assert_eq!(on, vec![CardKind::Performance, CardKind::Weather, CardKind::Notify]);
+    }
+
+    #[test]
+    fn disabled_notify_does_not_enter_and_duplicates_point_to_first_enabled() {
+        let p = preview(vec![
+            instance("n-off", CardKind::Notify, false),
+            instance("w-off", CardKind::Weather, false),
+            instance("w-on-1", CardKind::Weather, true),
+            instance("w-on-2", CardKind::Weather, true),
+        ]);
+        assert_eq!(p.desk_cards().len(), 9);
+        assert!(!p.desk_chips().iter().any(|c| c.kind == CardKind::Notify));
+        let weather = p.desk_cards().get(managed(&CardKind::Weather)).unwrap();
+        assert_eq!(weather.config_index, Some(2));
+        assert_eq!(weather.view.id, "w-on-1");
+        // 真实启用记录数照实统计，不拿去重后的卡堆条目数冒充。
+        assert_eq!(p.enabled_count(), 2);
+    }
+
+    #[test]
+    fn disabling_keeps_entry_and_selection_shows_gray_preview() {
+        let mut on = instance("weather-1", CardKind::Weather, true);
+        on.pos = [555.0, 333.0];
+        let mut p = preview(vec![on.clone()]);
+        let wi = managed(&CardKind::Weather);
+        p.select(wi);
+        assert!(p.selected_card().unwrap().enabled());
+        on.enabled = false;
+        let mut off = preview(vec![on]);
+        off.select(wi);
+        let c = off.selected_card().unwrap();
+        assert_eq!(c.kind(), &CardKind::Weather);
+        assert_eq!(c.view.id, "weather-1");
+        assert_eq!(c.view.pos, [555.0, 333.0]);
+        assert!(!c.enabled());
+        assert!(!c.is_template());
+        assert_eq!(off.enabled_count(), 0);
+    }
+
+    #[test]
+    fn visibility_intent_is_absolute_and_targets_exact_record() {
+        let mut cfg = Config::default();
+        let mut perf_on = instance("perf-on", CardKind::Performance, true);
+        perf_on.pos = [12.0, 34.0];
+        let mut perf_on_dup = instance("perf-on-dup", CardKind::Performance, true);
+        perf_on_dup.pos = [90.0, 90.0];
+        let mut weather_off = instance("weather-off", CardKind::Weather, false);
+        weather_off.pos = [77.0, 88.0];
+        cfg.cards = vec![perf_on, perf_on_dup, weather_off];
+
+        // 启用 → 关闭：只按 id 改第一条启用的性能卡，重复项和位置不动。
+        let (target, op) =
+            plan_visibility_intent(&cfg, &CardKind::Performance, Some("perf-on"), false, 100).unwrap();
+        assert!(!target);
+        assert_eq!(
+            op,
+            Op::CardEnable {
+                id: Some("perf-on".into()),
+                kind: Some(CardKind::Performance),
+                enabled: false
+            }
+        );
+        let mut after = cfg.clone();
+        op.apply(&mut after).unwrap();
+        assert!(!after.cards[0].enabled);
+        assert!(after.cards[1].enabled);
+        assert_eq!(after.cards[0].pos, [12.0, 34.0]);
+
+        // 禁用 → 启用：同一条 id 原样恢复。
+        let (target, op) =
+            plan_visibility_intent(&cfg, &CardKind::Weather, Some("weather-off"), true, 100).unwrap();
+        assert!(target);
+        assert_eq!(
+            op,
+            Op::CardEnable {
+                id: Some("weather-off".into()),
+                kind: Some(CardKind::Weather),
+                enabled: true
+            }
+        );
+        let mut after = cfg.clone();
+        op.apply(&mut after).unwrap();
+        assert!(after.cards[2].enabled);
+        assert_eq!(after.cards[2].pos, [77.0, 88.0]);
+        assert_eq!(after.cards.len(), 3);
+
+        // 已是目标态：全部 no-op，绝不取反。
+        assert!(plan_visibility_intent(&cfg, &CardKind::Performance, Some("perf-on"), true, 100).is_none());
+        assert!(plan_visibility_intent(&cfg, &CardKind::Weather, Some("weather-off"), false, 100).is_none());
+    }
+
+    #[test]
+    fn visibility_intent_template_adds_exactly_one_default_record() {
+        let mut cfg = Config::default();
+        cfg.cards.clear();
+        assert!(plan_visibility_intent(&cfg, &CardKind::Weather, None, false, 100).is_none());
+        let mut after=cfg.clone();
+        for attempt in 0..3 {
+            let (target, op) =
+                plan_visibility_intent(&cfg, &CardKind::Weather, None, true, 100).unwrap();
+            assert!(target);
+            let Op::CardAdd { ref card, insert } = op else { panic!("模板打开应发 card.add") };
+            assert_eq!(insert, None);
+            assert_eq!(card.id, "weather-100");
+            assert_eq!(card.kind, CardKind::Weather);
+            assert!(card.enabled);
+            assert_eq!(card.size, CardKind::Weather.default_size());
+            assert_eq!(card.refresh_ms, default_refresh_ms(&CardKind::Weather));
+            assert_eq!(card.pos, [80.0, 80.0]);
+            let mut next = after.clone();
+            op.apply(&mut next).unwrap();
+            if attempt == 0 {
+                after = next;
+            } else {
+                // 同一意图重放/重复提交同 id 只替换，不新增。
+                assert_eq!(next.cards.len(), 1);
+            }
+        }
+        // 视图已陈旧、盘上其实有记录时不能再生第二条。
+        assert!(plan_visibility_intent(&after, &CardKind::Weather, None, true, 101).is_none());
+    }
+
+    #[test]
+    fn visibility_intent_stale_or_wrong_kind_id_is_ignored() {
+        let mut cfg = Config::default();
+        cfg.cards = vec![
+            instance("perf-on", CardKind::Performance, true),
+            instance("weather-off", CardKind::Weather, false),
+        ];
+        assert!(plan_visibility_intent(&cfg, &CardKind::Performance, Some("weather-off"), false, 1).is_none());
+        assert!(plan_visibility_intent(&cfg, &CardKind::Performance, Some("missing"), false, 1).is_none());
+        // 已是启用目标，不新建、不改写别的 id。
+        assert!(plan_visibility_intent(&cfg, &CardKind::Performance, None, true, 1).is_none());
     }
 }
