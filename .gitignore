@@ -21,3 +21,7 @@ __pycache__/
 # Env / secrets
 .env
 .env.*
+
+# Local release evidence & UI scratch (never committed)
+/.release/
+/.oil-ui/
