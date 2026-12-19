@@ -5,10 +5,11 @@
 ## 1. 发布范围与提交线
 
 - **版本**：`0.1.7`（`src-tauri/Cargo.toml` 的 `[package] version`；Cargo/native 版本未改）。
-- **构建与门禁源提交**（也是合入远端 README 的 `--no-ff` 合并提交）：`dc0333fa2ed425b952adc32264376cd3faa78778`（`dc0333f Merge remote-tracking branch 'origin/main'`）。合并前 `origin/main = 741f27fa1bd73b8f11f6a07b4f98cf3c7be79c7b`（`741f27f Update README.md`，仅 README +2/−1）；本地基线 `06f8133` 领先 23 / 落后 1，合并后本地相对 `origin/main` 领先 27 / 落后 0。合并无冲突：保留本地 `0.1.7 / 纯 Win32 壳，零 Tauri / WebView2 依赖` 与四页 alt（`桌面卡片 / Dock / 外观 / 设置`），保留远端标题 `+dock` 与“为什么不换新图？因为lazy...”自嘲说明，未带回 `0.1.6` 状态行，无卡片库宣传。**未 push。**
+- **构建与门禁源提交**：`dc0333fa2ed425b952adc32264376cd3faa78778`（`dc0333f Merge remote-tracking branch 'origin/main'`，也是第一次合入远端 README 的 `--no-ff` 合并提交）。首次 `git fetch origin main` 时 `origin/main = 741f27fa1bd73b8f11f6a07b4f98cf3c7be79c7b`（`741f27f Update README.md`，仅 README +2/−1）；本地基线 `06f8133` 相对它领先 23 / 落后 1，`dc0333f` 无冲突合并后本地领先 27 / 落后 0，保留了本地 `0.1.7 / 纯 Win32 壳，零 Tauri / WebView2 依赖`、四页 alt（`桌面卡片 / Dock / 外观 / 设置`）、远端标题 `+dock` 与当时的展示图说明，未带回 `0.1.6` 状态行。
+- **远端在收口期间再次前进（外部提交，不是代理推送）**：复验时只读 `git ls-remote` 发现 `origin/main` 已由 `741f27f` 前进到 `31e5e24a2ba7efba809e9b469a6d98ae17e7c9ff`：`b69062f`（2026-12-19 20:19:41，`Update README.md`）删除整个“样式展示”旧截图段（原卡片图 alt 含卡片库、主界面旧四页），`31e5e24`（20:20:23，`Update README.md`）仅把“位置持久化”后的标点改为冒号；两者均只改 `README.md`。随后本地再次执行 `git merge --no-ff origin/main`（未 push），得文档合并提交 `33af15f9ab188186cad2ecb9d662aed356ca5544`；与本地保留下来的旧截图段产生冲突时，**按最新的远端变更删除整个旧“样式展示”段**，保留本地 `0.1.7 / 纯 Win32 壳，零 Tauri / WebView2 依赖` 状态行、远端 `+dock` 标题与标点修订。最终 `README.md` 相对最新 `origin/main` 只差本地版本状态行（以及文件末尾空行规范化），版本 `0.1.7`、无卡片库宣传；旧四页 alt 随远端删除而不再存在，不是遗漏保留。第二次 merge 仅改 `README.md`，不改产品代码、不重建产物。**未 push、未打 tag。**
 - **候选内容**：B 段、D 段、E 段、A1 去 Tauri 纯 Win32 壳、B3 v3（统一选卡显隐、Dock 滚动、应用弹层、天气搜索等）、canonical v4 主界面重排（`06f8133`）。发版前只做三类改动：恢复 `tools/verify/` 最小发版工具、封掉 `MC_AUDIO_PANEL` 的 release 分支并同步注释、同步规范/发布正文/证据文档；未改产品功能或 UI。
 - **液态玻璃**：**延期至下一版本，不在 0.1.7 包内**；本清单与面向用户的发布正文均不宣称本版支持液态玻璃。
-- 本地提交顺序：`06f8133`（基线）→ `4366b37 chore(verify): restore native release gates under tools/verify` → `c693cd3 chore(release): gate audio panel fixture hook to debug` → `d3d6924 docs(release): plan 0.1.7 cleanup and sync typography status` → `dc0333f`（Merge）→ `9d6f70c docs(verify): require exclusive formal instance for update E2E`（仅修正工具 README 的台架前置说明）→ 包含本清单的 `docs(release): record 0.1.7 verification and waivers`。`dc0333f` 之后只有文档提交，不改产品代码、不重建产物。
+- 本地提交顺序：`06f8133`（基线）→ `4366b37 chore(verify): restore native release gates under tools/verify` → `c693cd3 chore(release): gate audio panel fixture hook to debug` → `d3d6924 docs(release): plan 0.1.7 cleanup and sync typography status` → `dc0333f`（首次 Merge）→ `9d6f70c docs(verify): require exclusive formal instance for update E2E`（仅修正工具 README 的台架前置说明）→ `3f04624 docs(release): record 0.1.7 verification and waivers`（本清单首次落库）→ `33af15f`（最终 Merge 最新远端 README）→ 仅同步本清单中远端合并事实的 docs 提交。`dc0333f` 之后只有文档提交/文档合并，不改产品代码、不重建产物；最终 `main` 干净、落后 `origin/main` 0，可直接 fast-forward push。
 
 ## 2. 最终产物、实算哈希与签名
 
@@ -128,7 +129,7 @@
 - **仅 debug（release 字节均不可见）**：`MC_AUDIO_PANEL`（0.1.7 本轮封堵，debug 三秒后打开音频面板逻辑不变）、`MC_ALLOW_MULTI`、`MC_UPDATE_API`、`MC_UPDATE_AUTO_INSTALL`、`MC_UPDATE_RESULT_FILE`、`MC_MAINUI_SS` / `MC_MAINUI_DUMP_SEQ` 等 `MC_MAINUI_*`。基线既有原生取证环境变量的范围外观察见 §3 注。
 - **正式实例退出/回退**：旧实例在最终重建前及最终候选在独占式 E2E 前均走隐藏壳窗 `WM_CLOSE` 正常落盘退出握手，壳与绘制进程退出码 0，无强杀、无删配置；E2E 结束已正常重启最终候选。`%APPDATA%\mini-card\native\0.1.7\minicard-bin.exe` 是最终 native release 正常落盘的安装副本，SHA-256 与本轮 release 一致。
 - **回退**：`v0.1.6` 仍是当前公开可用的回退版本；按 0.1.7 使用说明，0.1.6 只认旧 `config.toml`，不能只覆盖 exe 直接回退，需要相应旧配置备份（真实配置目录保留的历史备份未被本轮改动）；同代更优先使用同格式的 0.1.7 构建。`.release/0.1.7/baseline/` 只是 `06f8133` 旧产物本地备份，不替代公开 v0.1.6，也不是最终候选。
-- **远端影响**：本地 `git fetch origin main` 只读同步；未 push、未建/移 tag、未调用 GitHub API 写 Release、未上传资产。推送前无任何远端影响。
+- **远端影响**：本地只读 `git fetch origin main` / `git ls-remote` 同步并两次本地 `--no-ff` 合入远端 README；未 push、未建/移 tag、未调用 GitHub API 写 Release、未上传资产。收口期间 `origin/main` 的两次前进是外部 `Update README.md` 提交（见 §1），不是代理写入；代理对远端零写入，推送前无代理造成的远端影响。
 
 ## 7. Task 8 最终发版步骤（仅用户本人执行）
 
