@@ -385,8 +385,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "sysinfo",
- "toml 1.1.6+spec-1.1.0",
  "ureq",
  "windows",
  "windows-sys 0.61.2",

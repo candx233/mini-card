@@ -1,5 +1,3 @@
 target/
-assets/*.ttf
-assets/fonts/*.ttf
 **/Cargo.lock
 !minicard-bin/Cargo.lock

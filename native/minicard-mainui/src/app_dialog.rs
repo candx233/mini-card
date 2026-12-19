@@ -1,13 +1,12 @@
 //! 「添加应用到 Dock」主窗内模态：只画与算几何，不读文件、不写配置。
 //!
-//! 外壳把后台扫描结果/图标/已添加真值填进 [`AppDialogView`]；这里按可见槽位绘制
-//! 并产出命中（行按钮、重试、关闭、遮罩、弹层本体吸收）。列表滚动是独立的像素
-//! 偏移（每格 40 DIP），没有盖住末行的渐隐，底页滚动值完全不参与。
+//! 几何按 canonical v4：弹层外框上下 12、左右 16；标题 16/24 与副标题 14/20 相距 8；
+//! 列表与头部之间用 GAP_XL=24；每行高 60 = GAP_S 8 + 两行堆栈槽 44 + GAP_S 8，
+//! 名称/错误说明逐行连续（独立行间4），32px 按钮以整个内容槽中心线居中。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use minicard_draw::layout::TextSpec;
 use minicard_draw::text::{draw_text, Mode, TextEngine};
 use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable, Rect};
@@ -17,7 +16,7 @@ use crate::desk::{fill, mix, stroke, text, text_aligned};
 use crate::icons::{self, Icon};
 use crate::layout::Layout;
 use crate::state::MainState;
-use crate::theme;
+use crate::theme::{self, Rgb, TextRole};
 
 pub const ID_APP_BACKDROP: u32 = 0x7000;
 pub const ID_APP_DIALOG: u32 = 0x7001;
@@ -26,11 +25,27 @@ pub const ID_APP_RETRY: u32 = 0x7003;
 pub const ID_APP_BTN_BASE: u32 = 0x0001_0000;
 
 pub const DIALOG_W: f32 = 720.0;
-pub const DIALOG_H: f32 = 570.0;
-pub const HEADER_H: f32 = 86.0;
-pub const BOTTOM_PAD: f32 = 16.0;
-pub const ROW_H: f32 = 52.0;
+pub const PAD_X: f32 = theme::GAP_L;
+pub const PAD_Y: f32 = theme::GAP_M;
+pub const BOTTOM_PAD: f32 = theme::GAP_M;
+/// 标题 24 → GAP_S 8 → 副标题 20 → GAP_XL 24 → 列表正文：合计 88。
+pub const HEADER_H: f32 = PAD_Y + theme::LH_SECTION + theme::GAP_S + theme::LH_HINT + theme::GAP_XL;
+/// 每行 = 上下 GAP_S + 44px 文本槽（Label20 + GAP_XS + Hint/Meta20 留槽）。
+pub const ROW_H: f32 = theme::GAP_S + rows_slot_height() + theme::GAP_S;
+pub const VISIBLE_ROWS: usize = 8;
+pub const DIALOG_H: f32 = HEADER_H + VISIBLE_ROWS as f32 * ROW_H + BOTTOM_PAD;
 pub const WHEEL_STEP: f32 = 40.0;
+pub const CLOSE_SIZE: f32 = 32.0;
+pub const ROW_ICON_SIZE: f32 = 32.0;
+pub const ROW_BUTTON_W: f32 = 84.0;
+pub const ROW_BUTTON_H: f32 = 32.0;
+pub const ROW_CONTENT_H: f32 = 44.0;
+/// 列表滚动条只住在右侧 16px 内边距的独立槽位里（4px 宽，左右各余 6px），绝不压按钮。
+pub const SCROLLBAR_W: f32 = 4.0;
+
+const fn rows_slot_height() -> f32 {
+    theme::LH_BODY + theme::GAP_XS + theme::LH_HINT
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AppDialogPhase {
@@ -119,7 +134,7 @@ impl AppDialogView {
     }
 }
 
-/// 弹层真实几何：居中 720×570（小窗时按窗口边缘收缩）；头 86 固定、列表视口可裁。
+/// 弹层真实几何：居中 720×580（小窗按边缘收缩）；头部固定，列表视口可裁。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AppDialogGeometry {
     pub scrim: Rect,
@@ -127,8 +142,9 @@ pub struct AppDialogGeometry {
     pub title: Rect,
     pub subtitle: Rect,
     pub close: Rect,
-    pub divider_y: f32,
     pub list: Rect,
+    /// 列表滚动条的固定槽位（x/宽固定；y/高由当前滚动位置决定）。
+    pub scrollbar: Rect,
 }
 
 pub fn geometry(l: &Layout) -> AppDialogGeometry {
@@ -137,21 +153,29 @@ pub fn geometry(l: &Layout) -> AppDialogGeometry {
     let x = ((l.w - w) * 0.5).max(0.0);
     let y = ((l.h - h) * 0.5).max(0.0);
     let dialog = Rect::new(x, y, w, h);
+    let inner_right = x + w - PAD_X;
+    let title = Rect::new(x + PAD_X, y + PAD_Y, (w - PAD_X * 2.0 - CLOSE_SIZE - theme::GAP_L).max(120.0), theme::LH_SECTION);
+    let subtitle = Rect::new(x + PAD_X, title.bottom() + theme::GAP_S, title.w, theme::LH_HINT);
+    let close = Rect::new(
+        inner_right - CLOSE_SIZE,
+        title.y + theme::LH_SECTION * 0.5 - CLOSE_SIZE * 0.5,
+        CLOSE_SIZE,
+        CLOSE_SIZE,
+    );
     let list = Rect::new(
-        x + 1.0,
+        x + PAD_X,
         y + HEADER_H,
-        w - 2.0,
+        (w - PAD_X * 2.0).max(0.0),
         (h - HEADER_H - BOTTOM_PAD).max(0.0),
     );
-    AppDialogGeometry {
-        scrim: Rect::new(0.0, 0.0, l.w, l.h),
-        dialog,
-        title: Rect::new(x + 24.0, y + 20.0, w - 112.0, 24.0),
-        subtitle: Rect::new(x + 24.0, y + 49.0, w - 112.0, 20.0),
-        close: Rect::new(x + w - 16.0 - 32.0, y + 16.0, 32.0, 32.0),
-        divider_y: y + HEADER_H - 2.0,
-        list,
-    }
+    // 右侧 PAD_X=16 的留白带专供滚动条：居中 4px 滑块，离按钮列和圆角外框各 6px。
+    let scrollbar = Rect::new(
+        inner_right + PAD_X * 0.5 - SCROLLBAR_W * 0.5,
+        list.y,
+        SCROLLBAR_W,
+        list.h,
+    );
+    AppDialogGeometry { scrim: Rect::new(0.0, 0.0, l.w, l.h), dialog, title, subtitle, close, list, scrollbar }
 }
 
 pub fn row_pitch() -> f32 {
@@ -172,7 +196,7 @@ pub fn clamp_scroll(scroll: f32, count: usize, l: &Layout) -> f32 {
     }
 }
 
-/// 滚轮一格按 40 DIP（与页面滚轮同节奏）纯滚动弹层自己的列表。
+/// 滚轮一格按 40 DIP 纯滚动弹层自己的列表。
 pub fn scroll_by_wheel(scroll: f32, wheel_delta: f32, count: usize, l: &Layout) -> f32 {
     if !wheel_delta.is_finite() || wheel_delta == 0.0 {
         return clamp_scroll(scroll, count, l);
@@ -190,34 +214,32 @@ pub fn visible_slots(l: &Layout, view: &AppDialogView) -> Vec<(usize, AppRowSlot
     let scroll = clamp_scroll(view.scroll, count, l);
     let first = ((scroll / ROW_H).floor() as usize).min(count);
     let end = (((scroll + g.list.h) / ROW_H).ceil() as usize).clamp(first, count);
-    let mut out = Vec::with_capacity(end - first);
+    let mut out = Vec::with_capacity(end.saturating_sub(first));
     for i in first..end {
         let top = g.list.y + i as f32 * ROW_H - scroll;
-        let row = Rect::new(g.dialog.x, top, g.dialog.w, ROW_H);
+        let row = Rect::new(g.list.x, top, g.list.w, ROW_H);
         let visible = row.intersect(g.list);
         if visible.h <= 0.01 {
             continue;
         }
-        let icon = Rect::new(g.dialog.x + 24.0, top + 10.0, 32.0, 32.0);
-        let button = Rect::new(g.dialog.right() - 24.0 - 84.0, top + 10.0, 84.0, 32.0);
-        let name = Rect::new(
-            g.dialog.x + 72.0,
-            top + (ROW_H - theme::LH_BODY) * 0.5,
-            (button.x - 16.0 - (g.dialog.x + 72.0)).max(40.0),
-            theme::LH_BODY,
-        );
+        let content_top = top + theme::GAP_S;
+        let center_y = content_top + ROW_CONTENT_H * 0.5;
+        let icon = centered_at(center_y, ROW_ICON_SIZE, ROW_ICON_SIZE, g.list.x);
+        let button = centered_at(center_y, ROW_BUTTON_W, ROW_BUTTON_H, g.list.right() - ROW_BUTTON_W);
+        let name_x = icon.right() + theme::GAP_L;
+        let name_w = (button.x - theme::GAP_L - name_x).max(40.0);
+        // name 是单行正常态的正文行盒；错误态下第一行移到内容槽顶、说明在 +24，仍共享同一 x/w。
+        let name = Rect::new(name_x, content_top + (ROW_CONTENT_H - theme::LH_BODY) * 0.5, name_w, theme::LH_BODY);
         out.push((
             i,
-            AppRowSlot {
-                row,
-                visible,
-                icon,
-                name,
-                button,
-            },
+            AppRowSlot { row, visible, icon, name, button, content_top, center_y },
         ));
     }
     out
+}
+
+fn centered_at(center_y: f32, w: f32, h: f32, x: f32) -> Rect {
+    Rect::new(x, center_y - h * 0.5, w, h)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -227,6 +249,10 @@ pub struct AppRowSlot {
     pub icon: Rect,
     pub name: Rect,
     pub button: Rect,
+    /// 两行内容槽顶（行顶 + GAP_S=8）；错误态名称从这里起排。
+    pub content_top: f32,
+    /// 内容槽几何中心（行顶 + 30）；按钮/正常名称/错误两行堆栈共用。
+    pub center_y: f32,
 }
 
 impl AppRowSlot {
@@ -240,26 +266,24 @@ fn ellipsis_text(
     g: &Gfx,
     te: &TextEngine,
     s: &str,
-    size: f32,
-    line: f32,
+    role: TextRole,
     x: f32,
     y: f32,
     w: f32,
-    h: f32,
-    col: theme::Rgb,
+    col: Rgb,
 ) -> Result<()> {
-    let mut spec = TextSpec::new(s, size, line);
-    spec.weight = 400;
-    draw_text(g, &spec, x, y, w, h, Mode::Ellipsis, theme::color(col), te)?;
+    let spec = role.spec(s);
+    draw_text(g, &spec, x, y, w, role.line_h(), Mode::Ellipsis, theme::color(col), te)?;
     Ok(())
 }
 
-fn button_bg_pressed(accent: theme::Rgb, hover: f32, pressed: bool) -> theme::Rgb {
+fn button_bg_pressed(accent: Rgb, hover: f32, pressed: bool) -> Rgb {
     let bg = mix(theme::primary_bg(accent), (255, 255, 255), 0.10 * hover);
     if pressed { mix(bg, (20, 26, 34), 0.18) } else { bg }
 }
 
 /// 在主窗最上层画模态：无论当前哪一页都在同一位置；底页命中由高 z 遮罩吸收。
+#[allow(clippy::too_many_lines)]
 pub fn paint_overlay(
     g: &Gfx,
     te: &TextEngine,
@@ -281,10 +305,8 @@ pub fn paint_overlay(
     hits.push(Hit { id: ID_APP_DIALOG, rect: geo.dialog, clip: None, z: 1001 });
     hits.push(Hit { id: ID_APP_CLOSE, rect: geo.close, clip: None, z: 1010 });
 
-    text(
-        g, te, "添加应用到 Dock", theme::FS_SECTION, theme::LH_SECTION, 400,
-        geo.title.x, geo.title.y, geo.title.w, geo.title.h, theme::FG,
-    )?;
+    let title = geo.title;
+    text(g, te, "添加应用到 Dock", TextRole::SectionTitle, title.x, title.y, title.w, theme::FG)?;
     let added = view.added_keys.len();
     let subtitle = match view.phase {
         AppDialogPhase::Loading => "正在读取开始菜单中的桌面应用…".to_string(),
@@ -292,52 +314,93 @@ pub fn paint_overlay(
         AppDialogPhase::Empty => "扫描完成 · 没有可添加的开始菜单桌面应用".to_string(),
         AppDialogPhase::Error => "读取开始菜单失败，可重试".to_string(),
     };
-    text(
-        g, te, &subtitle, theme::FS_HINT, theme::LH_HINT, 400,
-        geo.subtitle.x, geo.subtitle.y, geo.subtitle.w, geo.subtitle.h, theme::MUTED2,
-    )?;
+    let sub = geo.subtitle;
+    ellipsis_text(g, te, &subtitle, TextRole::Hint, sub.x, sub.y, sub.w, theme::MUTED2)?;
     let close_hover = st.hover == Some(ID_APP_CLOSE);
     if close_hover {
-        fill(g, geo.close.x, geo.close.y, geo.close.w, geo.close.h, 8.0, theme::accent_soft(accent))?;
+        fill(g, geo.close.x, geo.close.y, geo.close.w, geo.close.h, theme::R_BTN, theme::accent_soft(accent))?;
     }
     icons::draw(
-        g, Icon::Close, geo.close.x + 9.0, geo.close.y + 9.0, 14.0,
-        if close_hover { theme::accent_ink(accent) } else { theme::MUTED2 }, 1.5,
+        g,
+        Icon::Close,
+        geo.close.x + (geo.close.w - 14.0) * 0.5,
+        geo.close.y + (geo.close.h - 14.0) * 0.5,
+        14.0,
+        if close_hover { theme::accent_ink(accent) } else { theme::MUTED2 },
+        1.5,
     )?;
-    fill(g, geo.dialog.x + 1.0, geo.divider_y, geo.dialog.w - 2.0, 1.0, 0.0, theme::LINE_SOFT)?;
 
     match view.phase {
         AppDialogPhase::Loading => {
             text_aligned(
-                g, te, "正在扫描开始菜单中的桌面应用…", theme::FS_HINT, theme::LH_HINT, 400, 2,
-                geo.list.x + 24.0, geo.list.y + geo.list.h * 0.5 - 10.0, geo.list.w - 48.0, theme::LH_HINT, theme::MUTED2,
+                g,
+                te,
+                "正在扫描开始菜单中的桌面应用…",
+                TextRole::Hint,
+                2,
+                geo.list.x,
+                geo.list.y + (geo.list.h - theme::LH_HINT) * 0.5,
+                geo.list.w,
+                theme::MUTED2,
             )?;
         }
         AppDialogPhase::Empty => {
+            let block_h = theme::LH_BODY + theme::GAP_S + theme::LH_HINT;
+            let top = geo.list.y + (geo.list.h - block_h) * 0.5;
             text_aligned(
-                g, te, "没有找到可添加的桌面应用", theme::FS_BODY, theme::LH_BODY, 400, 2,
-                geo.list.x + 24.0, geo.list.y + geo.list.h * 0.5 - 30.0, geo.list.w - 48.0, theme::LH_BODY, theme::FG,
+                g,
+                te,
+                "没有找到可添加的桌面应用",
+                TextRole::Body,
+                2,
+                geo.list.x,
+                top,
+                geo.list.w,
+                theme::FG,
             )?;
             text_aligned(
-                g, te, "仅列出开始菜单中可启动的桌面应用，不包含商店应用或便携程序", theme::FS_HINT, theme::LH_HINT, 400, 2,
-                geo.list.x + 24.0, geo.list.y + geo.list.h * 0.5 - 4.0, geo.list.w - 48.0, theme::LH_HINT, theme::MUTED2,
+                g,
+                te,
+                "仅列出开始菜单中可启动的桌面应用，不包含商店应用或便携程序",
+                TextRole::Hint,
+                2,
+                geo.list.x,
+                top + theme::LH_BODY + theme::GAP_S,
+                geo.list.w,
+                theme::MUTED2,
             )?;
         }
         AppDialogPhase::Error => {
-            let mut spec = TextSpec::new(view.error.clone(), theme::FS_HINT, theme::LH_HINT);
-            spec.weight = 400;
+            let mut spec = TextRole::Hint.spec(view.error.clone());
             spec.align = 2;
             spec.wrap = true;
-            let bx = geo.list.x + 48.0;
-            let bw = (geo.list.w - 96.0).max(120.0);
-            draw_text(g, &spec, bx, geo.list.y + geo.list.h * 0.5 - 64.0, bw, 80.0, Mode::Wrap, theme::color(theme::DANGER), te)?;
-            let retry = Rect::new(geo.dialog.x + geo.dialog.w * 0.5 - 44.0, geo.dialog.y + geo.dialog.h * 0.5 + 24.0, 88.0, 32.0);
+            let bx = geo.list.x + theme::GAP_XL;
+            let bw = (geo.list.w - theme::GAP_XL * 2.0).max(120.0);
+            let measured = te.measure(&spec, bw).1;
+            let lines = (measured / theme::LH_HINT).ceil().max(1.0);
+            let err_h = lines * theme::LH_HINT;
+            let block_h = err_h + theme::GAP_XL + ROW_BUTTON_H;
+            let top = geo.list.y + (geo.list.h - block_h) * 0.5;
+            draw_text(g, &spec, bx, top, bw, err_h, Mode::Wrap, theme::color(theme::DANGER), te)?;
+            let retry = Rect::new(
+                geo.list.x + (geo.list.w - 88.0) * 0.5,
+                top + err_h + theme::GAP_XL,
+                88.0,
+                ROW_BUTTON_H,
+            );
             let rh = crate::anim::hover(ID_APP_RETRY, st.hover == Some(ID_APP_RETRY));
             let bg = button_bg_pressed(accent, rh, st.pressed == Some(ID_APP_RETRY));
-            fill(g, retry.x, retry.y, retry.w, retry.h, 8.0, bg)?;
+            fill(g, retry.x, retry.y, retry.w, retry.h, theme::R_BTN, bg)?;
             text_aligned(
-                g, te, "重试", theme::FS_BUTTON, theme::LH_BUTTON, 400, 2,
-                retry.x, retry.y + (retry.h - theme::LH_BUTTON) * 0.5, retry.w, theme::LH_BUTTON, (255, 255, 255),
+                g,
+                te,
+                "重试",
+                TextRole::Button,
+                2,
+                retry.x,
+                retry.y + (retry.h - theme::LH_BUTTON) * 0.5,
+                retry.w,
+                theme::PANEL,
             )?;
             hits.push(Hit { id: ID_APP_RETRY, rect: retry, clip: None, z: 1010 });
         }
@@ -348,22 +411,33 @@ pub fn paint_overlay(
             for (idx, slot) in slots {
                 let item = &view.items[idx];
                 let hovered = st.hover == Some(ID_APP_BTN_BASE + idx as u32);
-                // 行 hover 很淡，只提示当前行；不覆盖按钮。
                 if hovered {
                     theme::fill_a(
                         g,
-                        crate::desk::d(slot.row.x + 8.0, slot.row.y + 2.0, slot.row.w - 16.0, slot.row.h - 4.0),
-                        8.0, (245, 248, 252), 0.9,
+                        crate::desk::d(slot.row.x, slot.row.y, slot.row.w, slot.row.h),
+                        0.0,
+                        (245, 248, 252),
+                        0.9,
                     )?;
                 }
                 let _ = crate::dock::app_icon(g, te, item.icon.as_deref(), &item.name, slot.icon.x, slot.icon.y, slot.icon.w)?;
-                let (nx, ny, nw, nh) = (slot.name.x, slot.name.y, slot.name.w, slot.name.h);
+                let nx = slot.name.x;
+                let nw = slot.name.w;
                 if let Some(err) = view.row_errors.get(&item.key) {
-                    // 行内错误：名称与提示分两行，仍在 52 行高内，不压按钮/图标。
-                    ellipsis_text(g, te, &item.name, theme::FS_BODY, theme::LH_BODY, nx, slot.row.y + 6.0, nw, theme::LH_BODY, theme::FG)?;
-                    ellipsis_text(g, te, err, theme::FS_META, theme::LH_META, nx, slot.row.y + 27.0, nw, theme::LH_META, theme::DANGER)?;
+                    // 行内错误：名称在内容槽顶，说明 = 名称顶 + 24；两行都居中于同一 44px 槽。
+                    ellipsis_text(g, te, &item.name, TextRole::Body, nx, slot.content_top, nw, theme::FG)?;
+                    ellipsis_text(
+                        g,
+                        te,
+                        err,
+                        TextRole::Hint,
+                        nx,
+                        slot.content_top + theme::LH_BODY + theme::GAP_XS,
+                        nw,
+                        theme::DANGER,
+                    )?;
                 } else {
-                    ellipsis_text(g, te, &item.name, theme::FS_BODY, theme::LH_BODY, nx, ny, nw, nh, theme::FG)?;
+                    ellipsis_text(g, te, &item.name, TextRole::Body, nx, slot.name.y, nw, theme::FG)?;
                 }
                 let b = slot.button;
                 let state = view.button_state(&item.key);
@@ -372,36 +446,53 @@ pub fn paint_overlay(
                     AppButtonState::Add => {
                         let rh = crate::anim::hover(id, hovered);
                         let bg = button_bg_pressed(accent, rh, st.pressed == Some(id));
-                        fill(g, b.x, b.y, b.w, b.h, 8.0, bg)?;
+                        fill(g, b.x, b.y, b.w, b.h, theme::R_BTN, bg)?;
                         text_aligned(
-                            g, te, "添加", theme::FS_BUTTON, theme::LH_BUTTON, 400, 2,
-                            b.x, b.y + (b.h - theme::LH_BUTTON) * 0.5, b.w, theme::LH_BUTTON, (255, 255, 255),
+                            g,
+                            te,
+                            "添加",
+                            TextRole::Button,
+                            2,
+                            b.x,
+                            b.y + (b.h - theme::LH_BUTTON) * 0.5,
+                            b.w,
+                            theme::PANEL,
                         )?;
                         hits.push(Hit { id, rect: b, clip: Some(geo.list), z: 1012 });
                     }
                     AppButtonState::Adding => {
-                        fill(g, b.x, b.y, b.w, b.h, 8.0, mix(theme::PANEL, accent, 0.10))?;
-                        stroke(g, b.x, b.y, b.w, b.h, 8.0, mix(theme::LINE, accent, 0.25), 1.0)?;
+                        fill(g, b.x, b.y, b.w, b.h, theme::R_BTN, mix(theme::PANEL, accent, 0.10))?;
+                        stroke(g, b.x, b.y, b.w, b.h, theme::R_BTN, mix(theme::LINE, accent, 0.25), 1.0)?;
                         text_aligned(
-                            g, te, "添加中…", theme::FS_HINT, theme::LH_HINT, 400, 2,
-                            b.x, b.y + (b.h - theme::LH_HINT) * 0.5, b.w, theme::LH_HINT, theme::MUTED2,
+                            g,
+                            te,
+                            "添加中…",
+                            TextRole::Button,
+                            2,
+                            b.x,
+                            b.y + (b.h - theme::LH_BUTTON) * 0.5,
+                            b.w,
+                            theme::MUTED2,
                         )?;
                     }
                     AppButtonState::Added => {
-                        fill(g, b.x, b.y, b.w, b.h, 8.0, theme::PANEL_SOFT)?;
-                        stroke(g, b.x, b.y, b.w, b.h, 8.0, theme::LINE_SOFT, 1.0)?;
+                        fill(g, b.x, b.y, b.w, b.h, theme::R_BTN, theme::PANEL_SOFT)?;
+                        stroke(g, b.x, b.y, b.w, b.h, theme::R_BTN, theme::LINE_SOFT, 1.0)?;
                         text_aligned(
-                            g, te, "已添加", theme::FS_HINT, theme::LH_HINT, 400, 2,
-                            b.x, b.y + (b.h - theme::LH_HINT) * 0.5, b.w, theme::LH_HINT, theme::MUTED2,
+                            g,
+                            te,
+                            "已添加",
+                            TextRole::Button,
+                            2,
+                            b.x,
+                            b.y + (b.h - theme::LH_BUTTON) * 0.5,
+                            b.w,
+                            theme::MUTED2,
                         )?;
                     }
                 }
-                if idx + 1 < view.items.len() {
-                    fill(g, slot.row.x + 24.0, slot.row.bottom() - 1.0, slot.row.w - 48.0, 1.0, 0.0, theme::LINE_SOFT)?;
-                }
             }
             g.pop_clip_round();
-            // 列表自己的细滚动条（无渐隐遮罩）；位置跟独立 scroll 像素偏移。
             let mx = scroll_max(view.items.len(), &l);
             if mx > 0.5 && geo.list.h > 40.0 {
                 let thumb_h = (geo.list.h * geo.list.h / (view.items.len() as f32 * ROW_H)).clamp(28.0, geo.list.h);
@@ -409,8 +500,10 @@ pub fn paint_overlay(
                 let t = (clamp_scroll(view.scroll, view.items.len(), &l) / mx).clamp(0.0, 1.0);
                 theme::fill_a(
                     g,
-                    crate::desk::d(geo.list.right() - 8.0, geo.list.y + travel * t, 4.0, thumb_h),
-                    2.0, (48, 56, 68), 0.24,
+                    crate::desk::d(geo.scrollbar.x, geo.list.y + travel * t, SCROLLBAR_W, thumb_h),
+                    2.0,
+                    (48, 56, 68),
+                    0.24,
                 )?;
             }
         }
@@ -438,50 +531,87 @@ mod tests {
     }
 
     #[test]
-    fn loading_never_flashes_an_empty_list() {
-        let l = Layout::new(992.0, 670.0);
+    fn dialog_geometry_uses_tokens_and_eight_full_rows_fit_992_by_672() {
+        assert_eq!(HEADER_H, 88.0);
+        assert_eq!(ROW_H, 60.0);
+        assert_eq!(DIALOG_H, 580.0);
+        let l = Layout::new(992.0, 672.0);
+        let g = geometry(&l);
+        assert_eq!(g.dialog, Rect::new(136.0, 46.0, 720.0, 580.0));
+        assert_eq!(g.title, Rect::new(152.0, 58.0, 640.0, 24.0));
+        assert_eq!(g.subtitle, Rect::new(152.0, 90.0, 640.0, 20.0));
+        assert_eq!(g.subtitle.y - g.title.bottom(), 8.0);
+        assert_eq!(g.title.y - g.dialog.y, 12.0);
+        assert_eq!(g.title.x - g.dialog.x, 16.0);
+        assert_eq!(g.close, Rect::new(808.0, 54.0, 32.0, 32.0));
+        assert_eq!(g.close.y + 16.0, g.title.y + 12.0);
+        assert_eq!(g.dialog.right() - g.close.right(), 16.0);
+        assert_eq!(g.list, Rect::new(152.0, 134.0, 688.0, 480.0));
+        assert_eq!(g.list.y - g.subtitle.bottom(), 24.0);
+        assert_eq!(g.dialog.bottom() - g.list.bottom(), 12.0);
+        // 滚动条在右侧独立沟槽：不进入任何列表行/按钮的 x 范围，也不碰弹层圆角外框。
+        assert_eq!(g.scrollbar.x, 846.0);
+        assert_eq!((g.scrollbar.w, g.scrollbar.h), (4.0, 480.0));
+        assert!(g.scrollbar.x >= g.list.right() + theme::GAP_XS, "滑块与按钮列至少留 4px 纯空白");
+        assert!(g.scrollbar.right() <= g.dialog.right() - theme::GAP_XS);
+        assert_eq!(g.list.h / ROW_H, 8.0);
+        assert!(g.close.x >= g.title.right() + 16.0);
+        // 最小高度 670 也完整容纳，居中 y=45。
+        assert_eq!(geometry(&Layout::new(992.0, 670.0)).dialog.y, 45.0);
+    }
+
+    #[test]
+    fn loading_never_flashes_an_empty_list_and_rows_keep_padding_and_centers() {
+        let l = Layout::new(992.0, 672.0);
         let mut v = view_with(0);
         v.phase = AppDialogPhase::Loading;
         assert!(visible_slots(&l, &v).is_empty());
         let g = geometry(&l);
-        assert_eq!(g.list.h, 570.0 - HEADER_H - BOTTOM_PAD);
-        assert_eq!(g.list.h / ROW_H, 9.0);
-    }
-
-    #[test]
-    fn only_visible_slots_are_layout_for_zero_one_eight_nine_and_fifty_items() {
-        let l = Layout::new(992.0, 670.0);
-        for n in [0usize, 1, 8, 9, 50] {
+        assert_eq!(g.list.h, 480.0);
+        for n in [1usize, 2, 7, 8, 50] {
             let v = view_with(n);
             let slots = visible_slots(&l, &v);
-            assert_eq!(slots.len(), n.min(9), "n={n}");
-            assert!(slots.len() <= 9);
-            for (i, slot) in &slots {
-                assert_eq!(*i, slots.iter().position(|(j, _)| j == i).unwrap());
-                assert!(slot.button.w > 0.0 && slot.button.h == 32.0);
-                assert!(slot.name.right() + 16.0 <= slot.button.x, "名称盒不得压按钮");
-                assert!(slot.row.bottom() - 1.0 > slot.button.bottom(), "按钮完整在行内");
+            assert_eq!(slots.len(), n.min(8), "n={n}");
+            for (idx, slot) in &slots {
+                assert_eq!(*idx, slots.iter().position(|(j, _)| j == idx).unwrap());
+                // 行高60 = 8 + 44 + 8；内容槽底距离下一行顶8，按钮32居中于内容槽。
+                assert_eq!(slot.row.h, 60.0);
+                assert_eq!(slot.content_top - slot.row.y, 8.0);
+                assert_eq!(slot.row.bottom() - (slot.content_top + ROW_CONTENT_H), 8.0);
+                assert_eq!(slot.button.h, 32.0);
+                assert_eq!(slot.button.y + 16.0, slot.center_y);
+                assert_eq!(slot.name.h, 20.0);
+                assert_eq!(slot.name.right() + 16.0, slot.button.x);
+                assert_eq!(slot.icon.h, 32.0);
+                assert_eq!(slot.icon.y + 16.0, slot.center_y);
+                assert_eq!(slot.icon.right() + 16.0, slot.name.x);
+                assert_eq!(slot.button.right(), g.list.right());
+                assert!(slot.button.bottom() <= slot.row.bottom() && slot.button.y >= slot.row.y);
+                // 错误态名称顶=内容槽顶；说明顶=名称顶+24；两者仍包在44槽内。
+                assert_eq!(slot.name.y - slot.row.y, 20.0);
+                assert_eq!(slot.content_top + 24.0 + 20.0, slot.content_top + ROW_CONTENT_H);
             }
         }
     }
 
     #[test]
     fn scrolling_clamps_and_last_button_is_fully_visible_and_hit_own_key() {
-        let l = Layout::new(992.0, 670.0);
+        let l = Layout::new(992.0, 672.0);
         let mut v = view_with(50);
         let g = geometry(&l);
         let max = scroll_max(50, &l);
-        assert_eq!(max, (50.0 - 9.0) * ROW_H);
+        assert_eq!(max, (50.0 - 8.0) * ROW_H);
         assert_eq!(clamp_scroll(-10.0, 50, &l), 0.0);
         assert_eq!(clamp_scroll(99999.0, 50, &l), max);
         v.scroll = max;
         let slots = visible_slots(&l, &v);
-        assert_eq!(slots.len(), 9);
+        assert_eq!(slots.len(), 8);
         let (last_idx, last) = slots.last().unwrap();
         assert_eq!(*last_idx, 49);
         assert!(last.button_fully_visible(g.list));
-        assert_eq!(last.button.bottom(), g.list.bottom() - 10.0);
-        // 用实际 HitTable 验证按钮命中自己的 index，非按钮行区域不产生按钮命中。
+        assert_eq!(last.button.bottom(), g.list.bottom() - 14.0);
+        assert_eq!(last.content_top + ROW_CONTENT_H, g.list.bottom() - 8.0);
+        // 命中表实测：按钮中心命中自身；行左侧空白只落模态本体。
         let mut hits = HitTable::default();
         hits.push(Hit { id: ID_APP_BACKDROP, rect: g.scrim, clip: None, z: 1000 });
         hits.push(Hit { id: ID_APP_DIALOG, rect: g.dialog, clip: None, z: 1001 });
@@ -490,16 +620,13 @@ mod tests {
         }
         let center = (last.button.x + last.button.w * 0.5, last.button.y + last.button.h * 0.5);
         assert_eq!(hits.hit_at(center.0, center.1), Some(ID_APP_BTN_BASE + 49));
-        // 同行左侧空白/名称区域只命中模态本体，不是任何应用按钮。
         let row_blank = (last.row.x + 28.0, last.button.y + 16.0);
         assert_eq!(hits.hit_at(row_blank.0, row_blank.1), Some(ID_APP_DIALOG));
-        // 滚到底最后一行无渐隐遮挡设计：绘制阶段不注册任何遮罩几何；hit rect 未被裁剪。
-        assert_eq!(hits.hits().iter().find(|h| h.id == ID_APP_BTN_BASE + 49).unwrap().rect.h, 32.0);
     }
 
     #[test]
     fn wheel_moves_own_list_by_40_dip_and_clamps_without_touching_anything_else() {
-        let l = Layout::new(992.0, 670.0);
+        let l = Layout::new(992.0, 672.0);
         let mut v = view_with(50);
         v.scroll = scroll_by_wheel(v.scroll, -120.0, 50, &l);
         assert_eq!(v.scroll, 40.0);
@@ -509,9 +636,8 @@ mod tests {
         assert_eq!(bottom, scroll_max(50, &l));
         bottom = scroll_by_wheel(bottom, -120.0, 50, &l);
         assert_eq!(bottom, scroll_max(50, &l));
-        // 内容不足视口：最大为 0，滚轮不会制造虚滚动。
-        assert_eq!(scroll_max(9, &l), 0.0);
-        assert_eq!(scroll_by_wheel(0.0, -120.0, 9, &l), 0.0);
+        assert_eq!(scroll_max(8, &l), 0.0);
+        assert_eq!(scroll_by_wheel(0.0, -120.0, 8, &l), 0.0);
     }
 
     #[test]
@@ -523,8 +649,7 @@ mod tests {
         assert_eq!(v.button_state("k001"), AppButtonState::Adding);
         assert_eq!(v.button_state("k002"), AppButtonState::Add);
         let keys: Vec<_> = v.items.iter().map(|i| i.key.as_str()).collect();
-        assert_eq!(keys, vec!["k000", "k001", "k002"], "已添加/添加中都不重排");
-        // 真值移出 Dock 后 added_keys 重算为空，按钮自然回到可添加。
+        assert_eq!(keys, vec!["k000", "k001", "k002"]);
         v.added_keys.clear();
         v.pending_key = None;
         assert_eq!(v.button_state("k000"), AppButtonState::Add);

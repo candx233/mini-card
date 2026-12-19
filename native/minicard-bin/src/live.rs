@@ -413,6 +413,25 @@ fn dock_hit_at(x: f32, y: f32) -> Option<usize> {
     snap.and_then(|(tk, geo)| minicard_cards::dock::hit(&tk, &geo, x, y))
 }
 
+/// 窗内逻辑坐标是否压在可见且可交互的 Dock 表面（圆角玻璃条 / 放大图标 / 到达提醒）。
+/// 与 `DOCK_SNAP` 最近一帧画出来的几何同源；顶部透明预留、气泡和余量带一律不算。
+fn dock_surface_at(x: f32, y: f32) -> bool {
+    let Some((tk, geo)) = DOCK_SNAP.lock().unwrap().clone() else {
+        return false;
+    };
+    if minicard_cards::dock::hit_surface(&tk, &geo, x, y) {
+        return true;
+    }
+    let g = TICKER.lock().unwrap();
+    g.as_ref().is_some_and(|st| {
+        let cx = st
+            .icon_idx
+            .and_then(|i| geo.cx.get(i).copied())
+            .unwrap_or(geo.bell_cx);
+        minicard_cards::dock::hit_ticker(&tk, cx, st.a, x, y)
+    })
+}
+
 struct Drag {
     hwnd: isize,
     cx: i32,
@@ -505,8 +524,6 @@ struct DockWin {
     /// 上一拍在往哪个目标积分（0 = 收、1 = 放）：用来识别「目标刚翻转」——
     /// 翻转那一拍动画才刚开始，不能把之前空闲的轮询间隔当成动画步长（见下方 ease 块注释）
     ease_to: f32,
-    /// 当前窗口区域是「只有条」还是「含上方 72」
-    region_open: bool,
     /// 本条最后画的那一帧的几何指纹（避免静置时重复重绘）
     last_sig: u64,
     /// 醒来的时刻（悬停时 60fps 轮询光标）
@@ -609,12 +626,10 @@ struct Flash {
     anchor: Option<usize>,
 }
 
-/// Dock 窗的「可点区域」（窗内逻辑矩形 + 是否已放开上方预留）。
-///
-/// **不能用 `SetWindowRgn`**：`WS_EX_NOREDIRECTIONBITMAP` + 合成窗一旦设了小于整窗的
-/// 区域，DWM 会把**整个合成内容**裁没（实测：静止态区域 (34,172)-(1033,235) 时整条不可见，
-/// 放开成 135 高反而能看见）。改用 `WM_NCHITTEST` 返回 `HTTRANSPARENT` —— 内容照常合成，
-/// 只有点击穿透；这也正是上方 172px 预留想要的语义。
+/// Dock 的输入状态。**不能用 `SetWindowRgn`**：`WS_EX_NOREDIRECTIONBITMAP` + 合成窗一旦
+/// 设了小于整窗的区域，DWM 会把整个合成内容裁没（历史实测）。`WM_NCHITTEST ->
+/// HTTRANSPARENT` 又只对同线程窗口生效；跨进程穿透必须由 `WS_EX_TRANSPARENT` 完成。
+/// 所以视觉窗常驻，按指针是否压在真实可交互表面逐拍切换整窗的透明样式。
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Dock 是否处于「原位且可交互」：wndproc 与主循环事件消费都读它，隐藏/动画中整窗穿透。
@@ -656,18 +671,6 @@ fn is_pinned(hwnd: HWND) -> bool {
         .iter()
         .any(|(h, p)| *h == hwnd.0 as isize && *p)
 }
-/// (left, top, right, bottom, 已放开)
-static DOCK_HIT: Mutex<(f32, f32, f32, f32, bool)> = Mutex::new((0.0, 0.0, 0.0, 0.0, false));
-
-fn dock_set_hit(t: &minicard_cards::dock::Tokens, open: bool) {
-    let top = if open {
-        (t.top - minicard_core::config::Dock::HOVER_EXTRA - 32.0).max(0.0)
-    } else {
-        t.top
-    };
-    *DOCK_HIT.lock().unwrap() = (t.side, top, t.w - t.side, t.h, open);
-}
-
 /// Dock 底部唤出热区（全部物理 px）：纵向 = 所在显示器 rcMonitor 底边窄带，横向 = 静止玻璃条范围。
 fn dock_hotzone(dw: &DockWin, dock: &minicard_core::config::Dock) -> autohide::Hotzone {
     let bar = dw.t.geo(dock, None, 0.0).bar;
@@ -728,7 +731,10 @@ fn sync_dock_interaction(
     let changed = dw.input_interactive != want;
     dw.input_interactive = want;
     DOCK_INTERACTIVE.store(want, Ordering::Relaxed);
-    set_dock_clickthrough(dw.hwnd, !want);
+    // 下潜/隐藏立即整窗穿透；回浮时先保持穿透，等主循环按真实指针位置判定是否落在交互面。
+    if !want {
+        set_dock_clickthrough(dw.hwnd, true);
+    }
     if !changed {
         return;
     }
@@ -5429,7 +5435,6 @@ pub fn run(
                         ease: 0.0,
                         ease_v: 0.0,
                         ease_to: 0.0,
-                        region_open: false,
                         last_sig: 0,
                         next_draw: Instant::now(),
                         next_paint: Instant::now(),
@@ -5471,7 +5476,6 @@ pub fn run(
                     };
                     DOCK_HWND.store(dw.hwnd.0 as isize, Ordering::Relaxed);
                     dock_note_recycle_idx(&d.items);
-                    dock_set_hit(&dw.t, false);
                     // 首帧显示前先探测：若启动时前台已是最大化/全屏窗口，根偏移先就位，不闪露一条。
                     dw.observed_mode = autohide::probe(dw.hwnd);
                     let mut pt0 = POINT::default();
@@ -5499,6 +5503,8 @@ pub fn run(
                     dw.next_probe = dw.last_probe + autohide::PROBE_INTERVAL;
                     let init_at = dw.last_probe;
                     sync_dock_interaction(&mut dw, &d, target0 == 0.0, init_at);
+                    // 首拍按真实指针判定前先保持跨进程穿透，避免透明预留盖住启动瞬间的点击。
+                    set_dock_clickthrough(dw.hwnd, true);
                     sync_dock_root_offset(&mut dw, true);
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     minicard_shell::mlog!("Dock 自绘：{} 项，窗口 {}×{}", d.items.len(), w_px, h_px);
@@ -7375,12 +7381,7 @@ pub fn run(
                     dw.ease_v = 0.0;
                 }
                 dock_busy = moving || hit.is_some() || dock_slide_moving;
-                // 可点区域跟着放/收（放：放大图标 + 名字气泡要能点；收：预留区还给下面）
-                let want_open = dw.ease > 0.002;
-                if want_open != dw.region_open {
-                    dock_set_hit(&dw.t, want_open);
-                    dw.region_open = want_open;
-                }
+                // 输入表面改由真实指针位置逐拍判定：放大时也只让可见玻璃条/图标/提醒吃鼠标。
                 // 运行点：2s 一轮（可见顶层窗口 → exe），变了就强制重绘一次
                 if now >= dw.next_running {
                     let set = RUNNING_SET
@@ -7627,6 +7628,30 @@ pub fn run(
                 if ticker_animating {
                     dock_busy = true;
                 }
+                // 跨进程点击穿透：WS_EX_TRANSPARENT 是整窗开关，而视觉窗常驻整块 1468×236
+                // 预留区。只有真实 OS 指针压在可见交互面（圆角条/放大图标/到达提醒），或正在
+                // 按住拖拽时，才撤掉透明样式接鼠标；透明预留、气泡、放大余量带一律放给下层应用。
+                // 悬停仍由全局 GetCursorPos 驱动，所以穿透状态不影响放大动画。
+                let on_surface = if dw.input_interactive {
+                    let s = if dw.dpi > 0.0 { dw.dpi / 96.0 } else { 1.0 };
+                    let lx = (cursor_pt.x - dw.origin.0) as f32 / s;
+                    let ly = (cursor_pt.y - dw.origin.1) as f32 / s;
+                    let surface_hit = minicard_cards::dock::hit_surface(&tk, &geo, lx, ly)
+                        || TICKER.lock().unwrap().as_ref().is_some_and(|st| {
+                            let cx = st
+                                .icon_idx
+                                .and_then(|i| geo.cx.get(i).copied())
+                                .unwrap_or(geo.bell_cx);
+                            minicard_cards::dock::hit_ticker(&tk, cx, ticker_a, lx, ly)
+                        });
+                    surface_hit
+                } else {
+                    false
+                };
+                let holding = dw.drag_from.is_some()
+                    || DOCK_PRESS.lock().unwrap().is_some()
+                    || GetCapture() == dw.hwnd;
+                set_dock_clickthrough(dw.hwnd, !dw.input_interactive || !(on_surface || holding));
 
                 // ── 铃铛/角标的交互动效（与 ticker 同一条帧时间基） ──
                 // 按下 0.90 / hover 1.07 / 静止 1.0：临界阻尼弹簧（τ=45ms，无过冲）
@@ -9346,8 +9371,6 @@ fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
     dw.flash = None;
     dw.last_sig = 0;
     dw.needs_clean_paint = true;
-    dw.region_open = false;
-    dock_set_hit(&dw.t, false);
     *DOCK_SNAP.lock().unwrap() = None;
     minicard_shell::mlog!(
         "dock 重建：{} 项，窗口 {}×{}",
@@ -9458,7 +9481,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(HTTRANSPARENT as isize);
             }
             {
-                let (l, t, r, b, _) = *DOCK_HIT.lock().unwrap();
                 // lp = 屏幕像素坐标（低 16 位 x、高 16 位 y，带符号）
                 let x = (lp.0 & 0xFFFF) as i16 as f32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -9468,8 +9490,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let s = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
                 let cx = (x - wr.left as f32) / s;
                 let cy = (y - wr.top as f32) / s;
-                if cx < l || cx > r || cy < t || cy > b {
-                    // 条以外的窗口区域：既不可见也不该吃点击
+                if !dock_surface_at(cx, cy) {
+                    // 透明预留、名字气泡、圆角外和放大余量带：都不是可点区域。
                     return LRESULT(HTTRANSPARENT as isize);
                 }
                 return LRESULT(HTCLIENT as isize);

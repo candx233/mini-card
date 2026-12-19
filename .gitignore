@@ -1,15 +1,7 @@
 # Rust build output
 /src-tauri/target/
 
-# Tauri generated bindings
-/src-tauri/gen/schemas/
-
-# Node
-node_modules/
-web/dist/
-
-# Local logs & screenshots
-run.log
+# Local logs & ad-hoc screenshots
 *.log
 m0_*.png
 *_shot*.png
@@ -23,37 +15,9 @@ m0_*.png
 .vscode/
 .idea/
 
-# Python / 验证取证产物（脚本保留，产物可再生）
+# Python caches
 __pycache__/
-_edge/
-_m.html
-docs/verify/**/*.png
 
 # Env / secrets
 .env
 .env.*
-
-# 设计阶段文档与本地量测脚本（只保留在本地，不进仓库）
-/design-brief.md
-/design-brief-cards.md
-/IDEA.md
-/docs/
-/minicard发版计划.md
-# 设计阶段的截图/对比图产物（本地取证，不进仓库）
-/design-shots/
-
-# 工程台账（.engineering/）：整个目录只留本地，不进公开仓库。
-# 2026-12-12 起契约文档（SPEC/EVIDENCE/DEFECTS）也撤出，源码注释里的
-# `.engineering/...` 证据指向的是本地台账。
-/.engineering/
-
-# 第三方参考仓库与一次性调研台架：只留本地，仓库只收项目源码。
-# _ref/  参考项目克隆（自带 .git，误提交会变成嵌套仓库）
-# native/*-spike、native/text-probe 是调查取证用的台架，不属于产品构建
-/_ref/
-/native/m0-spike/
-/native/text-probe/
-/native/ui-spike/
-/native/wuc-spike/
-/native/d0-wuc-spike/
-/native/e0-spike/

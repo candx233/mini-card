@@ -9,10 +9,11 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::layout::Layout;
 use crate::state::{MainState, Page};
+use crate::theme;
 
-pub const SETTINGS_VIEWPORT_TOP: f32 = 90.0;
-pub const BODY_FS: f32 = 14.0;
-pub const BODY_LH: f32 = 20.0;
+pub const SETTINGS_VIEWPORT_TOP: f32 = Layout::HEADER_BODY_TOP;
+pub const BODY_FS: f32 = theme::FS_BODY;
+pub const BODY_LH: f32 = theme::LH_BODY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EditTarget {
@@ -53,12 +54,12 @@ impl EditStyle {
         Self {
             font_size_dip: BODY_FS,
             line_height_dip: BODY_LH,
-            pad_x_dip: 12.0,
+            pad_x_dip: theme::GAP_M,
             align_right: false,
-            background: (246, 247, 249),
-            text: (28, 32, 39),
-            border: (227, 229, 233),
-            radius: 7.0,
+            background: theme::PANEL_SOFT,
+            text: theme::FG,
+            border: theme::LINE,
+            radius: theme::R_BTN,
         }
     }
 
@@ -66,12 +67,12 @@ impl EditStyle {
         Self {
             font_size_dip: BODY_FS,
             line_height_dip: BODY_LH,
-            pad_x_dip: 8.0,
+            pad_x_dip: theme::GAP_S,
             align_right: true,
-            background: (246, 247, 249),
-            text: (28, 32, 39),
-            border: (227, 229, 233),
-            radius: 7.0,
+            background: theme::PANEL_SOFT,
+            text: theme::FG,
+            border: theme::LINE,
+            radius: theme::R_BTN,
         }
     }
 }
@@ -98,18 +99,18 @@ impl EditSpec {
 
 /// 城市输入框在设置页**正文坐标**里的静态矩形。
 pub fn city_box_rect(l: &Layout) -> Rect {
-    Rect::new(l.right() - 348.0, 547.0, 160.0, 32.0)
+    crate::settings::geometry(l).city_input
 }
 
 /// 桌面数值输入框（X/Y/间距）在桌面页正文坐标里的静态矩形。
 pub fn desk_number_rect(l: &Layout, target: EditTarget) -> Option<Rect> {
-    let y = match target {
-        EditTarget::DeskX => 498.3,
-        EditTarget::DeskY => 536.3,
-        EditTarget::DeskGap => 574.3,
+    let row = match target {
+        EditTarget::DeskX => 0,
+        EditTarget::DeskY => 1,
+        EditTarget::DeskGap => 2,
         EditTarget::City => return None,
     };
-    Some(Rect::new(l.desk_rx() + 62.0, y, 82.0, 30.0))
+    Some(crate::desk::geometry(l).position_rows[row].input)
 }
 
 pub fn base_rect(l: &Layout, target: EditTarget) -> Option<(Rect, EditStyle)> {
@@ -120,7 +121,7 @@ pub fn base_rect(l: &Layout, target: EditTarget) -> Option<(Rect, EditStyle)> {
 }
 
 pub fn settings_viewport(l: &Layout) -> Rect {
-    Rect::new(64.0, SETTINGS_VIEWPORT_TOP, (l.w - 64.0).max(0.0), (l.h - SETTINGS_VIEWPORT_TOP).max(0.0))
+    l.body_viewport()
 }
 
 pub fn desk_viewport(l: &Layout) -> Rect {
@@ -200,6 +201,18 @@ pub fn popup_origin_dip(shown: Rect) -> (f32, f32) {
     (shown.x + 1.0, shown.y + 1.0)
 }
 
+/// 原生 EDIT 子窗在圆角浮窗客户区里的物理矩形 `(x, y, w, h)`。
+///
+/// 单行 GDI EDIT 把文字/选区贴在子窗顶边，不会自己在更高的宿主框里居中。
+/// 宿主仍保持静态输入框的 158×28 外框；子窗只取实际文本行高（`tmHeight`），
+/// 上下各留等量空白，于是光标、选区、候选窗和原生文字一起居中。
+pub fn edit_text_rect_px(popup_w: i32, popup_h: i32, line_h_px: i32) -> (i32, i32, i32, i32) {
+    let w = popup_w.max(1);
+    let popup_h = popup_h.max(1);
+    let h = line_h_px.clamp(1, popup_h);
+    (0, (popup_h - h) / 2, w, h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,7 +229,8 @@ mod tests {
         let l = Layout::new(992.0, 672.0);
         let mut st = state(Page::Settings);
         let base = city_box_rect(&l);
-        assert_eq!((base.x, base.y, base.w, base.h), (624.0, 547.0, 160.0, 32.0));
+        assert_eq!((base.x, base.y, base.w, base.h), (628.0, 524.0, 160.0, 32.0));
+        assert_eq!(base.y + base.h * 0.5, 540.0, "输入框以天气城市两行堆栈中心 T+22 居中");
         for sdisp in [0.0, 17.25, 50.0, 138.0] {
             let spec = spec_at(&l, &st, EditTarget::City, 0.0, sdisp).unwrap();
             assert_eq!(spec.shown_rect, Rect::new(base.x, base.y - sdisp, base.w, base.h));
@@ -226,12 +240,12 @@ mod tests {
         // 宽屏改宽：右锚跟着 Layout，输入框自身宽高不变。
         let wide = Layout::new(1440.0, 900.0);
         let spec = spec_at(&wide, &st, EditTarget::City, 0.0, 138.0).unwrap();
-        assert_eq!(spec.shown_rect.x, wide.right() - 348.0);
+        assert_eq!(spec.shown_rect.x, crate::settings::geometry(&wide).city_input.x);
         assert_eq!((spec.shown_rect.w, spec.shown_rect.h), (160.0, 32.0));
 
         // page_dy 同时进入显示矩形；目标页不匹配不可见。
         let spec = spec_at(&l, &st, EditTarget::City, 4.5, 12.0).unwrap();
-        assert!((spec.shown_rect.y - (547.0 - 12.0 + 4.5)).abs() < 1e-4);
+        assert!((spec.shown_rect.y - (524.0 - 12.0 + 4.5)).abs() < 1e-4);
         st.page = Page::Desk;
         assert!(!spec_at(&l, &st, EditTarget::City, 0.0, 0.0).unwrap().visible);
     }
@@ -243,7 +257,7 @@ mod tests {
         let v = settings_viewport(&l);
         // 继续向下滚到输入框上沿贴住视口上沿仍可见；再越过 0.1px 即不可见，
         // 外壳必须提交并关闭，不能把原生框悬到标题区。
-        let inside = 547.0 - v.y;
+        let inside = 524.0 - v.y;
         assert!(spec_at(&l, &st, EditTarget::City, 0.0, inside).unwrap().visible);
         assert!(!spec_at(&l, &st, EditTarget::City, 0.0, inside + 0.1).unwrap().visible);
         // 标题区不是输入框可悬浮的地方。
@@ -255,14 +269,21 @@ mod tests {
         let l = Layout::new(992.0, 670.0);
         let st = state(Page::Desk);
         for (t, y) in [
-            (EditTarget::DeskX, 498.3),
-            (EditTarget::DeskY, 536.3),
-            (EditTarget::DeskGap, 574.3),
+            (EditTarget::DeskX, 517.0),
+            (EditTarget::DeskY, 553.0),
+            (EditTarget::DeskGap, 589.0),
         ] {
             let s = spec_at(&l, &st, t, 3.0, 999.0).unwrap();
-            assert_eq!(s.shown_rect, Rect::new(l.desk_rx() + 62.0, y + 3.0, 82.0, 30.0));
+            assert_eq!(s.shown_rect, Rect::new(552.0, y + 3.0, 82.0, 30.0));
             assert_eq!(s.style, EditStyle::numeric());
             assert!(s.visible);
+            let center = s.shown_rect.y + s.shown_rect.h * 0.5;
+            let row = crate::desk::geometry(&l).position_rows[match t {
+                EditTarget::DeskX => 0,
+                EditTarget::DeskY => 1,
+                _ => 2,
+            }];
+            assert_eq!(center, row.center_y + 3.0, "输入框以位置单行项中心线居中对齐");
         }
     }
 
@@ -280,5 +301,30 @@ mod tests {
             assert_eq!(h, (r.h * s).round() as i32 - 2);
         }
         assert_eq!(popup_origin_dip(r), (101.0, 51.0));
+    }
+
+    /// 回归：GDI 单行 EDIT 的文字/选区贴顶。宿主框保持 14/20 的静态几何，
+    /// 子窗必须只占真实行高并上下等距留白（96 DPI 实测旧状态选区 y=0..20，
+    /// 在 28px 内上偏 4px；修复后应为 y=4..24）。
+    #[test]
+    fn native_edit_text_line_is_vertically_centered_in_popup() {
+        // 各档：popup 物理框（popup_rect_px）+ 该档微软雅黑 GDI tmHeight。
+        for (dpi, popup_h, line_h) in [
+            (96.0, 28, 20),
+            (120.0, 38, 24),
+            (144.0, 46, 28),
+            (150.0, 48, 30),
+            (192.0, 62, 36),
+        ] {
+            let (x, y, w, h) = edit_text_rect_px(158, popup_h, line_h);
+            assert_eq!(x, 0, "dpi={dpi}");
+            assert_eq!(w, 158, "dpi={dpi}");
+            assert_eq!(h, line_h, "dpi={dpi}");
+            assert_eq!(y, (popup_h - line_h) / 2, "dpi={dpi}");
+            assert_eq!(y * 2 + h, popup_h, "48/96 DPI 奇数余量落到下沿: dpi={dpi}");
+        }
+        // 极端字体度量由宿主框夹住，绝不把子窗撑出浮窗。
+        assert_eq!(edit_text_rect_px(10, 8, 80), (0, 0, 10, 8));
+        assert_eq!(edit_text_rect_px(10, 8, 0), (0, 3, 10, 1));
     }
 }

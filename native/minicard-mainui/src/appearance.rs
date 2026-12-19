@@ -1,18 +1,18 @@
-//! 外观页（P1 第四屏）：玻璃/深浅/强调色。0.1.7 D 段：「卡片深浅」两行选择——
-//! 玻璃深浅（白纱浅玻璃+上提背板 / 黑纱深玻璃+限亮背板）与文字深浅（白字/深字），
-//! 分别落 settings.theme / settings.text_light。推荐搭配：浅玻璃+深字、深玻璃+白字。
+//! 外观页：玻璃/卡片深浅/强调色。全部几何来自 canonical v4 的行模型：
+//! - 玻璃面板的两条滑杆行是「左标签+说明堆栈（44px） + 右侧滑轨/数值（居中 T+22）」；
+//! - 卡片深浅两行是单行项（含线节奏 36）；强调色是 32px 色点控件行 + 说明；
+//! - 面板上下 12、左右 16，相邻面板 16，标题/控件/数值全部 token 推导。
 
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
-use minicard_ui::{Hit, HitTable};
+use minicard_ui::{Hit, HitTable, Rect};
 use windows::core::Result;
 
-use crate::desk::{
-    fill, r, segmented, slider_thumb_top, stroke, text, SegItem, SLIDER_TRACK_H,
-};
-use crate::layout::Layout;
+use crate::desk::{fill, mix, segmented, stroke, text, text_aligned, SegItem, SLIDER_TRACK_H, THUMB_MAX_R};
+use crate::layout::{Layout, PageHeader};
+use crate::rows::{self, Separator, TextStack};
 use crate::state::MainState;
-use crate::theme;
+use crate::theme::{self, Rgb, TextRole};
 
 pub const ID_RESET_GLASS: u32 = 400;
 pub const ID_THICKNESS: u32 = 401;
@@ -23,14 +23,6 @@ pub const ID_TEXT_LIGHT: u32 = 412;
 pub const ID_TEXT_DARK: u32 = 413;
 pub const ID_RESET_ACCENT: u32 = 420;
 pub const ID_SW0: u32 = 430;
-
-type Rgb = (u8, u8, u8);
-const PANEL: Rgb = (255, 255, 255);
-const LINE: Rgb = (227, 229, 233);
-const LINE_SOFT: Rgb = (239, 241, 244);
-const FG: Rgb = (28, 32, 39);
-const MUTED: Rgb = theme::MUTED;
-const MUTED2: Rgb = theme::MUTED2;
 
 const SWATCHES: [Rgb; 9] = [
     (76, 154, 255),
@@ -44,40 +36,233 @@ const SWATCHES: [Rgb; 9] = [
     (255, 255, 255),
 ];
 
+pub const RESET_W: f32 = 80.0;
+pub const STANDARD_BUTTON_H: f32 = 32.0;
+pub const SLIDER_TRACK_W: f32 = 300.0;
+pub const SLIDER_VALUE_W: f32 = 32.0;
+pub const SEG_W: f32 = 52.0;
+pub const SWATCH_D: f32 = 32.0;
+pub const SWATCH_STEP: f32 = SWATCH_D + theme::GAP_S;
+pub const SWATCH_INNER_D: f32 = 26.0;
+
 pub fn swatch(i: u32) -> [u8; 3] {
     let c = SWATCHES[(i as usize).min(SWATCHES.len() - 1)];
     [c.0, c.1, c.2]
 }
 
-fn panel(g: &Gfx, x: f32, y: f32, w: f32, h: f32) -> Result<()> {
-    fill(g, x, y, w, h, 14.0, PANEL)?;
-    stroke(g, x, y, w, h, 14.0, LINE, 1.0)
+/// 单行设置项：文字行盒与右侧控件共用中心线；带线的下一行顶 = 本行底 + 16。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SingleRow {
+    pub label: Rect,
+    pub center_y: f32,
+    pub separator: Option<Separator>,
 }
 
-fn slider(g: &Gfx, x: f32, y: f32, w: f32, frac: f32, accent: Rgb, active: bool) -> Result<()> {
-    fill(g, x, y, w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
-    let fill_w = (w * frac).clamp(4.0, w);
-    fill(g, x, y, fill_w, SLIDER_TRACK_H, 2.0, accent)?;
-    // hover/拖动时滑块放大 2px，拖动中再加深描边。
-    // 竖直中心必须落在轨道中心（y + 2）：以前用 y，看起来小球「浮」在条上 2px。
-    let d = if active { 17.0 } else { 15.0 };
-    let tx = x + fill_w - d * 0.5;
-    let ty = slider_thumb_top(y, d);
-    fill(g, tx, ty, d, d, d * 0.5, PANEL)?;
-    stroke(
+/// 外观页全部几何（绘制/命中/壳层拖动共用）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppearanceGeometry {
+    pub header: PageHeader,
+    pub glass_panel: Rect,
+    pub glass_title: Rect,
+    pub glass_title_rule: Separator,
+    pub glass_reset: Rect,
+    /// 两条滑杆行的文字堆栈：label / hint / center_y / bottom。
+    pub glass_rows: [TextStack; 2],
+    /// 滑杆轨道：位于堆栈中心线 T+22，宽 300。
+    pub glass_tracks: [Rect; 2],
+    /// 数值 Meta 行盒：与轨道同一几何中心。
+    pub glass_values: [Rect; 2],
+    pub glass_hits: [Rect; 2],
+    pub tone_panel: Rect,
+    pub tone_title: Rect,
+    pub tone_title_rule: Separator,
+    pub tone_rows: [SingleRow; 2],
+    pub tone_segments: [[Rect; 2]; 2],
+    pub accent_panel: Rect,
+    pub accent_title: Rect,
+    pub accent_reset: Rect,
+    pub swatches: [Rect; 9],
+    pub accent_hint: Rect,
+}
+
+/// 壳层拖动只需轨道；返回值与绘制/命中同源。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppearanceControls {
+    pub thickness: Rect,
+    pub blur: Rect,
+}
+
+pub fn controls(l: &Layout) -> AppearanceControls {
+    let g = geometry(l);
+    AppearanceControls {
+        thickness: g.glass_tracks[0],
+        blur: g.glass_tracks[1],
+    }
+}
+
+/// canonical v4 推导：页头正文 y=98 → 面板1 → 16 → 面板2 → 16 → 面板3。
+pub fn geometry(l: &Layout) -> AppearanceGeometry {
+    let header = l.header();
+    let px = l.panel_x();
+    let pw = l.panel_w();
+    let inner_x = l.inner_x();
+    let inner_right = l.inner_right();
+    let inner_w = l.inner_w();
+    let top = header.body_top;
+
+    // ── 面板 1：玻璃 ───────────────────────────────────────────────────────
+    let glass_title = rows::line(TextRole::SectionTitle, inner_x, top + rows::PANEL_PAD_Y, 200.0);
+    let title_center = glass_title.y + theme::LH_SECTION * 0.5;
+    let glass_reset = rows::button32(inner_right - RESET_W, title_center, RESET_W);
+    let glass_title_rule = rows::separator(inner_x, glass_title.bottom(), inner_w);
+    let track_x = inner_right - SLIDER_TRACK_W - theme::GAP_L - SLIDER_VALUE_W;
+    // 右栏最左伸到轨道心之外 hover 半径 8.5；文本可用宽度为它再留 GAP_L 纯净距。
+    let text_w = (track_x - THUMB_MAX_R - theme::GAP_L - inner_x).max(120.0);
+    let glass_rows = [
+        rows::stack(inner_x, glass_title_rule.next_top, text_w),
+        rows::stack(inner_x, glass_title_rule.next_top + rows::TWO_LINE_PITCH, text_w),
+    ];
+    let glass_tracks = std::array::from_fn(|i| {
+        Rect::new(
+            track_x,
+            glass_rows[i].center_y - SLIDER_TRACK_H * 0.5,
+            SLIDER_TRACK_W,
+            SLIDER_TRACK_H,
+        )
+    });
+    let glass_values = std::array::from_fn(|i| {
+        Rect::new(
+            inner_right - SLIDER_VALUE_W,
+            glass_rows[i].center_y - TextRole::Meta.line_h() * 0.5,
+            SLIDER_VALUE_W,
+            TextRole::Meta.line_h(),
+        )
+    });
+    let glass_hits = std::array::from_fn(|i| {
+        Rect::new(
+            glass_tracks[i].x - THUMB_MAX_R,
+            glass_rows[i].center_y - theme::GAP_L,
+            glass_tracks[i].w + THUMB_MAX_R * 2.0,
+            theme::GAP_L * 2.0,
+        )
+    });
+    let glass_bottom = rows::panel_bottom(glass_rows[1].bottom);
+    let glass_panel = Rect::new(px, top, pw, glass_bottom - top);
+
+    // ── 面板 2：卡片深浅（两条单行项，各带右侧两段控件）────────────────────
+    let tone_top = glass_panel.bottom() + theme::GAP_L;
+    let tone_title = rows::line(
+        TextRole::SectionTitle,
+        inner_x,
+        tone_top + rows::PANEL_PAD_Y,
+        200.0,
+    );
+    let tone_title_rule = rows::separator(inner_x, tone_title.bottom(), inner_w);
+    let tone_first = tone_title_rule.next_top;
+    let tone_rows = std::array::from_fn(|i| {
+        let top_i = tone_first + i as f32 * rows::ONE_LINE_PITCH;
+        let label = rows::line(TextRole::Label, inner_x, top_i, inner_w);
+        let center_y = top_i + theme::LH_LABEL * 0.5;
+        let separator = if i == 0 {
+            Some(rows::separator(inner_x, label.bottom(), inner_w))
+        } else {
+            None
+        };
+        SingleRow { label, center_y, separator }
+    });
+    let seg_total = SEG_W * 2.0;
+    let seg_x = inner_right - seg_total;
+    let tone_segments = std::array::from_fn(|i| {
+        let y = tone_rows[i].center_y - STANDARD_BUTTON_H * 0.5;
+        [Rect::new(seg_x, y, SEG_W, STANDARD_BUTTON_H), Rect::new(seg_x + SEG_W, y, SEG_W, STANDARD_BUTTON_H)]
+    });
+    let tone_bottom = rows::panel_bottom(tone_rows[1].label.bottom());
+    let tone_panel = Rect::new(px, tone_top, pw, tone_bottom - tone_top);
+
+    // ── 面板 3：强调色（标题无分隔 → 8px；色点 32px 控件行 → 8px → 说明）────
+    let accent_top = tone_panel.bottom() + theme::GAP_L;
+    let accent_title = rows::line(
+        TextRole::SectionTitle,
+        inner_x,
+        accent_top + rows::PANEL_PAD_Y,
+        200.0,
+    );
+    let accent_center = accent_title.y + theme::LH_SECTION * 0.5;
+    let accent_reset = rows::button32(inner_right - RESET_W, accent_center, RESET_W);
+    let swatch_y = accent_title.bottom() + theme::GAP_S;
+    let swatches = std::array::from_fn(|i| {
+        Rect::new(
+            inner_x + i as f32 * SWATCH_STEP,
+            swatch_y,
+            SWATCH_D,
+            SWATCH_D,
+        )
+    });
+    let accent_hint = rows::line(
+        TextRole::Hint,
+        inner_x,
+        swatches[8].bottom() + theme::GAP_S,
+        500.0,
+    );
+    let accent_bottom = rows::panel_bottom(accent_hint.bottom());
+    let accent_panel = Rect::new(px, accent_top, pw, accent_bottom - accent_top);
+
+    AppearanceGeometry {
+        header,
+        glass_panel,
+        glass_title,
+        glass_title_rule,
+        glass_reset,
+        glass_rows,
+        glass_tracks,
+        glass_values,
+        glass_hits,
+        tone_panel,
+        tone_title,
+        tone_title_rule,
+        tone_rows,
+        tone_segments,
+        accent_panel,
+        accent_title,
+        accent_reset,
+        swatches,
+        accent_hint,
+    }
+}
+
+fn reset_action(
+    g: &Gfx,
+    te: &TextEngine,
+    st: &MainState,
+    id: u32,
+    rect: Rect,
+    accent: Rgb,
+) -> Result<()> {
+    let h = crate::anim::hover(id, st.hover == Some(id));
+    if h > 0.001 {
+        fill(
+            g,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            theme::R_BTN,
+            mix(theme::PANEL, accent, 0.08 * h),
+        )?;
+    }
+    let ink = mix(theme::MUTED, theme::accent_ink(accent), h);
+    text_aligned(
         g,
-        tx,
-        ty,
-        d,
-        d,
-        d * 0.5,
-        if active { theme::accent_line(accent) } else { (201, 207, 216) },
-        1.0,
-    )?;
-    Ok(())
+        te,
+        "恢复默认",
+        TextRole::Button,
+        2,
+        rect.x,
+        rect.y + (rect.h - TextRole::Button.line_h()) * 0.5,
+        rect.w,
+        ink,
+    )
 }
-
-
 
 pub fn paint_content(
     g: &Gfx,
@@ -87,362 +272,229 @@ pub fn paint_content(
     l: &Layout,
     hits: &mut HitTable,
 ) -> Result<()> {
-    // 外观页不再有玻璃样本；保留参数是为了四页统一签名。
     let _ = data;
+    let geo = geometry(l);
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
-    let px = l.panel_x();
-    let dw = l.panel_w();
-    let inner = px + 16.0;
-    let right = px + dw;
-    // 玻璃面板：原先右侧那块「壁纸 + 白纱」样本按用户决定去掉，两条滑杆占满整行。
-    let slider_w = dw - 32.0;
-    let reset_x = right - 84.0;
-    text(
-        g,
-        te,
-        "外观",
-        theme::FS_PAGE_TITLE,
-        theme::LH_PAGE_TITLE,
-        400,
-        l.x,
-        30.0,
-        300.0,
-        theme::LH_PAGE_TITLE,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        "玻璃厚度、卡片深浅与强调色",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        l.x,
-        60.0,
-        360.0,
-        21.0,
-        MUTED,
-    )?;
+    let title = "外观";
+    let subtitle = "玻璃厚度、卡片深浅与强调色";
+    let header_title = l.header();
+    text(g, te, title, TextRole::PageTitle, header_title.title.x, header_title.title.y, header_title.title.w, theme::FG)?;
+    text(g, te, subtitle, TextRole::Hint, header_title.subtitle.x, header_title.subtitle.y, header_title.subtitle.w, theme::MUTED2)?;
 
-    // 玻璃（0.1.5 实测：面板 97.8..349.5，标题行下边线 157，两条滑杆行的行界 252.8）
-    panel(g, px, 97.8, dw, 251.7)?;
-    text(
-        g, te, "玻璃", theme::FS_SECTION, theme::LH_SECTION, 400, inner, 117.0, 200.0, theme::LH_SECTION, FG,
-    )?;
-    text(
-        g,
-        te,
-        "恢复默认",
-        theme::FS_BUTTON,
-        theme::LH_BUTTON,
-        400,
-        reset_x,
-        117.8,
-        76.0,
-        theme::LH_BUTTON,
-        crate::desk::mix(
-            MUTED,
-            theme::accent_ink(accent),
-            crate::anim::hover(ID_RESET_GLASS, st.hover == Some(ID_RESET_GLASS)),
-        ),
-    )?;
-    hits.push(Hit {
-        id: ID_RESET_GLASS,
-        rect: r(reset_x, 111.8, 76.0, 34.0),
-        clip: None,
-        z: 90,
-    });
+    // ── 玻璃 ────────────────────────────────────────────────────────────────
+    for panel in [geo.glass_panel, geo.tone_panel, geo.accent_panel] {
+        fill(g, panel.x, panel.y, panel.w, panel.h, theme::R_PANEL, theme::PANEL)?;
+        stroke(g, panel.x, panel.y, panel.w, panel.h, theme::R_PANEL, theme::LINE, 1.0)?;
+    }
+    let t = geo.glass_title;
+    text(g, te, "玻璃", TextRole::SectionTitle, t.x, t.y, t.w, theme::FG)?;
+    reset_action(g, te, st, ID_RESET_GLASS, geo.glass_reset, accent)?;
+    hits.push(Hit { id: ID_RESET_GLASS, rect: geo.glass_reset, clip: None, z: 90 });
+    fill(g, geo.glass_title_rule.rule.x, geo.glass_title_rule.rule.y, geo.glass_title_rule.rule.w, geo.glass_title_rule.rule.h, 0.0, theme::LINE_SOFT)?;
 
-    // 标题行下边线（0.1.5 有这一条，滑杆行才分开）
-    fill(g, inner, 157.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
-
-    let val_x = inner + slider_w - 20.0;
-    text(
-        g,
-        te,
-        "白纱厚度",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        170.0,
-        240.0,
-        21.0,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        &st.glass_thickness.to_string(),
-        theme::FS_META,
-        theme::LH_META,
-        400,
-        val_x,
-        171.5,
-        24.0,
-        theme::LH_META,
-        FG,
-    )?;
-    slider(
-        g,
-        inner,
-        203.0,
-        slider_w,
-        st.glass_thickness as f32 / 100.0,
-        accent,
-        st.hover == Some(ID_THICKNESS) || st.pressed == Some(ID_THICKNESS),
-    )?;
-    text(
-        g,
-        te,
-        "数值越大卡片越白",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        220.0,
-        360.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    hits.push(Hit {
-        id: ID_THICKNESS,
-        rect: r(inner, 190.0, slider_w, 32.0),
-        clip: None,
-        z: 80,
-    });
-    fill(g, inner, 252.8, slider_w, 1.0, 0.0, LINE_SOFT)?;
-
-    text(
-        g,
-        te,
-        "毛玻璃模糊强度",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        265.0,
-        300.0,
-        21.0,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        &st.glass_blur.to_string(),
-        theme::FS_META,
-        theme::LH_META,
-        400,
-        val_x,
-        266.5,
-        24.0,
-        theme::LH_META,
-        FG,
-    )?;
-    slider(
-        g,
-        inner,
-        298.0,
-        slider_w,
-        st.glass_blur as f32 / 100.0,
-        accent,
-        st.hover == Some(ID_BLUR) || st.pressed == Some(ID_BLUR),
-    )?;
-    text(
-        g,
-        te,
-        "合成器采样窗口背后的实时画面并做高斯模糊，滑块实时生效",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        315.0,
-        slider_w,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    hits.push(Hit {
-        id: ID_BLUR,
-        rect: r(inner, 286.0, slider_w, 32.0),
-        clip: None,
-        z: 80,
-    });
-
-    // 卡片深浅（D 段修订恢复选择）：面板 360..500，标题行下边线 408；
-    // 两行分段：玻璃深浅（浅=白纱+上提背板 / 深=黑纱+限亮背板）、文字深浅（白字/深字）。
-    panel(g, px, 360.0, dw, 140.0)?;
-    text(
-        g,
-        te,
-        "卡片深浅",
-        theme::FS_SECTION,
-        theme::LH_SECTION,
-        400,
-        inner,
-        373.0,
-        200.0,
-        theme::LH_SECTION,
-        FG,
-    )?;
-    fill(g, inner, 408.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
-    text(
-        g,
-        te,
-        "玻璃深浅",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        418.5,
-        200.0,
-        21.0,
-        FG,
-    )?;
-    let light_x = px + dw - 112.0;
-    segmented(
-        g,
-        te,
-        st,
-        accent,
-        theme::MUTED,
-        ID_THEME_LIGHT,
-        light_x,
-        415.5,
-        28.0,
-        &[
-            SegItem {
-                id: ID_THEME_LIGHT,
-                label: "浅色",
-                on: !st.theme_dark,
-                w: 51.0,
-            },
-            SegItem {
-                id: ID_THEME_DARK,
-                label: "深色",
-                on: st.theme_dark,
-                w: 51.0,
-            },
-        ],
-        hits,
-    )?;
-    fill(g, inner, 452.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
-    text(
-        g,
-        te,
-        "文字颜色",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        462.5,
-        200.0,
-        21.0,
-        FG,
-    )?;
-    segmented(
-        g,
-        te,
-        st,
-        accent,
-        theme::MUTED,
-        ID_TEXT_LIGHT,
-        light_x,
-        459.5,
-        28.0,
-        &[
-            SegItem {
-                id: ID_TEXT_LIGHT,
-                label: "白字",
-                on: st.text_light,
-                w: 51.0,
-            },
-            SegItem {
-                id: ID_TEXT_DARK,
-                label: "深字",
-                on: !st.text_light,
-                w: 51.0,
-            },
-        ],
-        hits,
-    )?;
-
-    // 强调色（面板 511.8..651.6，标题行下边线 570.5；恢复默认在标题行右端）
-    panel(g, px, 511.8, dw, 139.8)?;
-    text(
-        g,
-        te,
-        "强调色",
-        theme::FS_SECTION,
-        theme::LH_SECTION,
-        400,
-        inner,
-        529.0,
-        200.0,
-        theme::LH_SECTION,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        "恢复默认",
-        theme::FS_BUTTON,
-        theme::LH_BUTTON,
-        400,
-        reset_x,
-        530.5,
-        76.0,
-        theme::LH_BUTTON,
-        crate::desk::mix(
-            MUTED,
-            theme::accent_ink(accent),
-            crate::anim::hover(ID_RESET_ACCENT, st.hover == Some(ID_RESET_ACCENT)),
-        ),
-    )?;
-    hits.push(Hit {
-        id: ID_RESET_ACCENT,
-        rect: r(reset_x, 524.5, 76.0, 34.0),
-        clip: None,
-        z: 90,
-    });
-    fill(g, inner, 570.5, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
-    for (i, c) in SWATCHES.iter().enumerate() {
-        let x = inner + i as f32 * 38.0;
-        let selected = *c == accent;
-        if selected {
-            fill(g, x - 3.0, 581.5, 32.0, 32.0, 16.0, (255, 255, 255))?;
-            stroke(g, x - 3.0, 581.5, 32.0, 32.0, 16.0, accent, 2.0)?;
+    let glass_copy = [
+        ("白纱厚度", "数值越大卡片越白", st.glass_thickness.to_string(), (st.glass_thickness as f32 / 100.0).clamp(0.0, 1.0), ID_THICKNESS),
+        ("毛玻璃模糊强度", "合成器采样窗口背后的实时画面并做高斯模糊，滑块实时生效", st.glass_blur.to_string(), (st.glass_blur as f32 / 100.0).clamp(0.0, 1.0), ID_BLUR),
+    ];
+    for (i, (label, hint, value, frac, id)) in glass_copy.iter().enumerate() {
+        let row = geo.glass_rows[i];
+        text(g, te, label, TextRole::Label, row.label.x, row.label.y, row.label.w, theme::FG)?;
+        text(g, te, hint, TextRole::Hint, row.hint.x, row.hint.y, row.hint.w, theme::MUTED2)?;
+        let v = geo.glass_values[i];
+        text_aligned(g, te, value, TextRole::Meta, 1, v.x, v.y, v.w, theme::MUTED)?;
+        let active = st.hover == Some(*id) || st.pressed == Some(*id);
+        let track = geo.glass_tracks[i];
+        fill(g, track.x, track.y, track.w, track.h, 2.0, theme::TRACK)?;
+        let fill_w = (track.w * frac).clamp(0.0, track.w);
+        if fill_w > 0.0 {
+            fill(g, track.x, track.y, fill_w.max(4.0), track.h, 2.0, accent)?;
         }
-        fill(g, x, 584.5, 26.0, 26.0, 13.0, *c)?;
+        let d = if active { 17.0 } else { 15.0 };
+        let cx = track.x + fill_w;
+        let ty = crate::desk::slider_thumb_top(track.y, d);
+        fill(g, cx - d * 0.5, ty, d, d, d * 0.5, theme::PANEL)?;
         stroke(
             g,
-            x,
-            584.5,
-            26.0,
-            26.0,
-            13.0,
-            if i == 8 { LINE } else { (255, 255, 255) },
+            cx - d * 0.5,
+            ty,
+            d,
+            d,
+            d * 0.5,
+            if active { theme::accent_line(accent) } else { theme::THUMB_LINE },
             1.0,
         )?;
-        hits.push(Hit {
-            id: ID_SW0 + i as u32,
-            rect: r(x - 4.0, 580.5, 34.0, 34.0),
-            clip: None,
-            z: 90,
-        });
+        hits.push(Hit { id: *id, rect: geo.glass_hits[i], clip: None, z: 80 });
     }
-    text(
-        g,
-        te,
-        "影响开关、选中态、进度条与桌面卡片",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        616.0,
-        500.0,
-        theme::LH_HINT,
-        MUTED2,
+
+    // ── 卡片深浅 ────────────────────────────────────────────────────────────
+    let t = geo.tone_title;
+    text(g, te, "卡片深浅", TextRole::SectionTitle, t.x, t.y, t.w, theme::FG)?;
+    let rule = geo.tone_title_rule.rule;
+    fill(g, rule.x, rule.y, rule.w, rule.h, 0.0, theme::LINE_SOFT)?;
+    if let Some(sep) = geo.tone_rows[0].separator {
+        fill(g, sep.rule.x, sep.rule.y, sep.rule.w, sep.rule.h, 0.0, theme::LINE_SOFT)?;
+    }
+    let labels = ["玻璃深浅", "文字颜色"];
+    for (i, label) in labels.iter().enumerate() {
+        let r = geo.tone_rows[i].label;
+        text(g, te, label, TextRole::Label, r.x, r.y, r.w, theme::FG)?;
+    }
+    let seg = geo.tone_segments[0][0];
+    segmented(
+        g, te, st, accent, theme::MUTED, ID_THEME_LIGHT, seg.x, seg.y, seg.h,
+        &[
+            SegItem { id: ID_THEME_LIGHT, label: "浅色", on: !st.theme_dark, w: SEG_W },
+            SegItem { id: ID_THEME_DARK, label: "深色", on: st.theme_dark, w: SEG_W },
+        ],
+        hits,
+    )?;
+    let seg = geo.tone_segments[1][0];
+    segmented(
+        g, te, st, accent, theme::MUTED, ID_TEXT_LIGHT, seg.x, seg.y, seg.h,
+        &[
+            SegItem { id: ID_TEXT_LIGHT, label: "白字", on: st.text_light, w: SEG_W },
+            SegItem { id: ID_TEXT_DARK, label: "深字", on: !st.text_light, w: SEG_W },
+        ],
+        hits,
     )?;
 
+    // ── 强调色 ──────────────────────────────────────────────────────────────
+    let t = geo.accent_title;
+    text(g, te, "强调色", TextRole::SectionTitle, t.x, t.y, t.w, theme::FG)?;
+    reset_action(g, te, st, ID_RESET_ACCENT, geo.accent_reset, accent)?;
+    hits.push(Hit { id: ID_RESET_ACCENT, rect: geo.accent_reset, clip: None, z: 90 });
+    for (i, c) in SWATCHES.iter().enumerate() {
+        let slot = geo.swatches[i];
+        let selected = *c == accent;
+        if selected {
+            fill(g, slot.x, slot.y, slot.w, slot.h, slot.w * 0.5, theme::PANEL)?;
+            stroke(g, slot.x, slot.y, slot.w, slot.h, slot.w * 0.5, accent, 2.0)?;
+        }
+        let inset = (SWATCH_D - SWATCH_INNER_D) * 0.5;
+        let cx = slot.x + inset;
+        let cy = slot.y + inset;
+        fill(g, cx, cy, SWATCH_INNER_D, SWATCH_INNER_D, SWATCH_INNER_D * 0.5, *c)?;
+        stroke(
+            g,
+            cx,
+            cy,
+            SWATCH_INNER_D,
+            SWATCH_INNER_D,
+            SWATCH_INNER_D * 0.5,
+            if i == 8 { theme::LINE } else { theme::PANEL },
+            1.0,
+        )?;
+        hits.push(Hit { id: ID_SW0 + i as u32, rect: slot, clip: None, z: 90 });
+    }
+    let h = geo.accent_hint;
+    text(g, te, "影响开关、选中态、进度条与桌面卡片", TextRole::Hint, h.x, h.y, h.w, theme::MUTED2)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_two_line_row(row: TextStack, label: &str) {
+        assert_eq!(row.hint.y - row.label.y, 24.0, "{label} 说明顶必须=标签顶+24");
+        assert_eq!(row.center_y - row.label.y, 22.0, "{label} 堆栈中心必须=标签顶+22");
+        assert_eq!(row.bottom - row.label.y, 44.0, "{label} 堆栈高必须44");
+    }
+
+    #[test]
+    fn appearance_geometry_follows_canonical_v4_on_992_and_wide() {
+        for width in [992.0_f32, 1280.0, 1920.0] {
+            let l = Layout::new(width, 672.0);
+            let g = geometry(&l);
+            assert_eq!(g.header.title.y, 30.0);
+            assert_eq!(g.header.subtitle.y, 70.0);
+            assert_eq!(g.glass_panel.y, 98.0);
+            assert_eq!(g.glass_panel.x, l.x);
+            assert_eq!(g.glass_panel.w, l.cw);
+
+            // 面板 1：上下 12、左右 16；标题→线→首行；两行项节奏 60。
+            assert_eq!(g.glass_title.y - g.glass_panel.y, 12.0);
+            assert_eq!(g.glass_title.x - g.glass_panel.x, 16.0);
+            assert_eq!(g.glass_title_rule.prev_bottom, g.glass_title.bottom());
+            assert_eq!(g.glass_title_rule.gap_above, 8.0);
+            assert_eq!(g.glass_title_rule.gap_below, 7.0);
+            assert_eq!(g.glass_rows[0].label.y - g.glass_title_rule.next_top, 0.0);
+            assert_two_line_row(g.glass_rows[0], "白纱厚度");
+            assert_two_line_row(g.glass_rows[1], "毛玻璃模糊强度");
+            assert_eq!(g.glass_rows[1].label.y - g.glass_rows[0].label.y, 60.0);
+            assert_eq!(g.glass_panel.bottom() - g.glass_rows[1].bottom, 12.0);
+            for i in 0..2 {
+                // 右侧控件/数值的中心 = 整条 44px 堆栈中心，不单独对标签中心。
+                assert_eq!(g.glass_tracks[i].y + g.glass_tracks[i].h * 0.5, g.glass_rows[i].center_y);
+                assert_eq!(g.glass_values[i].y + g.glass_values[i].h * 0.5, g.glass_rows[i].center_y);
+                assert!(g.glass_hits[i].y < g.glass_rows[i].center_y && g.glass_hits[i].bottom() > g.glass_rows[i].center_y);
+                // 左文字与右控件外沿至少 GAP_L 纯净距（按 hover 最大滑块半径计）。
+                assert!(g.glass_rows[i].hint.right() + 16.0 <= g.glass_tracks[i].x - THUMB_MAX_R + 0.001);
+                // 尾部数值右缘贴同一右内边线（面板右-16）。
+                assert!((g.glass_values[i].right() - (g.glass_panel.right() - 16.0)).abs() < 0.001);
+            }
+            assert_eq!(g.glass_values[0].y, g.glass_rows[0].label.y + 13.0);
+            // 32px 标准按钮，文字居中，左右内边距 >=12。
+            assert_eq!(g.glass_reset.h, 32.0);
+            assert_eq!(g.glass_reset.y + 16.0, g.glass_title.y + 12.0);
+            assert!(g.glass_reset.w - 4.0 * 14.0 >= 24.0);
+            assert_eq!(g.glass_reset.right(), g.glass_panel.right() - 16.0);
+
+            // 面板间隔 16；面板 2 两行单行项节奏 36，右侧分段高 32、中心对齐行盒中心。
+            assert_eq!(g.tone_panel.y - g.glass_panel.bottom(), 16.0);
+            assert_eq!(g.tone_title.y - g.tone_panel.y, 12.0);
+            assert_eq!(g.tone_title_rule.rule.y - g.tone_title.bottom(), 8.0);
+            assert_eq!(g.tone_title_rule.next_top, g.tone_rows[0].label.y);
+            for i in 0..2 {
+                assert_eq!(g.tone_rows[i].label.h, 20.0);
+                for seg in g.tone_segments[i] {
+                    assert_eq!(seg.h, 32.0);
+                    assert_eq!(seg.y + seg.h * 0.5, g.tone_rows[i].center_y);
+                }
+                assert_eq!(g.tone_segments[i][1].right(), g.tone_panel.right() - 16.0);
+            }
+            let sep = g.tone_rows[0].separator.expect("两行之间必须有居中分隔线");
+            assert_eq!(sep.rule.y - g.tone_rows[0].label.bottom(), 8.0);
+            assert_eq!(g.tone_rows[1].label.y - (sep.rule.y + 1.0), 7.0);
+            assert_eq!(g.tone_rows[1].label.y - g.tone_rows[0].label.y, 36.0);
+            assert_eq!(g.tone_panel.bottom() - g.tone_rows[1].label.bottom(), 12.0);
+
+            // 面板 3：标题后无线 → GAP_S=8；色点 32、间隔 8；说明在控件后 8；底部 12。
+            assert_eq!(g.accent_panel.y - g.tone_panel.bottom(), 16.0);
+            assert_eq!(g.accent_title.y - g.accent_panel.y, 12.0);
+            assert_eq!(g.swatches[0].y - g.accent_title.bottom(), 8.0);
+            assert_eq!(g.swatches[0].w, 32.0);
+            assert_eq!(g.swatches[0].h, 32.0);
+            for i in 0..8 {
+                assert_eq!(g.swatches[i + 1].x - g.swatches[i].right(), 8.0);
+            }
+            assert_eq!(g.accent_hint.y - g.swatches[0].bottom(), 8.0);
+            assert_eq!(g.accent_panel.bottom() - g.accent_hint.bottom(), 12.0);
+            assert_eq!(g.accent_reset.h, 32.0);
+            assert_eq!(g.accent_reset.y + 16.0, g.accent_title.y + 12.0);
+            assert_eq!(g.accent_reset.right(), g.accent_panel.right() - 16.0);
+        }
+        // 992 的固定值对账。
+        let g = geometry(&Layout::new(992.0, 672.0));
+        assert_eq!(g.glass_panel, Rect::new(80.0, 98.0, 896.0, 168.0));
+        assert_eq!(g.tone_panel, Rect::new(80.0, 282.0, 896.0, 120.0));
+        assert_eq!(g.accent_panel, Rect::new(80.0, 418.0, 896.0, 116.0));
+        assert_eq!(g.swatches[8].right(), 448.0);
+    }
+
+    #[test]
+    fn color_swatches_stay_inside_panel_and_hit_boxes_own_index() {
+        let l = Layout::new(992.0, 672.0);
+        let g = geometry(&l);
+        let mut hits = HitTable::default();
+        for (i, slot) in g.swatches.iter().enumerate() {
+            assert!(slot.x >= g.accent_panel.x + 16.0);
+            assert!(slot.right() <= g.accent_panel.right() - 16.0);
+            hits.push(Hit { id: ID_SW0 + i as u32, rect: *slot, clip: None, z: 90 });
+        }
+        for i in 0..9u32 {
+            let r = g.swatches[i as usize];
+            assert_eq!(hits.hit_at(r.x + r.w * 0.5, r.y + r.h * 0.5), Some(ID_SW0 + i));
+        }
+    }
 }

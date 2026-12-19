@@ -29,10 +29,10 @@ use minicard_ui::HitTable;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, FillRect,
-    SetBkColor, SetTextColor, SetWindowRgn, ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT,
-    OUT_DEFAULT_PRECIS,
+    ClientToScreen, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
+    DeleteDC, DeleteObject, FillRect, GetTextMetricsW, SelectObject, SetBkColor, SetTextColor,
+    SetWindowRgn, ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, TEXTMETRICW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -169,10 +169,9 @@ static UPDATE: Mutex<Option<UpdateUi>> = Mutex::new(None);
 
 const WIN_RADIUS: f32 = 18.0;
 const TOP_H: f32 = 30.0;
-/// 设置页内容底部（更新块 680..792 + 16px 呼吸）与视口顶部 30 的差值。
-/// 设置页内容底 = 792（软件更新面板底）+ 16 留白；视口从 y=90 开始。
-fn settings_scroll_max(h: f32) -> f32 {
-    (792.0 + 16.0 - h).max(0.0)
+/// 设置页滚动上限只转调 `mainui::settings::scroll_spec`：视口/正文底/行模型与绘制同源。
+fn settings_scroll_max(w: f32, h: f32) -> f32 {
+    settings::scroll_spec(&Layout::new(w, h)).max()
 }
 
 /// 外壳不自己算 Dock 可滚上限：只转调 `mainui::dock::scroll_spec`。
@@ -623,6 +622,9 @@ struct EditCtx {
     target: EditTarget,
     style: EditStyle,
     dpi: f32,
+    /// GDI 实际文本行盒高度（`tmHeight`，物理像素）。单行 EDIT 把选区和字形贴子窗顶边，
+    /// 子窗按这个高度居中放进静态框，不能直接铺满外层 28px 宿主。
+    line_h_px: i32,
 }
 
 fn colorref((r, g, b): (u8, u8, u8)) -> COLORREF {
@@ -632,6 +634,31 @@ fn colorref((r, g, b): (u8, u8, u8)) -> COLORREF {
 /// GDI 字体高度（逻辑单位，负 = 字符框高度），与静态 D2D 的 14/20 正文字号同源。
 fn edit_font_height_px(style: &EditStyle, dpi: f32) -> i32 {
     -((style.font_size_dip * dpi.max(96.0) / 96.0).round() as i32).max(1)
+}
+
+/// 用真实 HFONT 读 GDI `tmHeight`（微软雅黑 -14@96DPI = 20px，正好是静态 14/20 的行盒）。
+/// 不在代码里硬写 20：125%/150% 下字体逻辑高度与 DIP 行高取整不同，必须问实际字体。
+fn edit_line_height_px(font: HFONT, style: &EditStyle, dpi: f32) -> i32 {
+    let scale = dpi.max(96.0) / 96.0;
+    let fallback = (style.line_height_dip * scale).round().max(1.0) as i32;
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.0.is_null() {
+            return fallback;
+        }
+        let old = SelectObject(dc, font.into());
+        let mut tm = TEXTMETRICW::default();
+        let ok = GetTextMetricsW(dc, &mut tm).as_bool() && tm.tmHeight > 0;
+        if !old.0.is_null() {
+            let _ = SelectObject(dc, old);
+        }
+        let _ = DeleteDC(dc);
+        if ok {
+            tm.tmHeight
+        } else {
+            fallback
+        }
+    }
 }
 
 /// `EM_SETMARGINS` 的左右内边距打包（物理像素，低字左、高字右），与静态框 pad 同源。
@@ -1272,7 +1299,7 @@ impl NativeMain {
     /// 鼠标是否停在右侧滚动条带（仅在页面确实可滚时算）。
     fn is_scroll_strip(&self, x: f32, y: f32) -> bool {
         let (top, max) = match self.state.page {
-            Page::Settings => (90.0, settings_scroll_max(self.gfx.h)),
+            Page::Settings => (Layout::HEADER_BODY_TOP, settings_scroll_max(self.gfx.w, self.gfx.h)),
             Page::Dock => {
                 let spec = dock::scroll_spec(&Layout::new(self.gfx.w, self.gfx.h));
                 (spec.viewport.y, spec.max())
@@ -1283,7 +1310,7 @@ impl NativeMain {
     }
 
     fn clamp_settings_scroll(&mut self) {
-        let max = settings_scroll_max(self.gfx.h);
+        let max = settings_scroll_max(self.gfx.w, self.gfx.h);
         self.state.settings_scroll = self.state.settings_scroll.clamp(0.0, max);
         let dmax = dock_scroll_max(self.gfx.w, self.gfx.h);
         self.state.dock_scroll = self.state.dock_scroll.clamp(0.0, dmax);
@@ -2057,6 +2084,19 @@ impl NativeMain {
                 w!("Microsoft YaHei"),
             );
             let brush = CreateSolidBrush(colorref(spec.style.background));
+            let line_h_px = edit_line_height_px(font, &spec.style, self.dpi);
+            let (ex, ey, ew, eh) = edit::edit_text_rect_px(w, h, line_h_px);
+            // 子窗只占真实文本行盒并在宿主内垂直居中：GDI 单行 EDIT 不会自行居中，
+            // 铺满宿主会让选区/光标/IME 内容整体上飘（96 DPI 实测上偏 4px）。
+            let _ = SetWindowPos(
+                edit,
+                None,
+                ex,
+                ey,
+                ew,
+                eh,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             let _ = SendMessageW(
                 edit,
                 WM_SETFONT,
@@ -2101,6 +2141,7 @@ impl NativeMain {
                 target,
                 style: spec.style,
                 dpi: self.dpi,
+                line_h_px,
             });
             self.state.edit_target = Some(target);
             let _ = ShowWindow(popup, SW_SHOW);
@@ -2265,6 +2306,7 @@ impl NativeMain {
                         Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)),
                         Some(LPARAM(edit_margin_lparam(&spec.style, self.dpi) as isize)),
                     );
+                    e.line_h_px = edit_line_height_px(e.font, &spec.style, self.dpi);
                     e.style = spec.style;
                     e.dpi = self.dpi;
                 }
@@ -2282,13 +2324,14 @@ impl NativeMain {
                     h,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                let (ex, ey, ew, eh) = edit::edit_text_rect_px(w, h, e.line_h_px);
                 let _ = SetWindowPos(
                     e.edit,
                     None,
-                    0,
-                    0,
-                    w,
-                    h,
+                    ex,
+                    ey,
+                    ew,
+                    eh,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 let dia = edit_region_diameter(&e.style, e.dpi);
@@ -2308,27 +2351,29 @@ impl NativeMain {
         let dock_controls = dock::controls(&l);
         let (kind, tx, tw) = match id {
             desk::ID_X | desk::ID_Y | desk::ID_GAP => {
-                let tx = l.desk_rx() + 155.0;
-                let tw = l.desk_rw() - 172.0;
-                if x < tx - 6.0 {
-                    return None; // 数字框：交给 EDIT
+                let row = match id {
+                    desk::ID_X => 0,
+                    desk::ID_Y => 1,
+                    _ => 2,
+                };
+                let track = desk::position_slider_track(&l, row)?;
+                if x < track.x {
+                    return None; // 数字输入框及其前置净距：交给原生 EDIT
                 }
                 let kind = match id {
                     desk::ID_X => DragKind::DeskX,
                     desk::ID_Y => DragKind::DeskY,
                     _ => DragKind::Gap,
                 };
-                (kind, tx, tw)
+                (kind, track.x, track.w)
             }
             appearance::ID_THICKNESS => {
-                let tx = l.inner_x();
-                let tw = (l.panel_w() - 32.0).max(180.0);
-                (DragKind::Thickness, tx, tw)
+                let track = appearance::controls(&l).thickness;
+                (DragKind::Thickness, track.x, track.w)
             }
             appearance::ID_BLUR => {
-                let tx = l.inner_x();
-                let tw = (l.panel_w() - 32.0).max(180.0);
-                (DragKind::Blur, tx, tw)
+                let track = appearance::controls(&l).blur;
+                (DragKind::Blur, track.x, track.w)
             }
             dock::ID_SIZE => {
                 let s = dock_controls.size_slider;
@@ -2649,7 +2694,13 @@ unsafe fn edit_popup_wndproc_inner(
     crate::ffi_test::hit("native.edit_popup");
     let p = ptr(hwnd);
     if !p.is_null() {
-        if msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORSTATIC {
+        if msg == WM_LBUTTONDOWN {
+            // 子 EDIT 只占居中的文本行盒；点在上下留白/圆角底上仍把焦点交还输入框。
+            if let Some(e) = (*p).edit.as_ref() {
+                let _ = SetFocus(Some(e.edit));
+                return LRESULT(0);
+            }
+        } else if msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORSTATIC {
             if let Some(e) = (*p).edit.as_ref() {
                 let hdc = HDC(wp.0 as *mut core::ffi::c_void);
                 SetTextColor(hdc, colorref(e.style.text));
@@ -2943,7 +2994,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 if nm.state.page == Page::Settings {
-                    let max = settings_scroll_max(nm.gfx.h);
+                    let max = settings_scroll_max(nm.gfx.w, nm.gfx.h);
                     nm.state.settings_scroll =
                         (nm.state.settings_scroll - delta / 120.0 * 40.0).clamp(0.0, max);
                     nm.last_scroll = Some(Instant::now());

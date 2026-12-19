@@ -1422,6 +1422,43 @@ pub fn hit(t: &Tokens, geo: &Geo, x: f32, y: f32) -> Option<usize> {
     })
 }
 
+/// 指针是否压在 Dock **真正画出来且可交互的像素**上：圆角玻璃条，或放大后超出条顶的图标。
+///
+/// 与 `hit()` 不同，这里还包含玻璃条空白区（右键/滚轮由整窗处理），并且**不包含**
+/// 顶部透明预留、名字气泡、放大动画的余量带。运行期用它决定 `WS_EX_TRANSPARENT`：
+/// 这些余量只负责维持悬停放大，不能截走下面其他软件的点击。
+pub fn hit_surface(t: &Tokens, geo: &Geo, x: f32, y: f32) -> bool {
+    let b = geo.bar;
+    let w = (b.right - b.left).max(0.0);
+    let h = (b.bottom - b.top).max(0.0);
+    let r = t.radius.clamp(0.0, w * 0.5).clamp(0.0, h * 0.5);
+    if x >= b.left && x <= b.right && y >= b.top && y <= b.bottom {
+        // 圆角外的四个小透明角同样放行；其余矩形区域都归 Dock。
+        let dx = if x < b.left + r {
+            (b.left + r) - x
+        } else if x > b.right - r {
+            x - (b.right - r)
+        } else {
+            0.0
+        };
+        let dy = if y < b.top + r {
+            (b.top + r) - y
+        } else if y > b.bottom - r {
+            y - (b.bottom - r)
+        } else {
+            0.0
+        };
+        if dx * dx + dy * dy <= r * r {
+            return true;
+        }
+    }
+    // 悬停放大时图标可高出玻璃条顶；命中盒就是画出来的视觉框（无额外透明外扩）。
+    (0..geo.cx.len()).any(|i| {
+        let ir = hit_rect(t, geo, i);
+        x >= ir.left && x <= ir.right && y >= ir.top && y <= ir.bottom
+    })
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -2099,5 +2136,36 @@ mod tests {
             assert!(rest.ring.a < hover.ring.a && hover.ring.a < active.ring.a);
             assert!(near(active.ink.r, rest.ink.r) && near(active.ink.a, 1.0));
         }
+    }
+
+    /// 桌面点击穿透的几何契约（用户实报：其他软件窗口在 Dock 附近点不动）：
+    /// 只有可见玻璃条与放大图标能接鼠标；顶部透明预留和圆角外必须归下层应用。
+    #[test]
+    fn 交互面只覆盖玻璃条与放大图标不含透明预留() {
+        let d = dock_of(4, &[]);
+        let t = Tokens::dock(&d);
+        let rest = t.geo(&d, None, 0.0);
+        let bar = rest.bar;
+        // 玻璃条内部与中心可交互（包括图标之间的空白，供整条右键/滚轮使用）。
+        assert!(hit_surface(&t, &rest, (bar.left + bar.right) / 2.0, (bar.top + bar.bottom) / 2.0));
+        assert!(hit_surface(&t, &rest, bar.left + 4.0, (bar.top + bar.bottom) / 2.0));
+        // 圆角外的四角透明像素不可交互。
+        assert!(!hit_surface(&t, &rest, bar.left + 0.5, bar.top + 0.5));
+        assert!(!hit_surface(&t, &rest, bar.right - 0.5, bar.bottom - 0.5));
+        // 静止时条顶上方整片透明预留都不吃点击。
+        assert!(!hit_surface(&t, &rest, bar.left + 20.0, bar.top - 0.5));
+        assert!(!hit_surface(&t, &rest, t.side + 2.0, t.top - 10.0));
+
+        // 完全悬停放大：图标真的高出条顶，只有图标自身矩形可交互。
+        let hot = t.geo(&d, Some(t.w / 2.0), 1.0);
+        let hi = hit_rect(&t, &hot, 1);
+        assert!(hi.top < hot.bar.top, "放大图标必须高出条顶，测试点才有意义");
+        let cx = hot.cx[1];
+        assert!(hit_surface(&t, &hot, cx, hi.top + 0.5), "压在放大图标顶沿应可点");
+        assert!(!hit_surface(&t, &hot, cx, hi.top - 1.0), "图标上方透明处不可吃点击");
+        // 旧 DOCK_HIT(open) 的大矩形在这个位置会返回 HTCLIENT；真实交互面必须放行。
+        assert!(!hit_surface(&t, &hot, t.side + 2.0, t.top - 10.0));
+        // 悬停余量带（图标/气泡之外）仍保持放大但不吃鼠标。
+        assert!(!hit_surface(&t, &hot, t.w / 2.0, hot.bar.top - t.radius - 5.0));
     }
 }

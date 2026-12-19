@@ -21,6 +21,7 @@ pub mod icons;
 pub mod imgcache;
 pub mod layout;
 pub mod preview;
+pub mod rows;
 pub mod scroll;
 pub mod settings;
 pub mod state;

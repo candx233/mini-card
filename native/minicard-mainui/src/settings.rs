@@ -1,16 +1,23 @@
-//! 设置页（P1 第五屏）：启动/窗口/通知/城市/热键。
+//! 设置页：启动/窗口/通知/天气/热键/更新。
+//!
+//! 全部几何由 canonical v4 的行模型推导：两行项说明顶=标签顶+24、堆栈中心+22、
+//! 含线节奏60；右侧开关/按钮/分段/输入框以整个44px堆栈中心线为垂直中心。
+//! 页面可滚动，固定页头到 y=98 结束，滚动只裁正文视口。
 
 use minicard_draw::text::TextEngine;
-use minicard_draw::layout::TextSpec;
-use minicard_draw::text::{draw_text, Mode};
 use minicard_shell::gfx::Gfx;
-use minicard_ui::{Hit, HitTable};
+use minicard_ui::{Hit, HitTable, Rect};
 use windows::core::Result;
 
-use crate::desk::{fill, mix, r, segmented, stroke, switch, text, text_aligned, SegItem};
-use crate::layout::Layout;
+use crate::desk::{
+    fill, mix, segmented, stroke, switch, text, text_aligned, text_aligned_ellipsis, SegItem,
+    SLIDER_TRACK_H, SWITCH_H, SWITCH_W,
+};
+use crate::layout::{Layout, PageHeader};
+use crate::rows::{self, Separator, TextStack};
+use crate::scroll::ScrollSpec;
 use crate::state::MainState;
-use crate::theme;
+use crate::theme::{self, TextRole};
 
 pub const ID_AUTOSTART: u32 = 500;
 pub const ID_CLOSE_TRAY: u32 = 501;
@@ -32,127 +39,354 @@ pub const ID_UPDATE_AUTO: u32 = 530;
 pub const ID_UPDATE_CHECK: u32 = 531;
 pub const ID_UPDATE_INSTALL: u32 = 532;
 
-type Rgb = (u8, u8, u8);
-const PANEL: Rgb = (255, 255, 255);
-const LINE: Rgb = (227, 229, 233);
-const LINE_SOFT: Rgb = (239, 241, 244);
-const FG: Rgb = (22, 26, 32);
-// 设置页文字在 1× 下偏灰发虚：说明/按钮/分段统一压深一档（字号不动）。
-const MUTED: Rgb = (40, 48, 58);
-// 行说明比按钮再浅一点，但仍明显深于旧 MUTED2(79,88,101)。
-const MUTED2: Rgb = (46, 54, 65);
+pub const BUTTON_H: f32 = 32.0;
+pub const CITY_INPUT_W: f32 = 160.0;
+pub const CITY_INPUT_H: f32 = 32.0;
+pub const SEARCH_W: f32 = 68.0;
+pub const AUTO_W: f32 = 88.0;
+pub const HOTKEY_RESET_W: f32 = 96.0;
+/// 更新按钮与进度条共用 120px 右侧控制槽，提示文字到槽外沿恒为 GAP_L。
+pub const UPDATE_BUTTON_W: f32 = 120.0;
+pub const UPDATE_CONTROL_W: f32 = 120.0;
+pub const KEYCAP_H: f32 = 24.0;
+pub const KEYCAP_W: f32 = 36.0;
+pub const PLUS_W: f32 = 12.0;
+pub const KEYS_TOTAL_W: f32 = KEYCAP_W * 3.0 + PLUS_W * 2.0 + theme::GAP_XS * 4.0;
+pub const CLOSE_TRAY_W: f32 = 94.0;
+pub const CLOSE_QUIT_W: f32 = 80.0;
+pub const Z_DESKTOP_W: f32 = 66.0;
+pub const Z_NORMAL_W: f32 = 52.0;
+pub const Z_TOP_W: f32 = 52.0;
+/// “1 条”等文案实测宽 26.35px；52 宽给单侧 12.82px，满足 >= GAP_M=12。
+pub const PERAPP_W: f32 = 52.0;
+pub const UPDATE_SLOT_LEFT: f32 = theme::GAP_L;
+pub const SETTINGS_BOTTOM_BREATHING: f32 = theme::GAP_L;
 
-fn panel(g: &Gfx, x: f32, y: f32, w: f32, h: f32) -> Result<()> {
-    fill(g, x, y, w, h, 14.0, PANEL)?;
-    stroke(g, x, y, w, h, 14.0, LINE, 1.0)
+/// 设置页完整行模型（绘制/命中/EDIT/滚动共用）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SettingsGeometry {
+    pub header: PageHeader,
+    pub panels: [Rect; 4],
+
+    // 面板1：启动 / 窗口
+    pub startup_rows: [TextStack; 3],
+    pub startup_rules: [Separator; 2],
+    pub autostart_switch: Rect,
+    pub close_segments: [Rect; 2],
+    pub z_segments: [Rect; 3],
+
+    // 面板2：通知
+    pub notify_rows: [TextStack; 3],
+    pub notify_rules: [Separator; 2],
+    pub notify_switch: Rect,
+    pub notify_body_switch: Rect,
+    pub perapp_segments: [Rect; 3],
+
+    // 面板3：天气城市 / 全局热键
+    pub weather_row: TextStack,
+    pub hotkey_row: TextStack,
+    pub weather_hotkey_rule: Separator,
+    pub city_input: Rect,
+    pub search_button: Rect,
+    pub auto_button: Rect,
+    pub hotkey_switch: Rect,
+    pub key_ctrl: Rect,
+    pub key_plus1: Rect,
+    pub key_alt: Rect,
+    pub key_plus2: Rect,
+    pub key_w: Rect,
+    pub hotkey_reset: Rect,
+
+    // 面板4：软件更新
+    pub update_row: TextStack,
+    pub update_rule: Separator,
+    pub update_button: Rect,
+    pub update_progress: Rect,
+    pub auto_check_label: Rect,
+    pub auto_check_switch: Rect,
+
+    /// 最后面板外框底 + 底部呼吸 = 滚动内容底（窗口坐标）。
+    pub content_bottom: f32,
 }
 
-fn button(
-    g: &Gfx,
-    te: &TextEngine,
-    st: &MainState,
-    id: u32,
-    x: f32,
-    y: f32,
-    w: f32,
-    label: &str,
-) -> Result<()> {
-    button_ex(g, te, st, id, x, y, w, label, false)
+fn push_button_hit(hits: &mut HitTable, id: u32, rect: Rect) {
+    hits.push(Hit { id, rect, clip: None, z: 90 });
 }
 
-fn button_ex(
-    g: &Gfx,
-    te: &TextEngine,
-    st: &MainState,
-    id: u32,
-    x: f32,
-    y: f32,
-    w: f32,
-    label: &str,
-    disabled: bool,
-) -> Result<()> {
-    if disabled {
-        fill(g, x, y, w, 32.0, 7.0, (239, 242, 246))?;
-        stroke(g, x, y, w, 32.0, 7.0, theme::LINE_SOFT, 1.0)?;
-        return text_aligned(
-            g, te, label, theme::FS_HINT, theme::LH_HINT, 400, 2,
-            x, y + 6.0, w, theme::LH_HINT, theme::MUTED2,
-        );
+/// 两个相邻独立面板之间统一 `GAP_L=16`。
+fn next_panel_top(prev: Rect) -> f32 {
+    prev.bottom() + theme::GAP_L
+}
+
+/// 由页头、堆栈、单行项和控件尺寸纯推导全部设置页几何。
+#[allow(clippy::too_many_lines)]
+pub fn geometry(l: &Layout) -> SettingsGeometry {
+    let header = l.header();
+    let px = l.panel_x();
+    let pw = l.panel_w();
+    let inner_x = l.inner_x();
+    let inner_right = l.inner_right();
+    let inner_w = l.inner_w();
+    let switch_x = inner_right - SWITCH_W;
+    let switch_text_w = (switch_x - theme::GAP_L - inner_x).max(120.0);
+
+    // ── 面板 1：启动 / 窗口 / 层级 ───────────────────────────────────────────
+    let p1_top = header.body_top;
+    let p1_first = p1_top + rows::PANEL_PAD_Y;
+    let startup_rows = std::array::from_fn(|i| {
+        let top = p1_first + i as f32 * rows::TWO_LINE_PITCH;
+        let w = match i {
+            0 => switch_text_w,
+            1 => {
+                let seg_x = inner_right - CLOSE_TRAY_W - CLOSE_QUIT_W;
+                seg_x - theme::GAP_L - inner_x
+            }
+            _ => {
+                let seg_x = inner_right - Z_DESKTOP_W - Z_NORMAL_W - Z_TOP_W;
+                seg_x - theme::GAP_L - inner_x
+            }
+        };
+        rows::stack(inner_x, top, w)
+    });
+    let startup_rules = std::array::from_fn(|i| {
+        rows::separator(inner_x, startup_rows[i].bottom, inner_w)
+    });
+    let p1_bottom = rows::panel_bottom(startup_rows[2].bottom);
+    let panels0 = Rect::new(px, p1_top, pw, p1_bottom - p1_top);
+    let autostart_switch = rows::centered(startup_rows[0].center_y, SWITCH_W, SWITCH_H, switch_x);
+    let close_x = inner_right - (CLOSE_TRAY_W + CLOSE_QUIT_W);
+    let close_segments = [
+        rows::centered(startup_rows[1].center_y, CLOSE_TRAY_W, BUTTON_H, close_x),
+        rows::centered(startup_rows[1].center_y, CLOSE_QUIT_W, BUTTON_H, close_x + CLOSE_TRAY_W),
+    ];
+    let z_x = inner_right - (Z_DESKTOP_W + Z_NORMAL_W + Z_TOP_W);
+    let z_segments = [
+        rows::centered(startup_rows[2].center_y, Z_DESKTOP_W, BUTTON_H, z_x),
+        rows::centered(startup_rows[2].center_y, Z_NORMAL_W, BUTTON_H, z_x + Z_DESKTOP_W),
+        rows::centered(startup_rows[2].center_y, Z_TOP_W, BUTTON_H, z_x + Z_DESKTOP_W + Z_NORMAL_W),
+    ];
+
+    // ── 面板 2：通知 ─────────────────────────────────────────────────────────
+    let p2_top = next_panel_top(panels0);
+    let p2_first = p2_top + rows::PANEL_PAD_Y;
+    let notify_rows = std::array::from_fn(|i| {
+        let top = p2_first + i as f32 * rows::TWO_LINE_PITCH;
+        let w = match i {
+            0 | 1 => switch_text_w,
+            _ => {
+                let seg_x = inner_right - PERAPP_W * 3.0;
+                seg_x - theme::GAP_L - inner_x
+            }
+        };
+        rows::stack(inner_x, top, w)
+    });
+    let notify_rules = std::array::from_fn(|i| {
+        rows::separator(inner_x, notify_rows[i].bottom, inner_w)
+    });
+    let p2_bottom = rows::panel_bottom(notify_rows[2].bottom);
+    let panels1 = Rect::new(px, p2_top, pw, p2_bottom - p2_top);
+    let notify_switch = rows::centered(notify_rows[0].center_y, SWITCH_W, SWITCH_H, switch_x);
+    let notify_body_switch = rows::centered(notify_rows[1].center_y, SWITCH_W, SWITCH_H, switch_x);
+    let perapp_x = inner_right - PERAPP_W * 3.0;
+    let perapp_segments = std::array::from_fn(|i| {
+        rows::centered(
+            notify_rows[2].center_y,
+            PERAPP_W,
+            BUTTON_H,
+            perapp_x + i as f32 * PERAPP_W,
+        )
+    });
+
+    // ── 面板 3：天气城市 / 全局热键 ──────────────────────────────────────────
+    let p3_top = next_panel_top(panels1);
+    let p3_first = p3_top + rows::PANEL_PAD_Y;
+    let p3_second = p3_first + rows::TWO_LINE_PITCH;
+    let cluster_w = CITY_INPUT_W + theme::GAP_S + SEARCH_W + theme::GAP_S + AUTO_W;
+    let city_cluster_x = inner_right - cluster_w;
+    let weather_row = rows::stack(
+        inner_x,
+        p3_first,
+        city_cluster_x - theme::GAP_L - inner_x,
+    );
+    let weather_hotkey_rule = rows::separator(inner_x, weather_row.bottom, inner_w);
+
+    let hotkey_reset_x = inner_right - HOTKEY_RESET_W;
+    let keys_x = hotkey_reset_x - theme::GAP_M - KEYS_TOTAL_W;
+    let hotkey_switch_x = keys_x - theme::GAP_M - SWITCH_W;
+    let hotkey_row = rows::stack(
+        inner_x,
+        p3_second,
+        hotkey_switch_x - theme::GAP_L - inner_x,
+    );
+    let p3_bottom = rows::panel_bottom(hotkey_row.bottom);
+    let panels2 = Rect::new(px, p3_top, pw, p3_bottom - p3_top);
+
+    let city_input = rows::centered(weather_row.center_y, CITY_INPUT_W, CITY_INPUT_H, city_cluster_x);
+    let search_button = rows::centered(
+        weather_row.center_y,
+        SEARCH_W,
+        BUTTON_H,
+        city_input.right() + theme::GAP_S,
+    );
+    let auto_button = rows::centered(
+        weather_row.center_y,
+        AUTO_W,
+        BUTTON_H,
+        search_button.right() + theme::GAP_S,
+    );
+    let hotkey_switch = rows::centered(hotkey_row.center_y, SWITCH_W, SWITCH_H, hotkey_switch_x);
+    let key_y = hotkey_row.center_y - KEYCAP_H * 0.5;
+    let key_ctrl = Rect::new(keys_x, key_y, KEYCAP_W, KEYCAP_H);
+    let plus1_x = key_ctrl.right() + theme::GAP_XS;
+    let key_plus1 = Rect::new(plus1_x, hotkey_row.center_y - theme::LH_META * 0.5, PLUS_W, theme::LH_META);
+    let key_alt = Rect::new(key_plus1.right() + theme::GAP_XS, key_y, KEYCAP_W, KEYCAP_H);
+    let plus2_x = key_alt.right() + theme::GAP_XS;
+    let key_plus2 = Rect::new(plus2_x, hotkey_row.center_y - theme::LH_META * 0.5, PLUS_W, theme::LH_META);
+    let key_w = Rect::new(key_plus2.right() + theme::GAP_XS, key_y, KEYCAP_W, KEYCAP_H);
+    let hotkey_reset = rows::centered(hotkey_row.center_y, HOTKEY_RESET_W, BUTTON_H, hotkey_reset_x);
+
+    // ── 面板 4：软件更新 ─────────────────────────────────────────────────────
+    let p4_top = next_panel_top(panels2);
+    let p4_first = p4_top + rows::PANEL_PAD_Y;
+    let update_slot_x = inner_right - UPDATE_CONTROL_W;
+    let update_row = rows::stack(
+        inner_x,
+        p4_first,
+        update_slot_x - theme::GAP_L - inner_x,
+    );
+    let update_rule = rows::separator(inner_x, update_row.bottom, inner_w);
+    let auto_check_label = rows::line(TextRole::Label, inner_x, update_rule.next_top, switch_text_w);
+    let auto_check_center = auto_check_label.y + theme::LH_LABEL * 0.5;
+    let auto_check_switch = rows::centered(auto_check_center, SWITCH_W, SWITCH_H, switch_x);
+    let p4_bottom = rows::panel_bottom(auto_check_label.bottom());
+    let panels3 = Rect::new(px, p4_top, pw, p4_bottom - p4_top);
+    let update_button = rows::button32(
+        inner_right - UPDATE_BUTTON_W,
+        update_row.center_y,
+        UPDATE_BUTTON_W,
+    );
+    let progress_w = UPDATE_CONTROL_W;
+    let progress_h = SLIDER_TRACK_H + 2.0;
+    let update_progress = Rect::new(
+        update_slot_x,
+        update_row.center_y - progress_h * 0.5,
+        progress_w,
+        progress_h,
+    );
+
+    SettingsGeometry {
+        header,
+        panels: [panels0, panels1, panels2, panels3],
+        startup_rows,
+        startup_rules,
+        autostart_switch,
+        close_segments,
+        z_segments,
+        notify_rows,
+        notify_rules,
+        notify_switch,
+        notify_body_switch,
+        perapp_segments,
+        weather_row,
+        hotkey_row,
+        weather_hotkey_rule,
+        city_input,
+        search_button,
+        auto_button,
+        hotkey_switch,
+        key_ctrl,
+        key_plus1,
+        key_alt,
+        key_plus2,
+        key_w,
+        hotkey_reset,
+        update_row,
+        update_rule,
+        update_button,
+        update_progress,
+        auto_check_label,
+        auto_check_switch,
+        content_bottom: p4_bottom + SETTINGS_BOTTOM_BREATHING,
     }
-    let pressed = st.pressed == Some(id);
-    let h = crate::anim::hover(id, st.hover == Some(id));
-    let bg = mix(PANEL, (250, 251, 252), h);
-    let bg = if pressed { (236, 239, 243) } else { bg };
-    fill(g, x, y, w, 32.0, 7.0, bg)?;
-    stroke(g, x, y, w, 32.0, 7.0, LINE, 1.0)?;
-    // 按钮文字按整宽居中（与 0.1.5 的 .btn 一致；以前 x+10 左对齐，短文案明显偏左）
-    text_aligned(
-        g,
-        te,
-        label,
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        2,
-        x,
-        y + 6.0,
-        w,
-        theme::LH_HINT,
-        mix(MUTED, FG, if pressed { 1.0 } else { h }),
-    )
 }
 
-/// 动态摘要允许显式省略号（固定文案不靠它过关）：超宽时真实末尾出现三点。
-#[allow(clippy::too_many_arguments)]
-fn text_ellipsis(
-    g: &Gfx,
-    te: &TextEngine,
-    s: &str,
-    size: f32,
-    line: f32,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    col: Rgb,
-) -> Result<()> {
-    let mut spec = TextSpec::new(s, size, line);
-    spec.weight = 400;
-    draw_text(g, &spec, x, y, w, h, Mode::Ellipsis, theme::color(col), te)?;
-    Ok(())
+/// 设置页滚动规格：固定页头之下只裁正文；内容底 = 最后面板外框 + GAP_L。
+pub fn scroll_spec(l: &Layout) -> ScrollSpec {
+    let g = geometry(l);
+    ScrollSpec::new(l.body_viewport(), g.header.body_top, g.content_bottom)
 }
 
-/// 固定页头（S2）：滚动时标题不跟着走，内容在 y=90 以下滚动。
+/// 固定页头：底色带到 y=98，标题 30..62、副标题 70..90，不随正文滚动。
 pub fn paint_header(g: &Gfx, te: &TextEngine, l: &Layout) -> Result<()> {
-    fill(g, 64.0, 30.0, l.w - 64.0, 60.0, 0.0, theme::BG)?;
-    text(
-        g,
-        te,
-        "设置",
-        theme::FS_PAGE_TITLE,
-        theme::LH_PAGE_TITLE,
-        400,
-        l.x,
-        30.0,
-        300.0,
-        theme::LH_PAGE_TITLE,
-        theme::FG,
-    )?;
+    let band = l.header_band();
+    fill(g, band.x, band.y, band.w, band.h, 0.0, theme::BG)?;
+    let h = l.header();
+    text(g, te, "设置", TextRole::PageTitle, h.title.x, h.title.y, h.title.w, theme::FG)?;
     text(
         g,
         te,
         "启动、热键、天气城市、更新与窗口行为",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        l.x,
-        64.0,
-        500.0,
-        theme::LH_HINT,
-        MUTED,
+        TextRole::Hint,
+        h.subtitle.x,
+        h.subtitle.y,
+        h.subtitle.w,
+        theme::MUTED2,
     )
 }
 
+fn outlined_button(
+    g: &Gfx,
+    te: &TextEngine,
+    st: &MainState,
+    id: u32,
+    rect: Rect,
+    label: &str,
+    disabled: bool,
+) -> Result<()> {
+    if disabled {
+        fill(g, rect.x, rect.y, rect.w, rect.h, theme::R_BTN, theme::PANEL_SOFT)?;
+        stroke(g, rect.x, rect.y, rect.w, rect.h, theme::R_BTN, theme::LINE_SOFT, 1.0)?;
+        return text_aligned_ellipsis(
+            g,
+            te,
+            label,
+            TextRole::Button,
+            2,
+            rect.x,
+            rect.y + (rect.h - TextRole::Button.line_h()) * 0.5,
+            rect.w,
+            theme::MUTED2,
+        );
+    }
+    let pressed = st.pressed == Some(id);
+    let h = crate::anim::hover(id, st.hover == Some(id));
+    let bg = mix(theme::PANEL, theme::PANEL_SOFT, h);
+    let bg = if pressed { mix(bg, theme::LINE, 0.55) } else { bg };
+    fill(g, rect.x, rect.y, rect.w, rect.h, theme::R_BTN, bg)?;
+    stroke(g, rect.x, rect.y, rect.w, rect.h, theme::R_BTN, theme::LINE, 1.0)?;
+    text_aligned(
+        g,
+        te,
+        label,
+        TextRole::Button,
+        2,
+        rect.x,
+        rect.y + (rect.h - TextRole::Button.line_h()) * 0.5,
+        rect.w,
+        mix(theme::MUTED, theme::FG, if pressed { 1.0 } else { h }),
+    )
+}
+
+fn draw_panel(g: &Gfx, rect: Rect) -> Result<()> {
+    fill(g, rect.x, rect.y, rect.w, rect.h, theme::R_PANEL, theme::PANEL)?;
+    stroke(g, rect.x, rect.y, rect.w, rect.h, theme::R_PANEL, theme::LINE, 1.0)
+}
+
+fn draw_rule(g: &Gfx, sep: Separator) -> Result<()> {
+    fill(g, sep.rule.x, sep.rule.y, sep.rule.w, sep.rule.h, 0.0, theme::LINE_SOFT)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn paint_content(
     g: &Gfx,
     te: &TextEngine,
@@ -161,308 +395,83 @@ pub fn paint_content(
     l: &Layout,
     hits: &mut HitTable,
 ) -> Result<()> {
+    let geo = geometry(l);
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
-    let px = l.panel_x();
-    let dw = l.panel_w();
-    let inner = l.inner_x();
-    let right = l.right();
-    let switch_x = right - 63.0;
 
-    // 启动 / 窗口
-    // 几何按 0.1.5 实测：面板 97.8..300，行界 165 / 232.6；每行文字块在行内垂直居中。
-    panel(g, px, 97.8, dw, 202.2)?;
-    text(
-        g,
-        te,
-        "开机自动启动",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        110.0,
-        300.0,
-        theme::LH_LABEL,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        "登录 Windows 后自动运行",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        133.0,
-        400.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    switch(g, st, ID_AUTOSTART, switch_x, 120.5, st.autostart, accent)?;
-    hits.push(Hit {
-        id: ID_AUTOSTART,
-        rect: r(switch_x, 120.5, 38.0, 23.0),
-        clip: None,
-        z: 90,
-    });
-    fill(g, inner, 165.0, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
-
-    text(
-        g,
-        te,
-        "关闭主窗口时",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        177.3,
-        300.0,
-        theme::LH_LABEL,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        "最小化到托盘，卡片继续显示",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        200.3,
-        400.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    let close_x = right - 201.5;
+    // ═══ 面板 1：启动 / 关闭行为 / 卡片层级 ═══════════════════════════════
+    draw_panel(g, geo.panels[0])?;
+    for sep in geo.startup_rules {
+        draw_rule(g, sep)?;
+    }
+    let startup_titles = ["开机自动启动", "关闭主窗口时", "卡片层级"];
+    let startup_hints = ["登录 Windows 后自动运行", "最小化到托盘，卡片继续显示", "桌面卡片显示在哪一层"];
+    for i in 0..3 {
+        let s = geo.startup_rows[i];
+        text(g, te, startup_titles[i], TextRole::Label, s.label.x, s.label.y, s.label.w, theme::FG)?;
+        text(g, te, startup_hints[i], TextRole::Hint, s.hint.x, s.hint.y, s.hint.w, theme::MUTED2)?;
+    }
+    switch(g, st, ID_AUTOSTART, geo.autostart_switch.x, geo.autostart_switch.y, st.autostart, accent)?;
+    push_button_hit(hits, ID_AUTOSTART, geo.autostart_switch);
+    let close = geo.close_segments[0];
     segmented(
-        g,
-        te,
-        st,
-        accent,
-        MUTED2,
-        ID_CLOSE_TRAY,
-        close_x,
-        185.5,
-        28.0,
+        g, te, st, accent, theme::MUTED, ID_CLOSE_TRAY, close.x, close.y, close.h,
         &[
-            SegItem {
-                id: ID_CLOSE_TRAY,
-                label: "隐藏到托盘",
-                on: st.close_to_tray,
-                w: 94.5,
-            },
-            SegItem {
-                id: ID_CLOSE_QUIT,
-                label: "退出程序",
-                on: !st.close_to_tray,
-                w: 80.0,
-            },
+            SegItem { id: ID_CLOSE_TRAY, label: "隐藏到托盘", on: st.close_to_tray, w: CLOSE_TRAY_W },
+            SegItem { id: ID_CLOSE_QUIT, label: "退出程序", on: !st.close_to_tray, w: CLOSE_QUIT_W },
         ],
         hits,
     )?;
-    fill(g, inner, 232.6, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
-
-    text(
-        g,
-        te,
-        "卡片层级",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        244.8,
-        300.0,
-        theme::LH_LABEL,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        "桌面卡片显示在哪一层",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        267.8,
-        400.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    let z_x = right - 194.5;
+    let z = geo.z_segments[0];
     segmented(
-        g,
-        te,
-        st,
-        accent,
-        MUTED2,
-        ID_Z_DESKTOP,
-        z_x,
-        253.0,
-        28.0,
+        g, te, st, accent, theme::MUTED, ID_Z_DESKTOP, z.x, z.y, z.h,
         &[
-            SegItem {
-                id: ID_Z_DESKTOP,
-                label: "桌面层",
-                on: st.z_desktop,
-                w: 65.5,
-            },
-            SegItem {
-                id: ID_Z_NORMAL,
-                label: "常规",
-                on: !st.z_desktop && !st.z_top,
-                w: 51.0,
-            },
-            SegItem {
-                id: ID_Z_TOP,
-                label: "置顶",
-                on: st.z_top,
-                w: 51.0,
-            },
+            SegItem { id: ID_Z_DESKTOP, label: "桌面层", on: st.z_desktop, w: Z_DESKTOP_W },
+            SegItem { id: ID_Z_NORMAL, label: "常规", on: !st.z_desktop && !st.z_top, w: Z_NORMAL_W },
+            SegItem { id: ID_Z_TOP, label: "置顶", on: st.z_top, w: Z_TOP_W },
         ],
         hits,
     )?;
 
-    // 通知（面板 313.2..516.2，行界 380.8 / 448.4；文字块按 0.1.5 行内居中）
-    panel(g, px, 313.2, dw, 203.0)?;
-    text(
-        g, te, "通知", theme::FS_LABEL, theme::LH_LABEL, 400, inner, 325.5, 300.0, theme::LH_LABEL, FG,
-    )?;
-    text(
-        g,
-        te,
-        "读取 Windows 通知中心；Dock 融合时用于铃铛角标与通知面板，关闭后面板显示未启用",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        348.0,
-        dw - 118.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    switch(g, st, ID_NOTIFY, switch_x, 336.0, st.notify, accent)?;
-    hits.push(Hit {
-        id: ID_NOTIFY,
-        rect: r(switch_x, 336.0, 38.0, 23.0),
-        clip: None,
-        z: 90,
-    });
-    fill(g, inner, 380.8, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
-
-    text(
-        g,
-        te,
-        "显示正文",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        393.1,
-        300.0,
-        theme::LH_LABEL,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        "关闭后每条只留标题",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        415.6,
-        400.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    switch(g, st, ID_NOTIFY_BODY, switch_x, 403.5, st.notify_body, accent)?;
-    hits.push(Hit {
-        id: ID_NOTIFY_BODY,
-        rect: r(switch_x, 403.5, 38.0, 23.0),
-        clip: None,
-        z: 90,
-    });
-    fill(g, inner, 448.4, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
-
-    text(
-        g,
-        te,
-        "每个应用最多",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        460.8,
-        300.0,
-        theme::LH_LABEL,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        "超出的用鼠标滚轮翻下一组",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        483.3,
-        400.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    let perapp_x = right - 174.9;
+    // ═══ 面板 2：通知 ═════════════════════════════════════════════════════════
+    draw_panel(g, geo.panels[1])?;
+    for sep in geo.notify_rules {
+        draw_rule(g, sep)?;
+    }
+    let notify_copy = [
+        ("通知", "读取 Windows 通知中心；Dock 融合时用于铃铛角标与通知面板，关闭后面板显示未启用"),
+        ("显示正文", "关闭后每条只留标题"),
+        ("每个应用最多", "超出的用鼠标滚轮翻下一组"),
+    ];
+    for (i, (label, hint)) in notify_copy.iter().enumerate() {
+        let s = geo.notify_rows[i];
+        text(g, te, label, TextRole::Label, s.label.x, s.label.y, s.label.w, theme::FG)?;
+        text(g, te, hint, TextRole::Hint, s.hint.x, s.hint.y, s.hint.w, theme::MUTED2)?;
+    }
+    switch(g, st, ID_NOTIFY, geo.notify_switch.x, geo.notify_switch.y, st.notify, accent)?;
+    push_button_hit(hits, ID_NOTIFY, geo.notify_switch);
+    switch(g, st, ID_NOTIFY_BODY, geo.notify_body_switch.x, geo.notify_body_switch.y, st.notify_body, accent)?;
+    push_button_hit(hits, ID_NOTIFY_BODY, geo.notify_body_switch);
+    let pa = geo.perapp_segments[0];
     segmented(
-        g,
-        te,
-        st,
-        accent,
-        MUTED2,
-        ID_PERAPP1,
-        perapp_x,
-        468.5,
-        28.0,
+        g, te, st, accent, theme::MUTED, ID_PERAPP1, pa.x, pa.y, pa.h,
         &[
-            SegItem {
-                id: ID_PERAPP1,
-                label: "1 条",
-                on: st.notify_per_app == 1,
-                w: 49.3,
-            },
-            SegItem {
-                id: ID_PERAPP2,
-                label: "2 条",
-                on: st.notify_per_app == 2,
-                w: 49.3,
-            },
-            SegItem {
-                id: ID_PERAPP3,
-                label: "3 条",
-                on: st.notify_per_app == 3,
-                w: 49.3,
-            },
+            SegItem { id: ID_PERAPP1, label: "1 条", on: st.notify_per_app == 1, w: PERAPP_W },
+            SegItem { id: ID_PERAPP2, label: "2 条", on: st.notify_per_app == 2, w: PERAPP_W },
+            SegItem { id: ID_PERAPP3, label: "3 条", on: st.notify_per_app == 3, w: PERAPP_W },
         ],
         hits,
     )?;
 
-    // 天气城市 / 热键（面板 529.4..663.8，行界 596.2）
-    panel(g, px, 529.4, dw, 134.4)?;
-    text(
-        g,
-        te,
-        "天气城市",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        541.3,
-        300.0,
-        theme::LH_LABEL,
-        FG,
-    )?;
+    // ═══ 面板 3：天气城市 / 全局热键 ════════════════════════════════════════
+    draw_panel(g, geo.panels[2])?;
+    draw_rule(g, geo.weather_hotkey_rule)?;
+    let wr = geo.weather_row;
+    text(g, te, "天气城市", TextRole::Label, wr.label.x, wr.label.y, wr.label.w, theme::FG)?;
     let (weather_line, weather_col) = if let Some(msg) = st.weather_lookup.message.as_deref() {
         let col = if st.weather_lookup.tone == Some(crate::state::WeatherTone::Error) {
             theme::DANGER
         } else {
-            MUTED2
+            theme::MUTED2
         };
         (msg.to_string(), col)
     } else {
@@ -490,190 +499,111 @@ pub fn paint_content(
                 data.weather.humidity.unwrap_or(0)
             )
         };
-        (line, MUTED2)
+        (line, theme::MUTED2)
     };
-    text_ellipsis(
+    text_aligned_ellipsis(
         g,
         te,
         &weather_line,
-        theme::FS_HINT,
-        theme::LH_HINT,
-        inner,
-        564.0,
-        500.0,
-        theme::LH_HINT,
+        TextRole::Hint,
+        0,
+        wr.hint.x,
+        wr.hint.y,
+        wr.hint.w,
         weather_col,
     )?;
-    let city_box = crate::edit::city_box_rect(l);
+
+    // 原生 EDIT 与静态字形共用同一个 city_input 矩形、字号/行高/内边距。
+    let city = geo.city_input;
     let city_style = crate::edit::EditStyle::city();
-    let city_x = city_box.x;
-    let city_y = city_box.y;
-    let search_btn_x = right - 180.0;
-    let auto_btn_x = right - 113.0;
-    fill(g, city_x, city_y, city_box.w, city_box.h, city_style.radius, city_style.background)?;
-    stroke(g, city_x, city_y, city_box.w, city_box.h, city_style.radius, city_style.border, 1.0)?;
-    let (q, qc) = if st.city_input.is_empty() {
-        ("搜索城市，如 绍兴", MUTED2)
-    } else {
-        (st.city_input.as_str(), FG)
-    };
-    // 编辑期间静态文字让位给原生 EDIT；原生框使用同一 EditSpec 的矩形/字号/底色/内边距。
+    fill(g, city.x, city.y, city.w, city.h, city_style.radius, city_style.background)?;
+    stroke(g, city.x, city.y, city.w, city.h, city_style.radius, city_style.border, 1.0)?;
     if !crate::edit::is_editing(st, crate::edit::EditTarget::City) {
-        text_aligned(
+        let (q, qc) = if st.city_input.is_empty() {
+            ("搜索城市，如 绍兴", theme::MUTED2)
+        } else {
+            (st.city_input.as_str(), theme::FG)
+        };
+        text_aligned_ellipsis(
             g,
             te,
             q,
-            city_style.font_size_dip,
-            city_style.line_height_dip,
-            400,
-            if city_style.align_right { 1 } else { 0 },
-            city_x + city_style.pad_x_dip,
-            city_y + (city_box.h - city_style.line_height_dip) * 0.5,
-            city_box.w - city_style.pad_x_dip * 2.0,
-            city_style.line_height_dip,
+            TextRole::Body,
+            0,
+            city.x + city_style.pad_x_dip,
+            city.y + (city.h - TextRole::Body.line_h()) * 0.5,
+            city.w - city_style.pad_x_dip * 2.0,
             qc,
         )?;
     }
     let busy = st.weather_lookup.is_searching();
     let auto_busy = matches!(st.weather_lookup.phase, crate::state::WeatherLookupPhase::Searching { auto: true, .. });
-    if busy {
-        button_ex(g, te, st, ID_CITY_SEARCH, search_btn_x, 547.0, 59.0, "搜索中", true)?;
-        button_ex(
-            g, te, st, ID_CITY_AUTO, auto_btn_x, 547.0, 88.0,
-            if auto_busy { "定位中…" } else { "自动检测" }, true,
-        )?;
-    } else {
-        button(g, te, st, ID_CITY_SEARCH, search_btn_x, 547.0, 59.0, "搜索")?;
-        button(g, te, st, ID_CITY_AUTO, auto_btn_x, 547.0, 88.0, "自动检测")?;
-    }
-    hits.push(Hit {
-        id: ID_CITY_INPUT,
-        rect: r(city_x, 547.0, 160.0, 32.0),
-        clip: None,
-        z: 90,
-    });
+    outlined_button(g, te, st, ID_CITY_SEARCH, geo.search_button, if busy { "搜索中" } else { "搜索" }, busy)?;
+    outlined_button(
+        g,
+        te,
+        st,
+        ID_CITY_AUTO,
+        geo.auto_button,
+        if busy && auto_busy { "定位中…" } else { "自动检测" },
+        busy,
+    )?;
+    push_button_hit(hits, ID_CITY_INPUT, city);
     if !busy {
-        hits.push(Hit {
-            id: ID_CITY_SEARCH,
-            rect: r(search_btn_x, 547.0, 59.0, 32.0),
-            clip: None,
-            z: 90,
-        });
-        hits.push(Hit {
-            id: ID_CITY_AUTO,
-            rect: r(auto_btn_x, 547.0, 88.0, 32.0),
-            clip: None,
-            z: 90,
-        });
+        push_button_hit(hits, ID_CITY_SEARCH, geo.search_button);
+        push_button_hit(hits, ID_CITY_AUTO, geo.auto_button);
     }
-    fill(g, inner, 596.2, dw - 32.0, 1.0, 0.0, LINE_SOFT)?;
 
-    text(
-        g,
-        te,
-        "全局热键",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        608.5,
-        260.0,
-        theme::LH_LABEL,
-        FG,
-    )?;
-    text(
-        g,
-        te,
-        "显示 / 隐藏全部卡片",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        631.0,
-        300.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    let hotkey_switch_x = right - 306.0;
-    switch(g, st, ID_HOTKEY, hotkey_switch_x, 619.0, st.hotkey, accent)?;
-    hits.push(Hit {
-        id: ID_HOTKEY,
-        rect: r(hotkey_switch_x, 619.0, 38.0, 23.0),
-        clip: None,
-        z: 90,
-    });
-    // 键帽
-    let keys = ["Ctrl", "+", "Alt", "+", "W"];
-    let mut kx = right - 260.0;
-    for k in keys {
-        if k == "+" {
-            text(g, te, "+", theme::FS_META, theme::LH_META, 400, kx, 621.0, 12.0, theme::LH_META, MUTED2)?;
-            kx += 14.0;
-        } else {
-            fill(g, kx, 618.5, 34.0, 24.0, 5.0, (246, 247, 249))?;
-            stroke(g, kx, 618.5, 34.0, 24.0, 5.0, LINE, 1.0)?;
-            text(
-                g,
-                te,
-                k,
-                theme::FS_META,
-                theme::LH_META,
-                400,
-                kx + 7.0,
-                621.5,
-                24.0,
-                theme::LH_META,
-                MUTED,
-            )?;
-            kx += 40.0;
-        }
+    let hr = geo.hotkey_row;
+    text(g, te, "全局热键", TextRole::Label, hr.label.x, hr.label.y, hr.label.w, theme::FG)?;
+    text(g, te, "显示 / 隐藏全部卡片", TextRole::Hint, hr.hint.x, hr.hint.y, hr.hint.w, theme::MUTED2)?;
+    switch(g, st, ID_HOTKEY, geo.hotkey_switch.x, geo.hotkey_switch.y, st.hotkey, accent)?;
+    push_button_hit(hits, ID_HOTKEY, geo.hotkey_switch);
+    for (rect, label) in [(geo.key_ctrl, "Ctrl"), (geo.key_alt, "Alt"), (geo.key_w, "W")] {
+        fill(g, rect.x, rect.y, rect.w, rect.h, 6.0, theme::PANEL_SOFT)?;
+        stroke(g, rect.x, rect.y, rect.w, rect.h, 6.0, theme::LINE, 1.0)?;
+        text_aligned_ellipsis(
+            g,
+            te,
+            label,
+            TextRole::Meta,
+            2,
+            rect.x,
+            rect.y + (rect.h - TextRole::Meta.line_h()) * 0.5,
+            rect.w,
+            theme::MUTED,
+        )?;
     }
-    button(
+    for plus in [geo.key_plus1, geo.key_plus2] {
+        text_aligned_ellipsis(g, te, "+", TextRole::Meta, 2, plus.x, plus.y, plus.w, theme::MUTED2)?;
+    }
+    outlined_button(
         g,
         te,
         st,
         ID_HOTKEY_RESET,
-        right - 113.0,
-        614.5,
-        88.0,
-        if st.hotkey_recording {
-            "按下组合…"
-        } else {
-            "重新录制"
-        },
+        geo.hotkey_reset,
+        if st.hotkey_recording { "按下组合…" } else { "重新录制" },
+        false,
     )?;
-    hits.push(Hit {
-        id: ID_HOTKEY_RESET,
-        rect: r(right - 113.0, 614.5, 88.0, 32.0),
-        clip: None,
-        z: 90,
-    });
+    push_button_hit(hits, ID_HOTKEY_RESET, geo.hotkey_reset);
 
-    // 软件更新（首屏下方，设置页可滚动）
-    panel(g, px, 680.0, dw, 112.0)?;
-    text(
-        g,
-        te,
-        "软件更新",
-        theme::FS_LABEL,
-        theme::LH_LABEL,
-        400,
-        inner,
-        692.0,
-        260.0,
-        theme::LH_LABEL,
-        FG,
-    )?;
-    let status = if st.update_checking {
-        if st.update_phase.is_empty() {
+    // ═══ 面板 4：软件更新 ════════════════════════════════════════════════════
+    draw_panel(g, geo.panels[3])?;
+    draw_rule(g, geo.update_rule)?;
+    let ur = geo.update_row;
+    text(g, te, "软件更新", TextRole::Label, ur.label.x, ur.label.y, ur.label.w, theme::FG)?;
+    let status;
+    if st.update_checking {
+        status = if st.update_phase.is_empty() {
             "正在检查更新…".to_string()
         } else {
             st.update_phase.clone()
-        }
+        };
     } else if !st.update_error.is_empty() {
-        st.update_error.clone()
+        status = st.update_error.clone();
     } else if st.update_has_new {
-        format!(
+        status = format!(
             "发现新版本 {}{}",
             st.update_latest,
             if st.update_can_update {
@@ -681,98 +611,248 @@ pub fn paint_content(
             } else {
                 " · 打开 Release 手动下载"
             }
-        )
+        );
     } else if st.update_checked {
-        "当前已是最新版本".to_string()
+        status = "当前已是最新版本".to_string();
     } else {
-        "安装包从 GitHub Release 下载".to_string()
-    };
-    let status_color = if st.update_error.is_empty() {
-        MUTED2
+        status = "安装包从 GitHub Release 下载".to_string();
+    }
+    let status_color = if st.update_checking || st.update_error.is_empty() {
+        theme::MUTED2
     } else {
-        (190, 74, 74)
+        theme::DANGER
     };
-    text(
+    text_aligned_ellipsis(
         g,
         te,
         &status,
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        inner,
-        715.0,
-        dw - 158.0,
-        theme::LH_HINT,
+        TextRole::Hint,
+        0,
+        ur.hint.x,
+        ur.hint.y,
+        ur.hint.w,
         status_color,
     )?;
-    text(
-        g,
-        te,
-        "自动检查",
-        theme::FS_HINT,
-        theme::LH_HINT,
-        400,
-        right - 227.0,
-        700.0,
-        60.0,
-        theme::LH_HINT,
-        MUTED2,
-    )?;
-    let upd_switch_x = right - 159.0;
-    switch(g, st, ID_UPDATE_AUTO, upd_switch_x, 699.5, st.update_auto, accent)?;
-    hits.push(Hit {
-        id: ID_UPDATE_AUTO,
-        rect: r(upd_switch_x, 699.5, 38.0, 23.0),
-        clip: None,
-        z: 90,
-    });
     if st.update_checking {
+        let p = geo.update_progress;
+        fill(g, p.x, p.y, p.w, p.h, p.h * 0.5, theme::TRACK)?;
         let pct = st.update_progress.clamp(0.0, 100.0);
-        fill(g, inner, 750.0, dw - 158.0, 6.0, 3.0, (229, 232, 237))?;
-        fill(
-            g,
-            inner,
-            750.0,
-            (dw - 158.0) * pct / 100.0,
-            6.0,
-            3.0,
-            accent,
-        )?;
-    } else if st.update_has_new && st.update_can_update {
-        button(
-            g,
-            te,
-            st,
-            ID_UPDATE_INSTALL,
-            right - 113.0,
-            695.0,
-            88.0,
-            "下载更新",
-        )?;
-        hits.push(Hit {
-            id: ID_UPDATE_INSTALL,
-            rect: r(right - 113.0, 695.0, 88.0, 32.0),
-            clip: None,
-            z: 90,
-        });
+        if pct > 0.0 {
+            fill(g, p.x, p.y, (p.w * pct / 100.0).max(p.h), p.h, p.h * 0.5, accent)?;
+        }
     } else {
-        button(
-            g,
-            te,
-            st,
-            ID_UPDATE_CHECK,
-            right - 113.0,
-            695.0,
-            88.0,
-            "检查更新",
-        )?;
-        hits.push(Hit {
-            id: ID_UPDATE_CHECK,
-            rect: r(right - 113.0, 695.0, 88.0, 32.0),
-            clip: None,
-            z: 90,
-        });
+        if st.update_has_new && st.update_can_update {
+            outlined_button(g, te, st, ID_UPDATE_INSTALL, geo.update_button, "下载更新", false)?;
+            push_button_hit(hits, ID_UPDATE_INSTALL, geo.update_button);
+        } else {
+            outlined_button(g, te, st, ID_UPDATE_CHECK, geo.update_button, "检查更新", false)?;
+            push_button_hit(hits, ID_UPDATE_CHECK, geo.update_button);
+        }
+    }
+    let auto_label = geo.auto_check_label;
+    text(g, te, "自动检查", TextRole::Label, auto_label.x, auto_label.y, auto_label.w, theme::FG)?;
+    switch(g, st, ID_UPDATE_AUTO, geo.auto_check_switch.x, geo.auto_check_switch.y, st.update_auto, accent)?;
+    push_button_hit(hits, ID_UPDATE_AUTO, geo.auto_check_switch);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_geometry_follows_canonical_v4_on_992_and_wide() {
+        for width in [992.0_f32, 1280.0, 1920.0] {
+            let l = Layout::new(width, 672.0);
+            let g = geometry(&l);
+            assert_eq!(g.header.title, Rect::new(l.x, 30.0, l.cw, 32.0));
+            assert_eq!(g.header.subtitle, Rect::new(l.x, 70.0, l.cw, 20.0));
+            assert_eq!(g.panels[0].y, 98.0);
+            for (i, panel) in g.panels.iter().enumerate() {
+                assert_eq!(panel.x, l.x);
+                assert_eq!(panel.w, l.cw);
+                if i > 0 {
+                    assert_eq!(panel.y - g.panels[i - 1].bottom(), 16.0, "panel {i} gap");
+                }
+            }
+            assert_eq!(g.panels[3].bottom(), 754.0);
+            assert_eq!(g.content_bottom - g.panels[3].bottom(), 16.0);
+
+            // 面板1/2：三条两行项，含线节奏60；末行底+12=面板底。
+            for (rows, rules, panel) in [
+                (&g.startup_rows, &g.startup_rules, g.panels[0]),
+                (&g.notify_rows, &g.notify_rules, g.panels[1]),
+            ] {
+                assert_eq!(rows[0].label.y - panel.y, 12.0);
+                assert_eq!(panel.bottom() - rows[2].bottom, 12.0);
+                assert_eq!(rows[0].label.x - panel.x, 16.0);
+                for i in 0..3 {
+                    assert_eq!(rows[i].hint.y - rows[i].label.y, 24.0);
+                    assert_eq!(rows[i].center_y - rows[i].label.y, 22.0);
+                    assert_eq!(rows[i].bottom - rows[i].label.y, 44.0);
+                    if i < 2 {
+                        assert_eq!(rules[i].prev_bottom, rows[i].bottom);
+                        assert_eq!(rules[i].gap_above, 8.0);
+                        assert_eq!(rules[i].gap_below, 7.0);
+                        assert_eq!(rows[i + 1].label.y - rows[i].label.y, 60.0);
+                        assert_eq!(rules[i].rule.x, panel.x + 16.0);
+                        assert_eq!(rules[i].rule.right(), panel.right() - 16.0);
+                    }
+                }
+            }
+            // 每个右侧控件/输入/按钮以所属堆栈中心线为垂直中心。
+            for (ctrl, row) in [
+                (g.autostart_switch, g.startup_rows[0]),
+                (g.close_segments[0], g.startup_rows[1]),
+                (g.close_segments[1], g.startup_rows[1]),
+                (g.z_segments[0], g.startup_rows[2]),
+                (g.z_segments[2], g.startup_rows[2]),
+                (g.notify_switch, g.notify_rows[0]),
+                (g.notify_body_switch, g.notify_rows[1]),
+                (g.perapp_segments[0], g.notify_rows[2]),
+                (g.perapp_segments[2], g.notify_rows[2]),
+            ] {
+                assert_eq!(ctrl.y + ctrl.h * 0.5, row.center_y);
+            }
+            assert_eq!(g.close_segments[0].h, 32.0);
+            assert_eq!(g.z_segments[0].h, 32.0);
+            assert_eq!(g.perapp_segments[0].h, 32.0);
+            assert_eq!(g.autostart_switch.right(), g.panels[0].right() - 16.0);
+            assert_eq!(g.z_segments[2].right(), g.panels[0].right() - 16.0);
+            assert_eq!(g.perapp_segments[2].right(), g.panels[1].right() - 16.0);
+
+            // 面板3：两条两行项 + 居中线；输入/按钮/开关/键帽/重置按钮全部中心同高。
+            assert_eq!(g.panels[2].y, 506.0);
+            assert_eq!(g.weather_row.label.y - g.panels[2].y, 12.0);
+            assert_eq!(g.hotkey_row.label.y - g.weather_row.label.y, 60.0);
+            assert_eq!(g.weather_hotkey_rule.prev_bottom, g.weather_row.bottom);
+            assert_eq!(g.panels[2].bottom() - g.hotkey_row.bottom, 12.0);
+            for (ctrl, row) in [
+                (g.city_input, g.weather_row),
+                (g.search_button, g.weather_row),
+                (g.auto_button, g.weather_row),
+                (g.hotkey_switch, g.hotkey_row),
+                (g.key_ctrl, g.hotkey_row),
+                (g.key_alt, g.hotkey_row),
+                (g.key_w, g.hotkey_row),
+                (g.hotkey_reset, g.hotkey_row),
+            ] {
+                assert_eq!(ctrl.y + ctrl.h * 0.5, row.center_y);
+            }
+            assert_eq!(g.city_input.h, 32.0);
+            assert_eq!(g.search_button.h, 32.0);
+            assert_eq!(g.auto_button.h, 32.0);
+            assert_eq!(g.hotkey_reset.h, 32.0);
+            assert_eq!(g.auto_button.right(), g.panels[2].right() - 16.0);
+            assert_eq!(g.hotkey_reset.right(), g.panels[2].right() - 16.0);
+            assert_eq!(g.search_button.x - g.city_input.right(), theme::GAP_S);
+            assert_eq!(g.auto_button.x - g.search_button.right(), theme::GAP_S);
+            assert_eq!(g.city_input.x - (g.weather_row.label.x + g.weather_row.label.w), theme::GAP_L);
+            assert_eq!(g.hotkey_switch.x - (g.hotkey_row.label.x + g.hotkey_row.label.w), theme::GAP_L);
+            assert_eq!(g.key_ctrl.x - g.hotkey_switch.right(), theme::GAP_M);
+            assert_eq!(g.hotkey_reset.x - g.key_w.right(), theme::GAP_M);
+            assert_eq!(g.key_alt.x - g.key_ctrl.right(), theme::GAP_XS + PLUS_W + theme::GAP_XS);
+            assert_eq!(g.key_w.x - g.key_alt.right(), theme::GAP_XS + PLUS_W + theme::GAP_XS);
+            assert_eq!(g.key_plus1.h, 18.0);
+            assert_eq!(g.key_plus1.y + g.key_plus1.h * 0.5, g.hotkey_row.center_y);
+
+            // 面板4：更新状态两行项 + 居中线 + 自动检查单行项；单行节奏36。
+            assert_eq!(g.panels[3].y, 650.0);
+            assert_eq!(g.panels[3].h, 104.0);
+            assert_eq!(g.update_row.label.y - g.panels[3].y, 12.0);
+            assert_eq!(g.update_row.hint.y - g.update_row.label.y, 24.0);
+            assert_eq!(g.update_rule.prev_bottom, g.update_row.bottom);
+            assert_eq!(g.auto_check_label.y - (g.update_rule.rule.y + 1.0), 7.0);
+            assert_eq!(g.auto_check_label.y - g.update_row.label.y, 60.0);
+            assert_eq!(g.panels[3].bottom() - g.auto_check_label.bottom(), 12.0);
+            assert_eq!(g.update_button.h, 32.0);
+            assert_eq!(g.update_button.y + 16.0, g.update_row.center_y);
+            assert_eq!(g.auto_check_switch.y + g.auto_check_switch.h * 0.5, g.auto_check_label.y + 10.0);
+            assert_eq!(g.update_button.x - g.update_row.hint.right(), theme::GAP_L);
+            assert_eq!(g.update_button.right(), g.panels[3].right() - 16.0);
+            // 按钮/分段内水平可用 padding：中文 14px/字，最小侧距 >=12，按钮高32→文字顶+6。
+            for (w, chars) in [
+                (SEARCH_W, 3.0),
+                (AUTO_W, 4.0),
+                (HOTKEY_RESET_W, 5.0),
+                (UPDATE_BUTTON_W, 4.0),
+                (CLOSE_TRAY_W, 5.0),
+                (CLOSE_QUIT_W, 4.0),
+                (Z_DESKTOP_W, 3.0),
+                (Z_NORMAL_W, 2.0),
+                (Z_TOP_W, 2.0),
+            ] {
+                assert!((w - chars * 14.0) * 0.5 >= 12.0, "w={w} chars={chars}");
+            }
+        }
+        let g = geometry(&Layout::new(992.0, 672.0));
+        assert_eq!(g.panels[0], Rect::new(80.0, 98.0, 896.0, 188.0));
+        assert_eq!(g.panels[1], Rect::new(80.0, 302.0, 896.0, 188.0));
+        assert_eq!(g.panels[2], Rect::new(80.0, 506.0, 896.0, 128.0));
+        assert_eq!(g.panels[3], Rect::new(80.0, 650.0, 896.0, 104.0));
+        assert_eq!(g.city_input, Rect::new(628.0, 524.0, 160.0, 32.0));
+        assert_eq!(g.search_button, Rect::new(796.0, 524.0, 68.0, 32.0));
+        assert_eq!(g.auto_button, Rect::new(872.0, 524.0, 88.0, 32.0));
+        assert_eq!(g.hotkey_reset, Rect::new(864.0, 584.0, 96.0, 32.0));
     }
 
-    Ok(())
+    #[test]
+    fn settings_scroll_exposes_bottom_and_matches_viewport_top_98() {
+        for h in [670.0_f32, 672.0] {
+            let l = Layout::new(992.0, h);
+            let s = scroll_spec(&l);
+            let g = geometry(&l);
+            assert_eq!(s.viewport, Rect::new(64.0, 98.0, 928.0, h - 98.0));
+            assert_eq!(s.content_top, 98.0);
+            assert_eq!(s.content_bottom, 770.0);
+            assert_eq!(s.max(), 770.0 - h);
+            let dy = s.display_dy(s.clamp(st_bottom_probe()), 0.0);
+            let last = s.map_rect(g.auto_check_label, dy);
+            assert!(last.y >= s.viewport.y && last.bottom() <= s.viewport.bottom());
+            let sw = s.map_rect(g.auto_check_switch, dy);
+            assert!(sw.bottom() <= s.viewport.bottom() && sw.y >= s.viewport.y);
+            assert_eq!(s.fade_strength(s.max()), 0.0);
+        }
+        let tall = Layout::new(992.0, 900.0);
+        assert_eq!(scroll_spec(&tall).max(), 0.0);
+    }
+
+    // 探针只用来把目标滚动值写成足够大的有限数，验证 clamp 到 max 的落点。
+    fn st_bottom_probe() -> f32 {
+        9999.0
+    }
+
+    /// 用真实微软雅黑度量所有固定按钮/分段文案：可用水平内边距 >= GAP_M=12。
+    /// 纯几何的宽度常量不是拍脑袋：字宽由 DWrite 量，改动文案/宽度时这里会先报错。
+    #[test]
+    fn every_button_label_keeps_at_least_12px_side_padding() {
+        let Ok(te) = TextEngine::from_system("Microsoft YaHei") else {
+            return; // 非 Windows 宿主无系统字体，真机验证由 Windows 测试承担
+        };
+        let cases = [
+            ("搜索中", SEARCH_W),
+            ("自动检测", AUTO_W),
+            ("定位中…", AUTO_W),
+            ("重新录制", HOTKEY_RESET_W),
+            ("按下组合…", HOTKEY_RESET_W),
+            ("下载更新", UPDATE_BUTTON_W),
+            ("检查更新", UPDATE_BUTTON_W),
+            ("隐藏到托盘", CLOSE_TRAY_W),
+            ("退出程序", CLOSE_QUIT_W),
+            ("桌面层", Z_DESKTOP_W),
+            ("常规", Z_NORMAL_W),
+            ("置顶", Z_TOP_W),
+            ("1 条", PERAPP_W),
+            ("2 条", PERAPP_W),
+            ("3 条", PERAPP_W),
+        ];
+        for (label, w) in cases {
+            let (tw, _) = te.measure(&TextRole::Button.spec(label), 0.0);
+            let padding = (w - tw) * 0.5;
+            assert!(
+                padding >= theme::GAP_M - 0.05,
+                "按钮文案「{label}」实测宽 {tw:.2}px，盒宽 {w}px，单侧仅 {padding:.2}px"
+            );
+        }
+    }
 }

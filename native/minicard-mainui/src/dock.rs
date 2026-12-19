@@ -1,27 +1,30 @@
-//! Dock 页（B3 v3）：固定页头 + 独立滚动正文。
+//! Dock 页：固定页头 + 独立滚动正文；全部几何由 canonical v4 行模型推导。
 //!
-//! 全部几何由本文件的真实行模型推导：预览外框 98..312（舞台 98..240），左右控制卡
-//! 从 324 到 `CONTENT_BOTTOM`；绘制、命中、滚动上限、渐隐和 EDIT 跟随都消费同一份
-//! `ScrollSpec`/`DockMetrics`/`DockControls`，不再各自复制坐标。
+//! 结构：页头(30..98) → 独立预览舞台(98..240，无文字媒体块) → 16 →「预览」信息面板(256..332)
+//! → 16 → 两张等宽控制卡(348..836)。所有面板/行盒/控件矩形只在这里算一次，绘制、命中、
+//! 滚动上限/渐隐和壳层拖动共用。
 
 use minicard_draw::color::Palette;
 use minicard_draw::image::Image;
-use minicard_draw::text::TextEngine;
+use minicard_draw::layout::TextSpec;
+use minicard_draw::text::{draw_text, Mode, TextEngine};
 use minicard_shell::gfx::Gfx;
-use minicard_ui::{Hit, HitTable};
+use minicard_ui::{Hit, HitTable, Rect};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
 use crate::desk::{
-    d, fill, mix, r, slider_thumb_top, stroke, switch, text, text_aligned, SLIDER_TRACK_H,
+    d, fill, mix, slider_thumb_top, stroke, switch, text, text_aligned, text_aligned_ellipsis,
+    SLIDER_TRACK_H, SWITCH_H, SWITCH_W, THUMB_MAX_R,
 };
 use crate::icons::{self, Icon};
 use crate::imgcache;
-use crate::layout::Layout;
+use crate::layout::{Layout, PageHeader};
+use crate::rows::{self, Separator};
 use crate::scroll::ScrollSpec;
 use crate::state::MainState;
-use crate::theme;
+use crate::theme::{self, TextRole};
 
 pub const ID_DOCK_ADD: u32 = 300;
 pub const ID_ENABLE: u32 = 301;
@@ -30,160 +33,325 @@ pub const ID_HIDE_ICONS: u32 = 305;
 pub const ID_NOTIFY: u32 = 306;
 pub const ID_SIZE: u32 = 307;
 pub const ID_MAG: u32 = 308;
-/// 系统状态区三开关（E 段，与 `config::Dock::sys_*` 一一对应）。
 pub const ID_SYS_AUDIO: u32 = 309;
 pub const ID_SYS_NETWORK: u32 = 310;
 pub const ID_SYS_BATTERY: u32 = 311;
-/// 固定页头：标题 30..62、副标题 64..84；正文视口从副标题下方 92 开始。
-pub const HEADER_TITLE_Y: f32 = 30.0;
-pub const HEADER_SUBTITLE_Y: f32 = 64.0;
-pub const VIEWPORT_TOP: f32 = 92.0;
-/// 预览外框 98..312（舞台 98..240 为透明洞），标题/旁注/控制卡按紧凑节奏排。
-pub const PREVIEW_TOP: f32 = 98.0;
-pub const PREVIEW_H: f32 = 214.0;
-pub const STAGE_H: f32 = 142.0;
-pub const STAGE_BOTTOM: f32 = PREVIEW_TOP + STAGE_H;
-pub const PREVIEW_TITLE_Y: f32 = 248.0;
-pub const PREVIEW_INFO_Y: f32 = 250.0;
-pub const PREVIEW_NOTE_Y: f32 = 276.0;
-pub const CARDS_TOP: f32 = 324.0;
-/// 紧凑行：首行=卡顶+8、节拍54；最后一行电量 710，说明底 752。
-pub const COMPACT_ROW_PITCH: f32 = 54.0;
-pub const ROW_HINT_DY: f32 = 22.0;
-pub const ROW_BLOCK_H: f32 = 42.0;
-pub const ROW_SEP_DY: f32 = 47.0;
-/// 左卡 8 行（含静态自动避让说明）的末块底 + 16 = 768。右卡最后一行说明底 752
-/// 也在 768 内，因此这是两边真实行模型推导出的唯一内容底。
-pub const CONTENT_BOTTOM: f32 = CARDS_TOP + 8.0 + 7.0 * COMPACT_ROW_PITCH + ROW_BLOCK_H + 16.0;
-pub const CARD_H: f32 = CONTENT_BOTTOM - CARDS_TOP;
-pub const SLIDER_ROW1_Y: f32 = CARDS_TOP + 16.0;
-pub const SLIDER_ROW_PITCH: f32 = 92.0;
-pub const SLIDER_TRACK_DY: f32 = 30.0;
-pub const SLIDER_HIT_H: f32 = 32.0;
-pub const PREVIEW_HINT: &str = "示意图标，实际数据以桌面 Dock 为准";
-
 pub const ID_ICON0: u32 = 340;
-/// 主界面 Dock 页最多画/命中/可点击的图标数。绘制、命中、native 点击共用这一张表；
-/// 24 个图标占 `340..364`，与 `ID_DOCK_ADD(300..312)`、设置页 500+ 不重叠。
 pub const MAX_ICONS: u32 = 24;
 
-/// 一套滑杆的绘制轨道与命中/拖动区：轨道高 4，命中为轨道中心上下各 16、左右各外扩 8。
+pub const HEADER_TITLE_Y: f32 = Layout::HEADER_TITLE_Y;
+pub const HEADER_SUBTITLE_Y: f32 = Layout::HEADER_SUBTITLE_Y;
+pub const VIEWPORT_TOP: f32 = Layout::HEADER_BODY_TOP;
+pub const PREVIEW_TOP: f32 = Layout::HEADER_BODY_TOP;
+pub const STAGE_H: f32 = 142.0;
+pub const STAGE_BOTTOM: f32 = PREVIEW_TOP + STAGE_H;
+pub const INFO_TOP: f32 = STAGE_BOTTOM + theme::GAP_L;
+pub const INFO_PAD_Y: f32 = theme::GAP_M;
+pub const INFO_TITLE_H: f32 = theme::LH_SECTION;
+pub const INFO_H: f32 = INFO_PAD_Y + INFO_TITLE_H + theme::GAP_S + theme::LH_HINT + INFO_PAD_Y;
+pub const INFO_BOTTOM: f32 = INFO_TOP + INFO_H;
+pub const CARDS_TOP: f32 = INFO_BOTTOM + theme::GAP_L;
+pub const ADD_BTN_W: f32 = 108.0;
+pub const LEFT_ROWS: usize = 8;
+pub const TWO_LINE_ROWS_H: f32 =
+    rows::PANEL_PAD_Y + rows::TWO_LINE_H + (LEFT_ROWS as f32 - 1.0) * rows::TWO_LINE_PITCH + rows::PANEL_PAD_Y;
+pub const CARD_H: f32 = TWO_LINE_ROWS_H;
+pub const CARDS_BOTTOM: f32 = CARDS_TOP + CARD_H;
+/// 滚动内容底：最后卡片外框之下再留一个 GAP_L 呼吸带；窗口足够高时 max=0。
+pub const CONTENT_BOTTOM: f32 = CARDS_BOTTOM + theme::GAP_L;
+pub const PREVIEW_HINT: &str = "示意图标，实际数据以桌面 Dock 为准";
+/// Dock 右卡说明段落：7 行连续行盒（同一段文字，行间不再加额外段距）。
+pub const SYS_LINES: [&str; 7] = [
+    "左卡后三项开关决定 Dock 右端常驻的状态格。",
+    "音频格显示当前音量档位，点开可调音量与输出设备。",
+    "网络格显示 Wi-Fi、有线或未连接，点开查看当前网络。",
+    "电量格只在带电池的设备上出现，显示剩余百分比。",
+    "没有对应硬件时，该状态格自动隐藏，不占 Dock 位置。",
+    "点按状态格会打开对应面板，可在其中直接完成操作。",
+    "上方图标与数值只是示意，实际内容以桌面 Dock 为准。",
+];
+pub const SIZE_ICONS_RESERVED: f32 = 56.0;
+
+/// 滑杆轨道与命中/拖动区（右卡两组滑杆共用；命中区从文字堆栈底之后开始，不盖住说明）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SliderSpec {
-    pub track: minicard_ui::Rect,
-    pub hit: minicard_ui::Rect,
+    pub track: Rect,
+    pub hit: Rect,
 }
 
 impl SliderSpec {
-    pub fn from_track(track: minicard_ui::Rect) -> Self {
-        let hit = minicard_ui::Rect::new(
-            track.x - 8.0,
-            track.y + track.h * 0.5 - SLIDER_HIT_H * 0.5,
-            track.w + 16.0,
-            SLIDER_HIT_H,
-        );
+    pub fn new(track: Rect, hit: Rect) -> Self {
         Self { track, hit }
     }
 
-    /// 指针 x → 0..1（出界按端点夹取）；命中宽度与轨道同源。
     pub fn fraction(&self, x: f32) -> f32 {
         ((x - self.track.x) / self.track.w.max(1.0)).clamp(0.0, 1.0)
     }
 }
 
+/// 左卡真实行模型：返回绘制、命中、滚动测试共用的标签/说明/分隔线/开关矩形。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DockRow {
     pub id: Option<u32>,
-    pub y: f32,
     pub title: &'static str,
     pub hint: &'static str,
+    pub label: Rect,
+    pub hint_box: Rect,
+    pub center_y: f32,
+    pub separator: Option<Separator>,
+    pub switch: Option<Rect>,
 }
 
-/// 左卡真实行模型（绘制、命中、末行可达测试共用，不再另写一套 y）。
-pub fn left_rows() -> [DockRow; 8] {
-    let y = |i: usize| CARDS_TOP + 8.0 + i as f32 * COMPACT_ROW_PITCH;
-    [
-        DockRow { id: Some(ID_ENABLE), y: y(0), title: "启用 Dock", hint: "在桌面底部显示玻璃启动栏" },
-        DockRow { id: Some(ID_PIN), y: y(1), title: "固定位置", hint: "固定后拖动不会移动 Dock" },
-        DockRow { id: None, y: y(2), title: "自动避让", hint: "普通窗口最大化时自动下潜，鼠标碰到屏幕底部再出现。" },
-        DockRow { id: Some(ID_HIDE_ICONS), y: y(3), title: "隐藏系统桌面图标", hint: "让 Dock 代替桌面那堆快捷方式" },
-        DockRow { id: Some(ID_NOTIFY), y: y(4), title: "通知融合", hint: "右端常驻铃铛；新通知在 Dock 上方提示，点铃铛查看" },
-        DockRow { id: Some(ID_SYS_AUDIO), y: y(5), title: "音频状态", hint: "右端显示音量格；点按打开声音面板调音量与设备" },
-        DockRow { id: Some(ID_SYS_NETWORK), y: y(6), title: "网络状态", hint: "右端显示 Wi-Fi / 有线 / 未连接" },
-        DockRow { id: Some(ID_SYS_BATTERY), y: y(7), title: "电量状态", hint: "只在笔记本上出现；台式机自动隐藏" },
-    ]
+pub fn left_card_rect(l: &Layout) -> Rect {
+    Rect::new(l.dock_left_x(), CARDS_TOP, l.dock_left_w(), CARD_H)
 }
 
-/// 右卡尺寸预览的图标几何说明（行模型测试用）。
-pub const SIZE_ICON_Y: f32 = 554.0;
-pub const SIZE_LABEL_Y: f32 = 526.0;
-pub const SYS_LABEL_Y: f32 = 626.0;
-pub const SYS_LINES: [&str; 5] = [
-    "左边的三项开关决定 Dock 右端常驻哪些格子：",
-    "音频看音量档位，网络看 Wi-Fi / 有线 / 未连接，",
-    "电量看剩余百分比（无电池的机器不出现）。",
-    "点音频、网络、电量格可打开对应页面并操作。",
-    "上面的预览只是示意图，不显示真实数值。",
-];
-pub const SYS_FIRST_LINE_Y: f32 = 652.0;
-pub const SYS_LINE_PITCH: f32 = 20.0;
+pub fn left_rows(l: &Layout) -> [DockRow; LEFT_ROWS] {
+    let left = left_card_rect(l);
+    let text_x = left.x + theme::GAP_L;
+    let inner_right = left.right() - theme::GAP_L;
+    let switch_x = inner_right - SWITCH_W;
+    let text_w = (switch_x - theme::GAP_L - text_x).max(120.0);
+    let first_top = left.y + rows::PANEL_PAD_Y;
+    let copies = [
+        (Some(ID_ENABLE), "启用 Dock", "在桌面底部显示玻璃启动栏"),
+        (Some(ID_PIN), "固定位置", "固定后拖动不会移动 Dock"),
+        (None, "自动避让", "最大化时自动下潜，触底再出现"),
+        (Some(ID_HIDE_ICONS), "隐藏系统桌面图标", "让 Dock 代替桌面那堆快捷方式"),
+        (Some(ID_NOTIFY), "通知融合", "右端常驻铃铛，新通知在 Dock 上方提示"),
+        (Some(ID_SYS_AUDIO), "音频状态", "右端显示音量格，点按打开声音面板"),
+        (Some(ID_SYS_NETWORK), "网络状态", "右端显示 Wi-Fi、有线或未连接"),
+        (Some(ID_SYS_BATTERY), "电量状态", "只在笔记本上出现；台式机自动隐藏"),
+    ];
+    std::array::from_fn(|i| {
+        let (id, title, hint) = copies[i];
+        let top = first_top + i as f32 * rows::TWO_LINE_PITCH;
+        let label = Rect::new(text_x, top, text_w, theme::LH_LABEL);
+        let hint_box = Rect::new(text_x, top + theme::LH_LABEL + theme::GAP_XS, text_w, theme::LH_HINT);
+        let center_y = top + rows::TWO_LINE_H * 0.5;
+        let separator = if i + 1 < LEFT_ROWS {
+            Some(rows::separator(text_x, hint_box.bottom(), left.w - theme::GAP_L * 2.0))
+        } else {
+            None
+        };
+        let switch = id.map(|_| rows::centered(center_y, SWITCH_W, SWITCH_H, switch_x));
+        DockRow { id, title, hint, label, hint_box, center_y, separator, switch }
+    })
+}
+
+/// 右滑杆卡全部几何（与左卡同顶同底，所有内容均由 token 推到 836）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockRightGeometry {
+    pub inner_x: f32,
+    pub inner_right: f32,
+    pub inner_w: f32,
+    pub size_title: Rect,
+    pub size_value: Rect,
+    pub size_hint: Rect,
+    pub size_slider: SliderSpec,
+    pub mag_title: Rect,
+    pub mag_value: Rect,
+    pub mag_hint: Rect,
+    pub mag_slider: SliderSpec,
+    pub preview_title: Rect,
+    pub preview_icons_top: f32,
+    pub preview_icons_reserved: f32,
+    pub sys_title: Rect,
+    pub sys_lines: [Rect; 7],
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DockControls {
-    pub left: minicard_ui::Rect,
-    pub right: minicard_ui::Rect,
+    pub left: Rect,
+    pub right: Rect,
     pub switch_x: f32,
     pub size_slider: SliderSpec,
     pub mag_slider: SliderSpec,
-    pub header: minicard_ui::Rect,
-    pub add_button: minicard_ui::Rect,
+    pub header: Rect,
+    pub add_button: Rect,
 }
 
-pub fn controls(l: &Layout) -> DockControls {
-    let left = minicard_ui::Rect::new(l.dock_left_x(), CARDS_TOP, l.panel_x() + 424.0 - l.dock_left_x(), CARD_H);
-    let rx = l.dock_right_x();
-    let rw = l.dock_right_w();
-    let right = minicard_ui::Rect::new(rx, CARDS_TOP, rw, CARD_H);
-    let track_w = (rw - 32.0).max(40.0);
-    let track_x = rx + 16.0;
-    let row1_track_y = SLIDER_ROW1_Y + SLIDER_TRACK_DY;
-    let row2_track_y = SLIDER_ROW1_Y + SLIDER_ROW_PITCH + SLIDER_TRACK_DY;
-    let add_x = l.dock_add_btn_x();
-    DockControls {
+/// 完整 Dock 页几何：绘制/命中/滚动上限/测试共用。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockGeometry {
+    pub header: PageHeader,
+    pub controls: DockControls,
+    pub stage: Rect,
+    pub info_panel: Rect,
+    pub info_title: Rect,
+    pub info_meta: Rect,
+    pub info_hint: Rect,
+    pub left_rows: [DockRow; LEFT_ROWS],
+    pub right: DockRightGeometry,
+}
+
+pub fn geometry(l: &Layout) -> DockGeometry {
+    let header = l.header();
+    let left = left_card_rect(l);
+    let right = Rect::new(l.dock_right_x(), CARDS_TOP, l.dock_right_w(), CARD_H);
+    let inner_x = right.x + theme::GAP_L;
+    let inner_right = right.right() - theme::GAP_L;
+    let inner_w = (right.w - theme::GAP_L * 2.0).max(0.0);
+    let content_top = right.y + rows::PANEL_PAD_Y;
+    let meta_for_title = |title_y: f32| {
+        Rect::new(
+            inner_right - 60.0,
+            title_y + (theme::LH_SECTION - theme::LH_META) * 0.5,
+            60.0,
+            theme::LH_META,
+        )
+    };
+
+    // 图标大小组：SectionTitle 24 → 说明 GAP_S 20 → 轨道 GAP_M；说明右缘之上对齐。
+    let size_title = rows::line(TextRole::SectionTitle, inner_x, content_top, inner_w);
+    let size_value = meta_for_title(size_title.y);
+    let size_hint = rows::line(TextRole::Hint, inner_x, size_title.bottom() + theme::GAP_S, inner_w);
+    let size_track_x = inner_x + THUMB_MAX_R;
+    let size_track_w = (inner_w - THUMB_MAX_R * 2.0).max(20.0);
+    let size_track = Rect::new(
+        size_track_x,
+        size_hint.bottom() + theme::GAP_M,
+        size_track_w,
+        SLIDER_TRACK_H,
+    );
+    let size_hit = Rect::new(
+        inner_x,
+        size_track.y + SLIDER_TRACK_H * 0.5 - 14.0,
+        inner_w,
+        28.0,
+    );
+    let size_slider = SliderSpec::new(size_track, size_hit);
+
+    // 放大强度组：与上一组之间 GAP_XL=24（卡片内两个独立大控件组）。
+    let mag_title = rows::line(
+        TextRole::SectionTitle,
+        inner_x,
+        size_track.bottom() + theme::GAP_XL,
+        inner_w,
+    );
+    let mag_value = meta_for_title(mag_title.y);
+    let mag_hint = rows::line(TextRole::Hint, inner_x, mag_title.bottom() + theme::GAP_S, inner_w);
+    let mag_track = Rect::new(
+        size_track_x,
+        mag_hint.bottom() + theme::GAP_M,
+        size_track_w,
+        SLIDER_TRACK_H,
+    );
+    let mag_hit = Rect::new(
+        inner_x,
+        mag_track.y + SLIDER_TRACK_H * 0.5 - 14.0,
+        inner_w,
+        28.0,
+    );
+    let mag_slider = SliderSpec::new(mag_track, mag_hit);
+
+    // 尺寸预览组：轨道底 + GAP_XL → 组标题；标题底 + GAP_M → 图标顶；预留最大 56px 图标。
+    let preview_title = rows::line(
+        TextRole::SectionTitle,
+        inner_x,
+        mag_track.bottom() + theme::GAP_XL,
+        inner_w,
+    );
+    let preview_icons_top = preview_title.bottom() + theme::GAP_M;
+    let preview_icons_reserved = SIZE_ICONS_RESERVED;
+
+    // 系统状态格组：预留图标区底 + GAP_L → 标题；标题底 + GAP_S → 7 行连续说明。
+    let sys_title = rows::line(
+        TextRole::SectionTitle,
+        inner_x,
+        preview_icons_top + preview_icons_reserved + theme::GAP_L,
+        inner_w,
+    );
+    let sys_lines = std::array::from_fn(|i| {
+        rows::line(
+            TextRole::Hint,
+            inner_x,
+            sys_title.bottom() + theme::GAP_S + i as f32 * theme::LH_HINT,
+            inner_w,
+        )
+    });
+    let right_geo = DockRightGeometry {
+        inner_x,
+        inner_right,
+        inner_w,
+        size_title,
+        size_value,
+        size_hint,
+        size_slider,
+        mag_title,
+        mag_value,
+        mag_hint,
+        mag_slider,
+        preview_title,
+        preview_icons_top,
+        preview_icons_reserved,
+        sys_title,
+        sys_lines,
+    };
+
+    let controls = DockControls {
         left,
         right,
-        switch_x: left.x + 378.0,
-        size_slider: SliderSpec::from_track(minicard_ui::Rect::new(track_x, row1_track_y, track_w, SLIDER_TRACK_H)),
-        mag_slider: SliderSpec::from_track(minicard_ui::Rect::new(track_x, row2_track_y, track_w, SLIDER_TRACK_H)),
-        header: minicard_ui::Rect::new(64.0, 30.0, (l.w - 64.0).max(0.0), VIEWPORT_TOP - 30.0),
-        add_button: minicard_ui::Rect::new(add_x, 38.9, 109.0, 34.0),
+        switch_x: inner_right - SWITCH_W,
+        size_slider,
+        mag_slider,
+        header: l.header_band(),
+        add_button: rows::button32(
+            l.right() - ADD_BTN_W,
+            header.title.y + theme::LH_PAGE_TITLE * 0.5,
+            ADD_BTN_W,
+        ),
+    };
+    let info_panel = Rect::new(l.panel_x(), INFO_TOP, l.panel_w(), INFO_H);
+    let info_title = rows::line(
+        TextRole::SectionTitle,
+        l.inner_x(),
+        info_panel.y + rows::PANEL_PAD_Y,
+        info_panel.w - theme::GAP_L * 2.0,
+    );
+    let info_meta = Rect::new(
+        info_panel.right() - theme::GAP_L - 360.0,
+        info_title.y + (theme::LH_SECTION - theme::LH_META) * 0.5,
+        360.0,
+        theme::LH_META,
+    );
+    let info_hint = rows::line(
+        TextRole::Hint,
+        l.inner_x(),
+        info_title.bottom() + theme::GAP_S,
+        info_panel.w - theme::GAP_L * 2.0,
+    );
+    DockGeometry {
+        header,
+        controls,
+        stage: Rect::new(l.panel_x(), PREVIEW_TOP, l.panel_w(), STAGE_H),
+        info_panel,
+        info_title,
+        info_meta,
+        info_hint,
+        left_rows: left_rows(l),
+        right: right_geo,
     }
 }
 
+pub fn controls(l: &Layout) -> DockControls {
+    geometry(l).controls
+}
+
 pub fn scroll_spec(l: &Layout) -> ScrollSpec {
-    ScrollSpec::new(
-        minicard_ui::Rect::new(
-            64.0,
-            VIEWPORT_TOP,
-            (l.w - 64.0).max(0.0),
-            (l.h - VIEWPORT_TOP).max(0.0),
-        ),
-        PREVIEW_TOP,
-        CONTENT_BOTTOM,
-    )
+    ScrollSpec::new(l.body_viewport(), PREVIEW_TOP, CONTENT_BOTTOM)
 }
 
 /// `mainui` 导出的唯一定位来源：视口、内容底/可滚上限、当前显示偏移、固定页头/按钮。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DockMetrics {
     pub spec: ScrollSpec,
-    pub header: minicard_ui::Rect,
-    pub add_button: minicard_ui::Rect,
+    pub header: Rect,
+    pub add_button: Rect,
     pub display_offset: f32,
     pub controls: DockControls,
 }
 
-/// 绘制/命中每帧调用一次：目标先由同一 `ScrollSpec` 夹取，再取页面滚动补间当前值。
 pub fn metrics(l: &Layout, target_scroll: f32) -> DockMetrics {
     let spec = scroll_spec(l);
     let target = spec.clamp(target_scroll);
@@ -207,15 +375,7 @@ pub fn normalize_dock_size(v: u32) -> u32 {
         .unwrap_or(&48)
 }
 
-type Rgb = (u8, u8, u8);
-const BG: Rgb = theme::BG;
-const PANEL: Rgb = (255, 255, 255);
-const LINE: Rgb = (227, 229, 233);
-const LINE_SOFT: Rgb = (239, 241, 244);
-const FG: Rgb = (28, 32, 39);
-const MUTED: Rgb = theme::MUTED;
-const MUTED2: Rgb = theme::MUTED2;
-
+/// 应用图标/占位首字母：图标内部独立绘制，字号行高不套主窗角色；间距由调用方 token 控制。
 pub(crate) fn app_icon(
     g: &Gfx,
     te: &TextEngine,
@@ -230,58 +390,39 @@ pub(crate) fn app_icon(
             return Ok(());
         }
     }
-    // 没有图标：首字母占位（不冒充品牌图标）。
-    // 字重跟主窗统一 400：这是「图标里的一个字」，不是文字层级；白字压深底，
-    // 400 在 20px 仍然清楚，不再为它保留粗体渲染路径。
     let initial = name
         .chars()
         .next()
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "?".into());
-    let bg = (72, 82, 96);
-    fill(g, x, y, size, size, size * 0.26, bg)?;
-    text(
+    fill(g, x, y, size, size, size * 0.26, (72, 82, 96))?;
+    let mut spec = TextSpec::new(initial, size * 0.42, size * 0.56);
+    spec.weight = 400;
+    spec.spacing_em = 0.0;
+    draw_text(
         g,
-        te,
-        &initial,
-        size * 0.42,
-        size * 0.56,
-        400,
+        &spec,
         x + size * 0.28,
         y + size * 0.20,
         size * 0.5,
         size * 0.56,
-        (255, 255, 255),
-    )?;
-    Ok(())
+        Mode::Clip,
+        theme::color(theme::PANEL),
+        te,
+    )
 }
 
-/// 预览舞台（页内坐标）：`(x, y, w, h)`。
-///
-/// `desk::paint_body` 进滚动图层**之前**要用它把这块挖成透明洞，让主窗 WUC 背板
-/// （当前桌面 + 同一档 blur）透上来；`paint_content` 自己不再挖洞 —— 在
-/// `push_clip_round` 图层里用 COPY 只会清图层，合成时又被页面底色盖回去。
+/// 预览舞台（正文内容坐标）：`(x, y, w, h)`。
 pub fn preview_stage(l: &Layout) -> (f32, f32, f32, f32) {
     (l.panel_x(), PREVIEW_TOP, l.panel_w(), STAGE_H)
 }
 
-/// 预览的页内布局：把桌面 Dock 的**窗内几何**整体缩放进 stage。
-///
-/// 口径（P0-1「数据/绘制/命中只有一套」）：
-/// - 数据 = `config` 的 `Dock`，只把「尺寸 / 放大强度 / 通知融合」换成控件当前状态
-///   （拖滑杆即时预览，松手保存后桌面 Dock 与这里逐像素一致）；
-/// - 几何/绘制 = `minicard_cards::dock` 的 `Tokens::dock` / `geo` / `paint_inner`；
-/// - 命中 = `dock::hit_rect` 的同一份窗内盒，经 `origin + scale×` 换到页内。
 pub struct DockPreview {
-    /// 覆盖了控件状态的 Dock（与保存后的桌面 Dock 同一份语义）
     pub dock: minicard_core::config::Dock,
     pub t: minicard_cards::dock::Tokens,
     pub geo: minicard_cards::dock::Geo,
-    /// 等比缩放：stage 比 Dock 窗窄时缩小，绝不放大（`min(1, stage_w / t.w)`）
     pub scale: f32,
-    /// 页内坐标 = origin + scale × 窗内坐标
     pub origin: (f32, f32),
-    /// 条在页内的矩形（挖洞/描边用）
     pub bar: D2D_RECT_F,
 }
 
@@ -294,10 +435,9 @@ impl DockPreview {
         self.origin.1 + y * self.scale
     }
 
-    /// 第 `i` 个图标的命中盒（页内坐标，与桌面 Dock 的 `hit_rect` 同源）。
-    pub fn icon_hit_rect(&self, i: usize) -> minicard_ui::Rect {
+    pub fn icon_hit_rect(&self, i: usize) -> Rect {
         let h = minicard_cards::dock::hit_rect(&self.t, &self.geo, i);
-        minicard_ui::Rect::new(
+        Rect::new(
             self.map_x(h.left),
             self.map_y(h.top),
             (h.right - h.left) * self.scale,
@@ -305,7 +445,6 @@ impl DockPreview {
         )
     }
 
-    /// 页内点 → Dock 下标（与桌面 Dock 同一个 `dock::hit`）。
     pub fn index_at(&self, x: f32, y: f32) -> Option<usize> {
         if self.scale <= 0.0 {
             return None;
@@ -319,10 +458,6 @@ impl DockPreview {
     }
 }
 
-/// 由 config 的 Dock + 控件状态算出预览布局（纯函数，单测直接跑）。
-///
-/// 垂直位置：条落在 stage 里原「条区域」（距 stage 顶 49.2、高 64）的中线上，
-/// 这样尺寸从 32 档到 56 档变化时上下对称，不会一边贴边。
 pub fn preview_layout(
     cfg: &minicard_core::config::Dock,
     size: u32,
@@ -340,21 +475,15 @@ pub fn preview_layout(
     dock.sys_audio = sys_audio;
     dock.sys_network = sys_network;
     dock.sys_battery = sys_battery;
-    // 绘制/命中/图标数组全部只认前 MAX_ICONS 项，底层不会再多画可见却点不到的图标。
     dock.items.truncate(MAX_ICONS as usize);
-    // 预览电量格按「有电池」占位（示意图，不读真实 has_battery）：Tokens::dock 内部如此解析
     let t = minicard_cards::dock::Tokens::dock(&dock);
-    // 预览是**静止态**：与桌面 Dock 静置（指针不在）那一帧同口径，不做放大
     let geo = t.geo(&dock, None, 0.0);
     let scale = (stage.2 / t.w).min(1.0);
     let bar_w = (geo.bar.right - geo.bar.left) * scale;
     let bar_h = t.bar_h * scale;
     let bar_left = stage.0 + (stage.2 - bar_w) / 2.0;
     let bar_top = stage.1 + 81.2 - bar_h / 2.0;
-    let origin = (
-        bar_left - geo.bar.left * scale,
-        bar_top - geo.bar.top * scale,
-    );
+    let origin = (bar_left - geo.bar.left * scale, bar_top - geo.bar.top * scale);
     DockPreview {
         dock,
         t,
@@ -370,7 +499,7 @@ pub fn preview_layout(
     }
 }
 
-/// 固定页头：标题、副标题和「添加应用」入口都在正文滚动层之外，任何滚动位置都不动。
+/// 固定页头：标题/副标题与「添加应用」入口都在正文滚动层之外，任何滚动位置都不动。
 pub fn paint_header(
     g: &Gfx,
     te: &TextEngine,
@@ -378,19 +507,23 @@ pub fn paint_header(
     l: &Layout,
     hits: &mut HitTable,
 ) -> Result<()> {
+    let geo = geometry(l);
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
-    let c = controls(l);
-    // 页头不透底：滚动正文在自己的视口里被裁切，页头底色再明确隔开一条。
-    fill(g, c.header.x, c.header.y, c.header.w, c.header.h, 0.0, BG)?;
+    let band = l.header_band();
+    fill(g, band.x, band.y, band.w, band.h, 0.0, theme::BG)?;
+    let h = geo.header;
+    text(g, te, "Dock", TextRole::PageTitle, h.title.x, h.title.y, h.title.w, theme::FG)?;
     text(
-        g, te, "Dock", theme::FS_PAGE_TITLE, theme::LH_PAGE_TITLE, 400,
-        l.x, HEADER_TITLE_Y, 300.0, theme::LH_PAGE_TITLE, FG,
+        g,
+        te,
+        "桌面底部的一条玻璃启动栏",
+        TextRole::Hint,
+        h.subtitle.x,
+        h.subtitle.y,
+        h.subtitle.w,
+        theme::MUTED2,
     )?;
-    text(
-        g, te, "桌面底部的一条玻璃启动栏", theme::FS_HINT, theme::LH_HINT, 400,
-        l.x, HEADER_SUBTITLE_Y, 500.0, theme::LH_HINT, MUTED,
-    )?;
-    let b = c.add_button;
+    let b = geo.controls.add_button;
     let add_h = crate::anim::hover(ID_DOCK_ADD, st.hover == Some(ID_DOCK_ADD));
     let add_bg = mix(theme::primary_bg(accent), (255, 255, 255), 0.10 * add_h);
     let add_bg = if st.pressed == Some(ID_DOCK_ADD) {
@@ -398,19 +531,26 @@ pub fn paint_header(
     } else {
         add_bg
     };
-    fill(g, b.x, b.y, b.w, b.h, 8.0, add_bg)?;
-    icons::draw(g, Icon::Plus, b.x + 12.0, b.y + 10.0, 14.0, (255, 255, 255), 1.6)?;
+    fill(g, b.x, b.y, b.w, b.h, theme::R_BTN, add_bg)?;
+    // 图标 14 + GAP_S 8 + 文字 56 = 78；余 30 两侧各 15（>= GAP_M）。
+    let group_x = b.x + (b.w - 78.0) * 0.5;
+    icons::draw(g, Icon::Plus, group_x, b.y + (b.h - 14.0) * 0.5, 14.0, theme::PANEL, 1.6)?;
     text(
-        g, te, "添加应用", theme::FS_BUTTON, theme::LH_BUTTON, 400,
-        b.x + 32.0, b.y + (b.h - theme::LH_BUTTON) * 0.5, 72.0, theme::LH_BUTTON,
-        (255, 255, 255),
+        g,
+        te,
+        "添加应用",
+        TextRole::Button,
+        group_x + 14.0 + theme::GAP_S,
+        b.y + (b.h - TextRole::Button.line_h()) * 0.5,
+        56.0,
+        theme::PANEL,
     )?;
     hits.push(Hit { id: ID_DOCK_ADD, rect: b, clip: None, z: 200 });
     Ok(())
 }
 
-/// 只画 Dock 页正文；调用方（desk.rs）在页头下方的独立视口内裁剪并施加唯一显示偏移，
-/// 固定页头用 [`paint_header`] 另画。命中与绘制共用同一坐标和偏移。
+/// 只画 Dock 页正文；调用方（desk.rs）在页头下方的独立视口内裁剪并施加唯一显示偏移。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn paint_content(
     g: &Gfx,
     te: &TextEngine,
@@ -420,17 +560,12 @@ pub fn paint_content(
     hits: &mut HitTable,
     outer_dy: f32,
 ) -> Result<()> {
-    let accent = (st.accent[0], st.accent[1], st.accent[2]);
-    let c = controls(l);
-    let px = l.panel_x();
-    let dw = l.panel_w();
+    let geo = geometry(l);
+    let accent_rgb = (st.accent[0], st.accent[1], st.accent[2]);
+    let c = geo.controls;
+    let stage = geo.stage;
 
-    // ── 预览外框 98..312：舞台 98..240 是透明洞，底部 meta 区铺白；标题/旁注均在面板内 ──
-    g.push_clip_round(d(px, PREVIEW_TOP, dw, PREVIEW_H), theme::R_PANEL)?;
-    fill(g, px, STAGE_BOTTOM, dw, PREVIEW_H - STAGE_H, 0.0, PANEL)?;
-    g.pop_clip_round();
-
-    let stage = preview_stage(l);
+    // 预览舞台是独立媒体块：透明洞中叠轻纱；Dock 条本身留出圆角洞。
     let lay = preview_layout(
         &data.dock,
         st.dock_size,
@@ -439,30 +574,27 @@ pub fn paint_content(
         st.dock_sys_audio,
         st.dock_sys_network,
         st.dock_sys_battery,
-        stage,
+        (stage.x, stage.y, stage.w, stage.h),
     );
     g.push_clip_round_hole(
-        d(stage.0, stage.1, stage.2, stage.3),
-        12.0,
+        d(stage.x, stage.y, stage.w, stage.h),
+        theme::R_PANEL,
         lay.bar,
         (lay.t.radius * lay.scale).max(0.0),
     )?;
-    theme::fill_a(g, d(stage.0, stage.1, stage.2, stage.3), 12.0, (245, 248, 252), 0.24)?;
+    theme::fill_a(g, d(stage.x, stage.y, stage.w, stage.h), theme::R_PANEL, (245, 248, 252), 0.24)?;
     g.pop_clip_round();
-    stroke(g, px, PREVIEW_TOP, dw, PREVIEW_H, theme::R_PANEL, LINE, 1.0)?;
-    stroke(g, stage.0, stage.1, stage.2, stage.3, 12.0, LINE, 1.0)?;
+    stroke(g, stage.x, stage.y, stage.w, stage.h, theme::R_PANEL, theme::LINE, 1.0)?;
 
     let pal = Palette::new(st.glass_thickness as f32, false)
         .with_dark_text(!st.text_light)
-        .with_accent([accent.0, accent.1, accent.2])
+        .with_accent([accent_rgb.0, accent_rgb.1, accent_rgb.2])
         .with_glass_dark(st.theme_dark);
     let bitmaps: Vec<Option<ID2D1Bitmap1>> = data
         .dock_icons
         .iter()
         .take(MAX_ICONS as usize)
-        .map(|o| {
-            o.as_ref().and_then(|img| minicard_draw::image::bitmap(g, img).ok())
-        })
+        .map(|o| o.as_ref().and_then(|img| minicard_draw::image::bitmap(g, img).ok()))
         .collect();
     let refs: Vec<Option<&ID2D1Bitmap1>> = bitmaps.iter().map(|o| o.as_ref()).collect();
     let shown = lay.geo.cx.len().min(MAX_ICONS as usize);
@@ -479,15 +611,9 @@ pub fn paint_content(
         bell_active: false,
         ticker: None,
     };
-    g.push_clip_round(d(stage.0, stage.1, stage.2, stage.3), 12.0)?;
-    // `set_anim_transform` 是覆盖而非嵌套：预览的窗内→页内缩放必须把父级正文显示偏移
-    // 合进平移，否则预览会停在旧位置；画完还要恢复父级偏移给后续文字/控制卡用。
-    g.set_anim_transform(
-        (0.0, 0.0),
-        lay.scale,
-        0.0,
-        (lay.origin.0, lay.origin.1 + outer_dy),
-    );
+    g.push_clip_round(d(stage.x, stage.y, stage.w, stage.h), theme::R_PANEL)?;
+    // 预览内部叠缩放/平移；必须把正文显示偏移一起合入再恢复，否则预览停在旧位置。
+    g.set_anim_transform((0.0, 0.0), lay.scale, 0.0, (lay.origin.0, lay.origin.1 + outer_dy));
     let ph_net = minicard_core::sysstatus::NetState::Wifi { ssid: None };
     let ph_power = minicard_core::sysstatus::PowerState {
         has_battery: Some(true),
@@ -515,8 +641,6 @@ pub fn paint_content(
     g.pop_clip_round();
     drawn?;
     g.set_anim_transform((0.0, 0.0), 1.0, 0.0, (0.0, outer_dy));
-
-    // 预览的绘制与命中都只认前 MAX_ICONS 项。
     for i in 0..shown {
         hits.push(Hit {
             id: ID_ICON0 + i as u32,
@@ -525,38 +649,40 @@ pub fn paint_content(
             z: 40 + i as u32,
         });
     }
-    text(
-        g, te, "预览", theme::FS_SECTION, theme::LH_SECTION, 400,
-        px + 16.0, PREVIEW_TITLE_Y, 80.0, theme::LH_SECTION, FG,
-    )?;
+
+    // ── 预览信息面板 ────────────────────────────────────────────────────────
+    let p = geo.info_panel;
+    fill(g, p.x, p.y, p.w, p.h, theme::R_PANEL, theme::PANEL)?;
+    stroke(g, p.x, p.y, p.w, p.h, theme::R_PANEL, theme::LINE, 1.0)?;
+    text(g, te, "预览", TextRole::SectionTitle, geo.info_title.x, geo.info_title.y, geo.info_title.w, theme::FG)?;
     let info = format!(
         "玻璃条 {} + 放大余量 28 · {} 个应用",
         lay.t.bar_h.round() as i32,
         shown
     );
-    text_aligned(
-        g, te, &info, theme::FS_HINT, theme::LH_HINT, 400, 1,
-        px + dw - 16.0 - 360.0, PREVIEW_INFO_Y, 360.0, theme::LH_HINT, MUTED2,
+    text_aligned_ellipsis(
+        g,
+        te,
+        &info,
+        TextRole::Meta,
+        1,
+        geo.info_meta.x,
+        geo.info_meta.y,
+        geo.info_meta.w,
+        theme::MUTED,
     )?;
-    text(
-        g, te, PREVIEW_HINT, theme::FS_HINT, theme::LH_HINT, 400,
-        px + 16.0, PREVIEW_NOTE_Y, 360.0, theme::LH_HINT, MUTED2,
-    )?;
+    text(g, te, PREVIEW_HINT, TextRole::Hint, geo.info_hint.x, geo.info_hint.y, geo.info_hint.w, theme::MUTED2)?;
 
-    // ── 左控制卡：8 行统一紧凑行模型（静态「自动避让」无开关） ──
-    fill(g, c.left.x, c.left.y, c.left.w, c.left.h, theme::R_PANEL, PANEL)?;
-    stroke(g, c.left.x, c.left.y, c.left.w, c.left.h, theme::R_PANEL, LINE, 1.0)?;
-    let tx = c.left.x + 16.0;
-    for (i, row_def) in left_rows().iter().enumerate() {
-        text(
-            g, te, row_def.title, theme::FS_LABEL, theme::LH_LABEL, 400,
-            tx, row_def.y, 340.0, theme::LH_LABEL, FG,
-        )?;
-        text(
-            g, te, row_def.hint, theme::FS_HINT, theme::LH_HINT, 400,
-            tx, row_def.y + ROW_HINT_DY, 360.0, theme::LH_HINT, MUTED2,
-        )?;
-        if let Some(id) = row_def.id {
+    // ── 左卡：8 条两行项，线均在 16px 带里居中 ───────────────────────────────
+    fill(g, c.left.x, c.left.y, c.left.w, c.left.h, theme::R_PANEL, theme::PANEL)?;
+    stroke(g, c.left.x, c.left.y, c.left.w, c.left.h, theme::R_PANEL, theme::LINE, 1.0)?;
+    for row in &geo.left_rows {
+        if let Some(sep) = row.separator {
+            fill(g, sep.rule.x, sep.rule.y, sep.rule.w, sep.rule.h, 0.0, theme::LINE_SOFT)?;
+        }
+        text(g, te, row.title, TextRole::Label, row.label.x, row.label.y, row.label.w, theme::FG)?;
+        text(g, te, row.hint, TextRole::Hint, row.hint_box.x, row.hint_box.y, row.hint_box.w, theme::MUTED2)?;
+        if let (Some(id), Some(sw)) = (row.id, row.switch) {
             let on = match id {
                 ID_ENABLE => st.dock_enabled,
                 ID_PIN => st.dock_pin,
@@ -567,118 +693,108 @@ pub fn paint_content(
                 ID_SYS_BATTERY => st.dock_sys_battery,
                 _ => false,
             };
-            let sw = r(c.switch_x, row_def.y + 9.5, 38.0, 23.0);
-            switch(g, st, id, sw.x, sw.y, on, accent)?;
+            switch(g, st, id, sw.x, sw.y, on, accent_rgb)?;
             hits.push(Hit { id, rect: sw, clip: None, z: 100 });
         }
-        if i + 1 < left_rows().len() {
-            fill(g, tx, row_def.y + ROW_SEP_DY, c.left.w - 32.0, 1.0, 0.0, LINE_SOFT)?;
-        }
     }
 
-    // ── 右滑杆卡：与外框同高，值右对齐到 inner_right；轨道/命中同一 SliderSpec ──
-    let rx = c.right.x;
-    let rw = c.right.w;
-    let inner_right = rx + rw - 16.0;
-    fill(g, rx, c.right.y, rw, c.right.h, theme::R_PANEL, PANEL)?;
-    stroke(g, rx, c.right.y, rw, c.right.h, theme::R_PANEL, LINE, 1.0)?;
-    let row1 = SLIDER_ROW1_Y;
-    let row2 = row1 + SLIDER_ROW_PITCH;
-    text(
-        g, te, "图标大小", theme::FS_LABEL, theme::LH_LABEL, 400,
-        c.size_slider.track.x, row1, 200.0, theme::LH_LABEL, FG,
-    )?;
-    text_aligned(
-        g, te, &st.dock_size.to_string(), theme::FS_META, theme::LH_META, 400, 1,
-        inner_right - 80.0, row1 + 0.5, 80.0, theme::LH_META, FG,
-    )?;
-    let size_track = c.size_slider.track;
-    let size_frac = st.dock_size.saturating_sub(32) as f32 / 24.0;
-    fill(g, size_track.x, size_track.y, size_track.w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
-    fill(g, size_track.x, size_track.y, size_track.w * size_frac.clamp(0.0, 1.0), SLIDER_TRACK_H, 2.0, accent)?;
+    // ── 右卡：两组滑杆 + 尺寸预览 + 系统状态说明 ──────────────────────────────
+    let rr = geo.right;
+    fill(g, c.right.x, c.right.y, c.right.w, c.right.h, theme::R_PANEL, theme::PANEL)?;
+    stroke(g, c.right.x, c.right.y, c.right.w, c.right.h, theme::R_PANEL, theme::LINE, 1.0)?;
+    text(g, te, "图标大小", TextRole::SectionTitle, rr.size_title.x, rr.size_title.y, rr.size_title.w, theme::FG)?;
+    text_aligned(g, te, &st.dock_size.to_string(), TextRole::Meta, 1, rr.size_value.x, rr.size_value.y, rr.size_value.w, theme::MUTED)?;
+    text(g, te, "可选 32、40、48、56 四档", TextRole::Hint, rr.size_hint.x, rr.size_hint.y, rr.size_hint.w, theme::MUTED2)?;
+
+    let track = rr.size_slider.track;
+    let size_frac = ((st.dock_size.saturating_sub(32)) as f32 / 24.0).clamp(0.0, 1.0);
+    fill(g, track.x, track.y, track.w, track.h, 2.0, theme::TRACK)?;
+    if size_frac > 0.0 {
+        fill(g, track.x, track.y, (track.w * size_frac).max(4.0), track.h, 2.0, accent_rgb)?;
+    }
     let size_hot = st.hover == Some(ID_SIZE) || st.pressed == Some(ID_SIZE);
     for (i, v) in [32u32, 40, 48, 56].iter().enumerate() {
-        let fx = size_track.x + size_track.w * i as f32 / 3.0;
+        let fx = track.x + track.w * i as f32 / 3.0;
         let selected = *v == st.dock_size;
         let dia = if selected && size_hot { 10.0 } else { 8.0 };
-        let fy = slider_thumb_top(size_track.y, dia);
-        fill(g, fx - dia * 0.5, fy, dia, dia, dia * 0.5, if selected { PANEL } else { (205, 211, 219) })?;
+        let fy = slider_thumb_top(track.y, dia);
+        fill(
+            g,
+            fx - dia * 0.5,
+            fy,
+            dia,
+            dia,
+            dia * 0.5,
+            if selected { theme::PANEL } else { theme::THUMB_LINE },
+        )?;
         stroke(
-            g, fx - dia * 0.5, fy, dia, dia, dia * 0.5,
-            if selected { accent } else { (205, 211, 219) }, 1.0,
+            g,
+            fx - dia * 0.5,
+            fy,
+            dia,
+            dia,
+            dia * 0.5,
+            if selected { accent_rgb } else { theme::THUMB_LINE },
+            1.0,
         )?;
     }
-    hits.push(Hit { id: ID_SIZE, rect: c.size_slider.hit, clip: None, z: 95 });
-    fill(g, rx + 16.0, row1 + 81.0, rw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    hits.push(Hit { id: ID_SIZE, rect: rr.size_slider.hit, clip: None, z: 95 });
 
-    text(
-        g, te, "放大强度", theme::FS_LABEL, theme::LH_LABEL, 400,
-        c.mag_slider.track.x, row2, 200.0, theme::LH_LABEL, FG,
-    )?;
-    text_aligned(
-        g, te, &st.dock_mag.to_string(), theme::FS_META, theme::LH_META, 400, 1,
-        inner_right - 80.0, row2 + 0.5, 80.0, theme::LH_META, FG,
-    )?;
-    let mag_track = c.mag_slider.track;
+    text(g, te, "放大强度", TextRole::SectionTitle, rr.mag_title.x, rr.mag_title.y, rr.mag_title.w, theme::FG)?;
+    text_aligned(g, te, &st.dock_mag.to_string(), TextRole::Meta, 1, rr.mag_value.x, rr.mag_value.y, rr.mag_value.w, theme::MUTED)?;
+    text(g, te, "0 为关闭，50 时中心图标约 1.5 倍", TextRole::Hint, rr.mag_hint.x, rr.mag_hint.y, rr.mag_hint.w, theme::MUTED2)?;
+    let mt = rr.mag_slider.track;
     let mag_frac = (st.dock_mag as f32 / 100.0).clamp(0.0, 1.0);
-    fill(g, mag_track.x, mag_track.y, mag_track.w, SLIDER_TRACK_H, 2.0, (229, 232, 237))?;
-    fill(g, mag_track.x, mag_track.y, mag_track.w * mag_frac, SLIDER_TRACK_H, 2.0, accent)?;
+    fill(g, mt.x, mt.y, mt.w, mt.h, 2.0, theme::TRACK)?;
+    if mag_frac > 0.0 {
+        fill(g, mt.x, mt.y, (mt.w * mag_frac).max(4.0), mt.h, 2.0, accent_rgb)?;
+    }
     let mag_hot = st.hover == Some(ID_MAG) || st.pressed == Some(ID_MAG);
-    let md = if mag_hot { 17.0 } else { 15.0 };
-    let mx = mag_track.x + mag_track.w * mag_frac - md * 0.5;
-    fill(g, mx, slider_thumb_top(mag_track.y, md), md, md, md * 0.5, PANEL)?;
+    let dia = if mag_hot { 17.0 } else { 15.0 };
+    let cx = mt.x + mt.w * mag_frac;
+    let ty = slider_thumb_top(mt.y, dia);
+    fill(g, cx - dia * 0.5, ty, dia, dia, dia * 0.5, theme::PANEL)?;
     stroke(
-        g, mx, slider_thumb_top(mag_track.y, md), md, md, md * 0.5,
-        if mag_hot { accent } else { (201, 207, 216) }, 1.0,
+        g,
+        cx - dia * 0.5,
+        ty,
+        dia,
+        dia,
+        dia * 0.5,
+        if mag_hot { accent_rgb } else { theme::THUMB_LINE },
+        1.0,
     )?;
-    hits.push(Hit { id: ID_MAG, rect: c.mag_slider.hit, clip: None, z: 95 });
-    text(
-        g, te, "0 = 关闭放大；50 时中心图标约 1.5 倍", theme::FS_HINT, theme::LH_HINT, 400,
-        mag_track.x, row2 + 50.0, mag_track.w, theme::LH_HINT, MUTED2,
-    )?;
-    fill(g, rx + 16.0, row2 + 82.0, rw - 32.0, 1.0, 0.0, LINE_SOFT)?;
+    hits.push(Hit { id: ID_MAG, rect: rr.mag_slider.hit, clip: None, z: 95 });
 
-    text(
-        g, te, "尺寸预览", theme::FS_LABEL, theme::LH_LABEL, 400,
-        c.mag_slider.track.x, SIZE_LABEL_Y, 200.0, theme::LH_LABEL, FG,
-    )?;
+    text(g, te, "尺寸预览", TextRole::SectionTitle, rr.preview_title.x, rr.preview_title.y, rr.preview_title.w, theme::FG)?;
     let sz = st.dock_size as f32;
     for (i, item) in data.dock.items.iter().take(4).enumerate() {
         app_icon(
-            g, te, data.dock_icons.get(i).and_then(|o| o.as_deref()), &item.name,
-            c.mag_slider.track.x + i as f32 * (sz + 18.0), SIZE_ICON_Y, sz,
+            g,
+            te,
+            data.dock_icons.get(i).and_then(|o| o.as_deref()),
+            &item.name,
+            rr.inner_x + i as f32 * (sz + theme::GAP_L),
+            rr.preview_icons_top,
+            sz,
         )?;
     }
     if data.dock.items.is_empty() {
-        text(
-            g, te, "还没有 Dock 应用", theme::FS_HINT, theme::LH_HINT, 400,
-            c.mag_slider.track.x, SIZE_ICON_Y + 8.0, c.mag_slider.track.w, theme::LH_HINT, MUTED2,
-        )?;
+        text(g, te, "还没有 Dock 应用", TextRole::Hint, rr.inner_x, rr.preview_icons_top, rr.inner_w, theme::MUTED2)?;
     }
-
-    fill(g, rx + 16.0, 616.0, rw - 32.0, 1.0, 0.0, LINE_SOFT)?;
-    text(
-        g, te, "系统状态格", theme::FS_LABEL, theme::LH_LABEL, 400,
-        c.mag_slider.track.x, SYS_LABEL_Y, 200.0, theme::LH_LABEL, FG,
-    )?;
-    for (i, line) in SYS_LINES.iter().enumerate() {
-        text(
-            g, te, line, theme::FS_HINT, theme::LH_HINT, 400,
-            c.mag_slider.track.x, SYS_FIRST_LINE_Y + i as f32 * SYS_LINE_PITCH,
-            c.mag_slider.track.w, theme::LH_HINT, MUTED2,
-        )?;
+    text(g, te, "系统状态格", TextRole::SectionTitle, rr.sys_title.x, rr.sys_title.y, rr.sys_title.w, theme::FG)?;
+    for (line, rect) in SYS_LINES.iter().zip(rr.sys_lines) {
+        text(g, te, line, TextRole::Hint, rect.x, rect.y, rect.w, theme::MUTED2)?;
     }
     Ok(())
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use minicard_core::config::{Dock, DockItem};
 
-    /// 0.1.5 实测的预览 stage：panel_x=85、宽 878、y=98.8、高 142
-    const STAGE: (f32, f32, f32, f32) = (85.0, 98.8, 878.0, 142.0);
+    const STAGE: (f32, f32, f32, f32) = (80.0, 98.0, 896.0, 142.0);
 
     fn dock_of(n: usize) -> Dock {
         let mut d = Dock::default();
@@ -695,63 +811,53 @@ mod tests {
         d
     }
 
-    /// 图标 ID 段不能撞其它控件：添加/开关（300..308）、设置页（500+）。
     #[test]
     fn icon_ids_do_not_overlap_other_controls() {
         let icon_end = ID_ICON0 + MAX_ICONS;
-        assert!(ID_ICON0 > ID_MAG, "图标段必须排在 Dock 开关之后");
-        assert!(icon_end <= 500, "图标段 {ID_ICON0}..{icon_end} 不能进设置页 ID 段");
+        assert!(ID_ICON0 > ID_MAG);
+        assert!(icon_end <= 500);
         assert_eq!(MAX_ICONS, 24);
         assert_eq!(icon_end, 364);
     }
 
-    /// P0-1：预览命中与桌面 Dock 同一份几何 —— 每个图标盒心都命中自己那个下标。
     #[test]
     fn 预览命中逐项落在自己下标上() {
         let d = dock_of(16);
         let lay = preview_layout(&d, 48, 50, false, false, false, false, STAGE);
-        assert!(lay.scale < 1.0, "16 项在 878 宽的 stage 里必须缩放");
+        assert!(lay.scale < 1.0);
         assert_eq!(lay.geo.cx.len(), 16);
         for i in 0..16 {
             let h = lay.icon_hit_rect(i);
             let (cx, cy) = (h.x + h.w / 2.0, h.y + h.h / 2.0);
-            assert_eq!(lay.index_at(cx, cy), Some(i), "第 {i} 个图标盒心");
+            assert_eq!(lay.index_at(cx, cy), Some(i));
         }
-        // 条外（stage 左上角）不误命中
         assert_eq!(lay.index_at(STAGE.0 + 4.0, STAGE.1 + 4.0), None);
     }
 
-    /// 条永远在 stage 内部，且宽高按同一比例缩（不会一边贴边）。
     #[test]
     fn 预览条不越出舞台() {
         for n in [0usize, 1, 5, 16, 24] {
             let d = dock_of(n);
             let lay = preview_layout(&d, 48, 50, false, false, false, false, STAGE);
-            assert!(lay.bar.left >= STAGE.0 - 0.01, "n={n} 左越界");
-            assert!(lay.bar.right <= STAGE.0 + STAGE.2 + 0.01, "n={n} 右越界");
+            assert!(lay.bar.left >= STAGE.0 - 0.01, "n={n}");
+            assert!(lay.bar.right <= STAGE.0 + STAGE.2 + 0.01, "n={n}");
             assert!(lay.bar.top >= STAGE.1 && lay.bar.bottom <= STAGE.1 + STAGE.3);
-            assert!(
-                (lay.bar.bottom - lay.bar.top - lay.t.bar_h * lay.scale).abs() < 0.01,
-                "n={n} 条高必须与缩放同比例"
-            );
+            assert!((lay.bar.bottom - lay.bar.top - lay.t.bar_h * lay.scale).abs() < 0.01);
         }
     }
 
-    /// 控件状态覆盖 config：滑杆值原样进布局（保存后与桌面一致），且不改传入的 config。
     #[test]
     fn 滑杆覆盖只影响预览那份副本() {
         let d = dock_of(5);
         let lay = preview_layout(&d, 56, 80, true, true, true, true, STAGE);
         assert_eq!((lay.dock.size, lay.dock.mag), (56, 80));
-        assert!(lay.dock.notify, "通知融合开关要即时反映到预览");
+        assert!(lay.dock.notify);
         assert_eq!(lay.t.size, 56.0);
         assert!(lay.t.bell);
-        // 原 config 不被改（布局是纯函数）
         assert_eq!((d.size, d.mag), (48, 50));
         assert!(!d.notify);
     }
 
-    /// 空 Dock：走桌面同一套空态几何（不缩放、条宽兜到 EMPTY_MIN_W），且没有图标命中。
     #[test]
     fn 空_dock_用桌面同一套空态几何() {
         let d = dock_of(0);
@@ -763,150 +869,181 @@ mod tests {
     }
 
     #[test]
-    fn fixed_header_and_add_button_do_not_move_with_scroll_at_min_windows() {
+    fn header_is_fixed_and_uses_the_shared_template() {
+        let l = Layout::new(992.0, 672.0);
+        let c = controls(&l);
+        let g = geometry(&l);
+        assert_eq!(g.header.title, Rect::new(80.0, 30.0, 896.0, 32.0));
+        assert_eq!(g.header.subtitle, Rect::new(80.0, 70.0, 896.0, 20.0));
+        assert_eq!(g.header.subtitle.y - g.header.title.bottom(), 8.0);
+        assert_eq!(g.header.body_top - g.header.subtitle.bottom(), 8.0);
+        assert_eq!(g.header.body_top, 98.0);
+        assert_eq!(c.header, l.header_band());
+        assert_eq!(c.header, Rect::new(64.0, 30.0, 928.0, 68.0));
+        assert_eq!(c.add_button, Rect::new(868.0, 30.0, 108.0, 32.0));
+        assert_eq!(c.add_button.y + c.add_button.h * 0.5, g.header.title.y + 16.0);
+        assert_eq!(c.add_button.right(), l.right());
+        assert_eq!(c.add_button.h, 32.0);
+        // 108 - (14 图标 + 8 间距 + 56 文字) = 30 → 两侧各 15，>=12。
+        assert!((c.add_button.w - (14.0 + theme::GAP_S + 56.0)) * 0.5 >= theme::GAP_M);
         for h in [670.0_f32, 672.0] {
             let l = Layout::new(992.0, h);
             let s = scroll_spec(&l);
-            let c = controls(&l);
-            assert_eq!(c.header, minicard_ui::Rect::new(64.0, 30.0, 928.0, 62.0));
-            assert_eq!(c.add_button, minicard_ui::Rect::new(855.0, 38.9, 109.0, 34.0));
-            // `metrics` 仅用 target 影响 display_offset；固定几何与 target 无关。
             let m0 = metrics(&l, 0.0);
             let mmax = metrics(&l, s.max());
             assert_eq!(m0.header, mmax.header);
             assert_eq!(m0.add_button, mmax.add_button);
             assert_eq!(m0.controls, mmax.controls);
             assert!(s.max() > 0.0);
-            assert_eq!(s.viewport.y, VIEWPORT_TOP);
-            assert!(s.viewport.bottom() == h);
+            assert_eq!(s.viewport, Rect::new(64.0, 98.0, 928.0, h - 98.0));
         }
     }
 
     #[test]
-    fn scroll_range_is_derived_from_row_model_and_ends_exactly_at_max() {
-        let l670 = Layout::new(992.0, 670.0);
-        let l672 = Layout::new(992.0, 672.0);
-        let s670 = scroll_spec(&l670);
-        let s672 = scroll_spec(&l672);
-        assert_eq!(s670.max(), 98.0);
-        assert_eq!(s672.max(), 96.0);
-        let tall = Layout::new(992.0, 900.0);
-        assert_eq!(scroll_spec(&tall).max(), 0.0);
-        assert_eq!(scroll_spec(&tall).fade_strength(0.0), 0.0);
-
-        // 显示偏移随目标单调递增并在 max 精确夹住；不同窗口下同一行模型算出不同上限。
-        let mut prev = -1.0;
-        for t in [0.0, 20.0, 49.5, s670.max(), 999.0] {
-            let cur = s670.clamp(t);
-            assert!(cur >= prev);
-            prev = cur;
+    fn dock_geometry_follows_canonical_v4_on_992_and_wide() {
+        for width in [992.0_f32, 1280.0, 1920.0] {
+            let l = Layout::new(width, 672.0);
+            let g = geometry(&l);
+            let c = g.controls;
+            let rr = g.right;
+            // 独立舞台 + 预览信息面板 + 16 间隔；面板上下左右与行距全部合规。
+            assert_eq!(g.stage, Rect::new(l.x, 98.0, l.cw, 142.0));
+            assert_eq!(g.info_panel.y - g.stage.bottom(), 16.0);
+            assert_eq!(g.info_title.y - g.info_panel.y, 12.0);
+            assert_eq!(g.info_hint.y - g.info_title.bottom(), 8.0);
+            assert_eq!(g.info_panel.bottom() - g.info_hint.bottom(), 12.0);
+            assert_eq!(g.info_panel.x, l.x);
+            assert_eq!(g.info_panel.w, l.cw);
+            assert_eq!(rr.size_title.y, g.info_panel.y + g.info_panel.h + 16.0 + 12.0);
+            // 两卡同顶同底、等宽、间隔 16。
+            assert_eq!(c.left.y, CARDS_TOP);
+            assert_eq!(c.right.y, CARDS_TOP);
+            assert_eq!(c.left.bottom(), CARDS_BOTTOM);
+            assert_eq!(c.right.bottom(), CARDS_BOTTOM);
+            assert_eq!(c.right.x - c.left.right(), 16.0);
+            assert_eq!(c.left.w, c.right.w);
+            assert_eq!(CARDS_BOTTOM, 836.0);
+            // 左卡：8 行两行项，标签/说明 +24、中心 +22、节奏 60；线居中 8/7。
+            let rows = g.left_rows;
+            assert_eq!(rows[0].label.y - c.left.y, 12.0);
+            assert_eq!(c.left.bottom() - rows[7].hint_box.bottom(), 12.0);
+            assert_eq!(rows[0].label.x - c.left.x, 16.0);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.hint_box.y - row.label.y, 24.0, "row {i}");
+                assert_eq!(row.center_y - row.label.y, 22.0, "row {i}");
+                assert_eq!(row.label.h, 20.0);
+                assert_eq!(row.hint_box.h, 20.0);
+                if i + 1 < rows.len() {
+                    assert_eq!(rows[i + 1].label.y - row.label.y, 60.0);
+                    let sep = row.separator.expect("前七行应有分隔线");
+                    assert_eq!(sep.rule.y - row.hint_box.bottom(), 8.0);
+                    assert_eq!(rows[i + 1].label.y - (sep.rule.y + 1.0), 7.0);
+                    assert_eq!(sep.rule.x, row.label.x);
+                    assert_eq!(sep.rule.right(), c.left.right() - 16.0);
+                } else {
+                    assert!(row.separator.is_none());
+                }
+                if let Some(sw) = row.switch {
+                    assert_eq!(sw.y + sw.h * 0.5, row.center_y);
+                    assert_eq!(sw.right(), c.left.right() - 16.0);
+                    assert_eq!(sw.h, 23.0);
+                }
+            }
+            assert_eq!(rows.iter().filter(|r| r.switch.is_some()).count(), 7);
+            // 右卡：组标题 24；说明→轨道间隔 12；卡片底部严格到 836。
+            assert_eq!(rr.inner_x - c.right.x, 16.0);
+            assert_eq!(c.right.right() - rr.inner_right, 16.0);
+            assert_eq!(rr.size_title.y - c.right.y, 12.0);
+            assert_eq!(rr.size_hint.y - rr.size_title.bottom(), 8.0);
+            assert_eq!(rr.size_slider.track.y - rr.size_hint.bottom(), 12.0);
+            assert_eq!(rr.size_value.y, rr.size_title.y + 3.0);
+            assert_eq!(rr.size_value.right(), rr.inner_right);
+            assert_eq!(rr.mag_title.y - rr.size_slider.track.bottom(), 24.0);
+            assert_eq!(rr.mag_hint.y - rr.mag_title.bottom(), 8.0);
+            assert_eq!(rr.mag_slider.track.y - rr.mag_hint.bottom(), 12.0);
+            assert_eq!(rr.mag_value.y, rr.mag_title.y + 3.0);
+            assert_eq!(rr.preview_title.y - rr.mag_slider.track.bottom(), 24.0);
+            assert_eq!(rr.preview_icons_top - rr.preview_title.bottom(), 12.0);
+            assert_eq!(rr.sys_title.y - (rr.preview_icons_top + rr.preview_icons_reserved), 16.0);
+            assert_eq!(rr.sys_lines[0].y - rr.sys_title.bottom(), 8.0);
+            for i in 1..SYS_LINES.len() {
+                assert_eq!(rr.sys_lines[i].y - rr.sys_lines[i - 1].bottom(), 0.0, "同段换行连续排");
+            }
+            assert_eq!(rr.sys_lines[6].bottom(), 824.0);
+            assert_eq!(c.right.bottom() - rr.sys_lines[6].bottom(), 12.0);
+            // 滑轨外沿（含 hover 最大半径 8.5）不越过面板左右内边线；命中区晚于说明底。
+            for (slider, hint_bottom) in [(rr.size_slider, rr.size_hint.bottom()), (rr.mag_slider, rr.mag_hint.bottom())] {
+                let tr = slider.track;
+                assert_eq!(tr.x - THUMB_MAX_R, rr.inner_x);
+                assert_eq!(tr.right() + THUMB_MAX_R, rr.inner_right);
+                assert!(slider.hit.y >= hint_bottom);
+                assert_eq!(slider.hit.y + slider.hit.h * 0.5, tr.y + tr.h * 0.5);
+                assert!(slider.hit.x >= rr.inner_x && slider.hit.right() <= rr.inner_right);
+            }
         }
-        assert_eq!(s670.clamp(999.0), 98.0);
-        assert_eq!(s670.fade_strength(s670.max()), 0.0);
-        assert!(s670.fade_strength(0.0) > 0.0);
+        // 992 宽度下的关键值。
+        let g = geometry(&Layout::new(992.0, 672.0));
+        assert_eq!(g.controls.left, Rect::new(80.0, 348.0, 440.0, 488.0));
+        assert_eq!(g.controls.right, Rect::new(536.0, 348.0, 440.0, 488.0));
+        assert_eq!(g.info_panel, Rect::new(80.0, 256.0, 896.0, 76.0));
     }
 
     #[test]
-    fn last_battery_row_and_right_note_are_fully_visible_at_max_without_fade() {
+    fn scroll_range_is_derived_from_real_cards_and_reaches_bottom_cleanly() {
         for h in [670.0_f32, 672.0] {
             let l = Layout::new(992.0, h);
             let s = scroll_spec(&l);
-            let c = controls(&l);
-            let max = s.max();
-            let dy = -max; // 动画终点
-            let rows = left_rows();
-            let last = rows[7];
-            assert_eq!(last.id, Some(ID_SYS_BATTERY));
-            assert_eq!(last.title, "电量状态");
-            let mapped = |y: f32, hh: f32| {
-                let rr = s.map_rect(minicard_ui::Rect::new(c.left.x + 16.0, y, 360.0, hh), dy);
-                rr.intersect(s.viewport)
-            };
-            let title = mapped(last.y, 20.0);
-            let hint = mapped(last.y + 20.0 + 2.0, 20.0);
-            let sw_content = r(c.switch_x, last.y + 9.5, 38.0, 23.0);
-            let sw = s.map_rect(sw_content, dy);
-            assert_eq!(title.h, 20.0, "标题不能被视口裁掉");
-            assert_eq!(hint.h, 20.0, "说明不能被视口裁掉");
-            assert_eq!(sw.h, 23.0, "开关不能被视口裁掉");
-            assert!(sw.bottom() <= h && sw.y >= s.viewport.y);
-            assert_eq!(s.fade_strength(max), 0.0, "到 max 渐隐必须精确为 0，不能靠 CG 盖字");
-
-            // 模型自身：每行标题/说明不与下一行或分隔线相交；末块底保留 16 呼吸。
-            for (i, row_def) in rows.iter().enumerate() {
-                assert!(row_def.y + 20.0 <= row_def.y + ROW_HINT_DY, "row {i} 标题与说明重叠");
-                assert!(row_def.y + ROW_HINT_DY + 20.0 < row_def.y + ROW_SEP_DY + 1.0);
-                if i + 1 < rows.len() {
-                    assert!(row_def.y + ROW_SEP_DY < rows[i + 1].y, "row {i} 分隔线压到下一行");
-                }
+            assert_eq!(s.max(), CONTENT_BOTTOM - h);
+            assert_eq!(s.clamp(0.0), 0.0);
+            assert_eq!(s.clamp(9999.0), s.max());
+            assert_eq!(s.clamp(f32::NAN), 0.0);
+            assert_eq!(s.fade_strength(s.max()), 0.0);
+            assert!(s.fade_strength(0.0) > 0.0);
+            let dy = -s.max();
+            let g = geometry(&l);
+            let last = g.left_rows[7];
+            for rect in [last.label, last.hint_box, last.switch.unwrap()] {
+                let drawn = s.map_rect(rect, dy);
+                assert!(drawn.y >= s.viewport.y && drawn.bottom() <= s.viewport.bottom(), "{rect:?} 未完整可见");
             }
-            assert_eq!(last.y + ROW_HINT_DY + 20.0, 752.0);
-            assert_eq!(CONTENT_BOTTOM - 16.0 >= 752.0, true);
-            assert_eq!(CONTENT_BOTTOM, c.left.bottom());
-            assert_eq!(CONTENT_BOTTOM, c.right.bottom());
-
-            // 右卡五行说明步距 ≥ 行高，最后一行底 752 也在内容底内。
-            assert!(SYS_LINE_PITCH >= theme::LH_HINT);
-            let last_line_bottom = SYS_FIRST_LINE_Y + (SYS_LINES.len() - 1) as f32 * SYS_LINE_PITCH + theme::LH_HINT;
-            assert_eq!(last_line_bottom, 752.0);
-            assert!(last_line_bottom <= CONTENT_BOTTOM - 16.0 + 0.01);
-            assert!(SYS_LABEL_Y + theme::LH_LABEL <= SYS_FIRST_LINE_Y);
+            let last_bottom = g.right.sys_lines[6].bottom() + dy;
+            assert_eq!(last_bottom, h - 28.0, "末行底之上还需 12 内边距 + 16 底部呼吸");
+            assert!(last_bottom <= s.viewport.bottom() - 12.0);
         }
+        let tall = Layout::new(992.0, 900.0);
+        assert_eq!(scroll_spec(&tall).max(), 0.0);
+        assert_eq!(scroll_spec(&tall).fade_strength(0.0), 0.0);
     }
 
     #[test]
-    fn dock_slider_paint_track_and_hit_drag_rect_are_one_spec() {
-        let l = Layout::new(992.0, 670.0);
-        let c = controls(&l);
-        for (slider, row_y) in [(c.size_slider, SLIDER_ROW1_Y), (c.mag_slider, SLIDER_ROW1_Y + SLIDER_ROW_PITCH)] {
-            assert_eq!(slider.track.y, row_y + SLIDER_TRACK_DY);
+    fn dock_sliders_share_one_track_hit_and_value_model() {
+        let l = Layout::new(992.0, 672.0);
+        let g = geometry(&l);
+        let c = g.controls;
+        assert_eq!(c.size_slider, g.right.size_slider);
+        assert_eq!(c.mag_slider, g.right.mag_slider);
+        for slider in [c.size_slider, c.mag_slider] {
             assert_eq!(slider.track.h, SLIDER_TRACK_H);
-            // 绘制命中 = 外壳拖动：轨道左右各 8、上下各 16。
-            assert_eq!(slider.hit.x, slider.track.x - 8.0);
-            assert_eq!(slider.hit.w, slider.track.w + 16.0);
+            assert_eq!(slider.hit.x, g.right.inner_x);
+            assert_eq!(slider.hit.w, g.right.inner_w);
             assert_eq!(slider.hit.y + slider.hit.h * 0.5, slider.track.y + slider.track.h * 0.5);
-            assert_eq!((slider.hit.y, slider.hit.h), (row_y + 16.0, SLIDER_HIT_H));
-            // 边缘内外和端点分数都有效，出界按端点夹取。
-            assert_eq!(slider.fraction(slider.hit.x), 0.0);
             assert_eq!(slider.fraction(slider.track.x), 0.0);
-            assert!(slider.fraction(slider.track.x + 1.0) > 0.0);
-            assert!(slider.fraction(slider.track.right() - 1.0) < 1.0);
-            assert_eq!(slider.fraction(slider.hit.right()), 1.0);
+            assert_eq!(slider.fraction(slider.track.right()), 1.0);
             assert_eq!(slider.fraction(-9999.0), 0.0);
             assert_eq!(slider.fraction(9999.0), 1.0);
         }
-        // 通过实际 HitTable 对账：命中盒中心返回自身 ID；点轨道外 7px 仍在盒内。
+        // 命中表实测：轨道心返回本 ID，左/右越界不命中。
         let mut hits = HitTable::default();
         hits.push(Hit { id: ID_SIZE, rect: c.size_slider.hit, clip: None, z: 95 });
         hits.push(Hit { id: ID_MAG, rect: c.mag_slider.hit, clip: None, z: 95 });
         let s = c.size_slider;
-        assert_eq!(hits.hit_at(s.track.right() + 7.0, s.track.y + 2.0), Some(ID_SIZE));
-        assert_eq!(hits.hit_at(s.track.x - 7.0, s.track.y + 2.0), Some(ID_SIZE));
-        assert_eq!(hits.hit_at(s.track.right() + 9.0, s.track.y + 2.0), None);
+        assert_eq!(hits.hit_at(s.track.x + s.track.w * 0.5, s.track.y + 2.0), Some(ID_SIZE));
+        assert_eq!(hits.hit_at(g.right.inner_x - 1.0, s.track.y + 2.0), None);
+        assert_eq!(hits.hit_at(g.right.inner_right + 1.0, s.track.y + 2.0), None);
     }
 
     #[test]
-    fn dock_helpers_handle_offset_hover_and_invalid_legacy_values() {
-        let l = Layout::new(992.0, 670.0);
-        let c = controls(&l);
-        let s = scroll_spec(&l);
-        let off = 51.0;
-        let dy = s.display_dy(off, 0.0);
-        for row_def in left_rows().into_iter().filter_map(|r| r.id.map(|id| (id, r))) {
-            let content = r(c.switch_x, row_def.1.y + 9.5, 38.0, 23.0);
-            let mut hits = HitTable::default();
-            hits.set_offset(0.0, dy);
-            hits.set_clip(Some(s.viewport));
-            hits.push(Hit { id: row_def.0, rect: content, clip: None, z: 100 });
-            let drawn = s.map_rect(content, dy);
-            let cx = drawn.x + drawn.w * 0.5;
-            let cy = drawn.y + drawn.h * 0.5;
-            if cy >= s.viewport.y && cy < s.viewport.bottom() {
-                assert_eq!(hits.hit_at(cx, cy), Some(row_def.0), "滚动后静止指针必须按新命中重算 hover");
-            } else {
-                assert_eq!(hits.hit_at(cx, cy), None);
-            }
-        }
+    fn dock_helpers_handle_invalid_legacy_values_and_icon_overflow() {
         for (raw, expect) in [(0, 32), (1, 32), (35, 32), (36, 32), (37, 40), (48, 48), (64, 56), (255, 56)] {
             assert_eq!(normalize_dock_size(raw), expect);
         }
@@ -915,5 +1052,14 @@ mod tests {
         assert_eq!(lay.dock.items.len(), MAX_ICONS as usize);
         assert!(lay.geo.cx.len() <= MAX_ICONS as usize);
         assert_eq!((lay.dock.size, lay.dock.mag), (56, 100));
+        // 说明文案必须单行落在左卡文字列内：按 14px 全角字宽粗估不超过可用宽。
+        let g = geometry(&Layout::new(992.0, 672.0));
+        for row in &g.left_rows {
+            let rough: f32 = row.hint.chars().map(|c| if c.is_ascii() { 7.5 } else { 14.0 }).sum();
+            assert!(rough <= row.hint_box.w, "{} 字符估算 {rough} > {}", row.hint, row.hint_box.w);
+            if let Some(sw) = row.switch {
+                assert_eq!(row.hint_box.right() + 16.0, sw.x);
+            }
+        }
     }
 }

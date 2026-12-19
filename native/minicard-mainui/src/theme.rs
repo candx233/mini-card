@@ -1,12 +1,14 @@
-//! 设计 token（S2）：颜色角色、字号/行高、圆角/间距、阴影、accent 墨色。
+//! 设计 token（S2）：颜色角色、文字角色、圆角/间距、阴影、accent 墨色。
 //!
 //! 颜色口径来自 `docs/mainui-native/P2-PLAN.md` §2.2：
 //! - `FG #1C2027` / `MUTED #39414D` / `MUTED2 #4F5865`（13.5 档不再是浅灰）
 //! - `accent` 只做开关/进度/描边/色点；文字与主按钮用 `accent_ink`（≥4.5:1）
 //! - 选中底用 `accent_soft`（accent 12% 叠白）
 //!
-//! 本模块不依赖 tauri；排版常量是「角色」，页面按角色取，不再各自写 13.0/13.5/14.5。
+//! 排版唯一标准：`docs/typography-system.md`（canonical v4）。
+//! 主窗文字只能经 [`TextRole`] 取字号/行高/字重/字距；页面不得再自带字号或墨色常量。
 
+use minicard_draw::layout::TextSpec;
 use minicard_draw::color::srgb8;
 use minicard_shell::gfx::Gfx;
 use windows::core::Result;
@@ -27,28 +29,23 @@ pub const FG: Rgb = (28, 32, 39);
 pub const MUTED: Rgb = (57, 65, 77);
 pub const MUTED2: Rgb = (79, 88, 101);
 pub const DANGER: Rgb = (192, 57, 47);
+/// 禁用/仅装饰图标的浅墨色；不替代表述性正文的 FG/MUTED/MUTED2。
+pub const DISABLED_INK: Rgb = (178, 185, 196);
+/// 滑杆轨道与滑块描边的统一色，避免各页各写一份 RGB。
+pub const TRACK: Rgb = (229, 232, 237);
+pub const THUMB_LINE: Rgb = (201, 207, 216);
 /// 深色卡面（Dock 预览条 / 桌面模拟）用的墨色，不参与主界面正文。
 pub const DARK_BG: Rgb = (30, 37, 47);
 pub const DARK_LINE: Rgb = (82, 96, 112);
+/// 深色预览区/空态上的浅墨色（不是白底主窗正文角色）。
+pub const ON_DARK_FG: Rgb = (232, 237, 244);
+pub const ON_DARK_MUTED: Rgb = (190, 202, 215);
 
-// ── 字号 / 行高（主窗 4 档，canonical：docs/typography-system.md）──────────────
+// ── 字号 / 行高（主窗 4 档，canonical v4）───────────────────────────────────
 //
-// **主窗只有一个字重：400**（canonical v3，2026-12-09）。强调只走两个轴：
-// 字号（12 / 14 / 16 / 24）和明度（FG / MUTED / MUTED2）。不要再传 500/600/700。
-//
-// 为什么砍掉字重：雅黑只有 Regular(400) / Bold(700) 两面，写 500/600 会塌回 400/700；
-// 而 400→700 是每字墨量 +80% 的硬跳变，1× 栅格下要靠 hinting 档、覆盖率 LUT、
-// DWrite gain、拉丁换族四套补丁去救，近两周的文字问题几乎都出在这里。
-//
-//   PageTitle    24 / 32 / 400  FG      页面标题
-//   SectionTitle 16 / 24 / 400  FG      面板 / 分组标题
-//   RowLabel     14 / 20 / 400  FG      行标签
-//   Body         14 / 20 / 400  FG      正文、按钮、chip
-//   Hint         14 / 20 / 400  MUTED2  行说明
-//   Meta         12 / 18 / 400  MUTED   次要信息
-//   Caption      12 / 18 / 400  MUTED2  密集小字
-//
-// 例外只有跨模块的：卡片规则见 docs/typography-system.md §6（时钟 72/600 为唯一字重例外）；Dock 图标字号不在本规则内。
+// 主窗只有一个字族、一个字重：Microsoft YaHei Regular / 400，tracking 固定 0em。
+// 层级只靠字号（12 / 14 / 16 / 24）与墨色（FG / MUTED / MUTED2）产生。
+// 桌卡内部大数字、Dock 图标首字母等独立绘制不在此列；主窗页面/弹层/原生输入框必须用角色。
 pub const FS_PAGE_TITLE: f32 = 24.0;
 pub const LH_PAGE_TITLE: f32 = 32.0;
 pub const FS_SECTION: f32 = 16.0;
@@ -66,6 +63,79 @@ pub const LH_BUTTON: f32 = 20.0;
 pub const FS_VERSION: f32 = 12.0;
 /// 版本号行高（Meta 档）。
 pub const LH_VERSION: f32 = 18.0;
+
+/// 主窗文字的九个角色。字号、行高、字重、字距只从此表取，页面不能自带中间档。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextRole {
+    PageTitle,
+    SectionTitle,
+    Label,
+    Body,
+    Hint,
+    Meta,
+    Caption,
+    Button,
+    Version,
+}
+
+impl TextRole {
+    pub const ALL: [Self; 9] = [
+        Self::PageTitle,
+        Self::SectionTitle,
+        Self::Label,
+        Self::Body,
+        Self::Hint,
+        Self::Meta,
+        Self::Caption,
+        Self::Button,
+        Self::Version,
+    ];
+
+    pub const fn size(self) -> f32 {
+        match self {
+            Self::PageTitle => FS_PAGE_TITLE,
+            Self::SectionTitle => FS_SECTION,
+            Self::Label | Self::Body | Self::Hint | Self::Button => FS_LABEL,
+            Self::Meta | Self::Caption | Self::Version => FS_META,
+        }
+    }
+
+    pub const fn line_h(self) -> f32 {
+        match self {
+            Self::PageTitle => LH_PAGE_TITLE,
+            Self::SectionTitle => LH_SECTION,
+            Self::Label | Self::Body | Self::Hint | Self::Button => LH_LABEL,
+            Self::Meta | Self::Caption | Self::Version => LH_META,
+        }
+    }
+
+    /// 主窗文字字重恒为 400；不提供可覆盖字重的绘制入口。
+    pub const fn weight(self) -> u16 {
+        400
+    }
+
+    /// 主窗 tracking 恒为 0em；禁止用负字距或汉字间空格凑版式。
+    pub const fn tracking_em(self) -> f32 {
+        0.0
+    }
+
+    /// 该角色的默认墨色（按钮等按控件状态取色时可显式传色）。
+    pub const fn ink(self) -> Rgb {
+        match self {
+            Self::PageTitle | Self::SectionTitle | Self::Label | Self::Body => FG,
+            Self::Hint | Self::Caption | Self::Version => MUTED2,
+            Self::Meta => MUTED,
+            Self::Button => FG,
+        }
+    }
+
+    pub fn spec(self, s: impl Into<String>) -> TextSpec {
+        let mut spec = TextSpec::new(s, self.size(), self.line_h());
+        spec.weight = self.weight();
+        spec.spacing_em = self.tracking_em();
+        spec
+    }
+}
 
 // ── 圆角 / 间距 ──────────────────────────────────────────────────────────────
 pub const R_CARD: f32 = 14.0;
@@ -218,5 +288,39 @@ mod tests {
         let a = (241, 151, 194);
         assert_ne!(accent_soft(a), PANEL);
         assert!(contrast(accent_line(a), PANEL) > 1.15);
+    }
+
+    /// canonical v4 §1/§7.2.6：四个字号档、九种角色、400 字重、tracking 0em。
+    #[test]
+    fn text_roles_match_canonical_v4() {
+        use std::collections::BTreeSet;
+        let expected = [
+            (TextRole::PageTitle, 24.0, 32.0),
+            (TextRole::SectionTitle, 16.0, 24.0),
+            (TextRole::Label, 14.0, 20.0),
+            (TextRole::Body, 14.0, 20.0),
+            (TextRole::Hint, 14.0, 20.0),
+            (TextRole::Meta, 12.0, 18.0),
+            (TextRole::Caption, 12.0, 18.0),
+            (TextRole::Button, 14.0, 20.0),
+            (TextRole::Version, 12.0, 18.0),
+        ];
+        assert_eq!(TextRole::ALL.len(), expected.len());
+        let mut sizes = BTreeSet::new();
+        for (role, size, line_h) in expected {
+            assert_eq!((role.size(), role.line_h()), (size, line_h), "{role:?}");
+            assert_eq!(role.weight(), 400, "{role:?}");
+            assert_eq!(role.tracking_em(), 0.0, "{role:?}");
+            let spec = role.spec("测试 Test 123");
+            assert_eq!((spec.size, spec.line_h, spec.weight, spec.spacing_em), (size, line_h, 400, 0.0));
+            sizes.insert(size as u32);
+        }
+        assert_eq!(sizes.into_iter().collect::<Vec<_>>(), vec![12, 14, 16, 24], "只允许四档字号");
+        // 墨色角色：Hint/Caption/Version=MUTED2，Meta=MUTED，标题/标签/正文=FG。
+        assert_eq!(TextRole::PageTitle.ink(), FG);
+        assert_eq!(TextRole::Label.ink(), FG);
+        assert_eq!(TextRole::Hint.ink(), MUTED2);
+        assert_eq!(TextRole::Meta.ink(), MUTED);
+        assert_eq!(TextRole::Version.ink(), MUTED2);
     }
 }
