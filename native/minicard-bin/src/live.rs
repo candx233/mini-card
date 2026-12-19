@@ -6467,6 +6467,7 @@ pub fn run(
                 }
             }
             // 验收钩子：MC_AUDIO_PANEL=1 在 3s 后打开音频面板（真机截图取证用，不走真鼠标）
+            #[cfg(debug_assertions)]
             if std::env::var("MC_AUDIO_PANEL").is_ok() {
                 use std::sync::OnceLock;
                 static T0: OnceLock<Instant> = OnceLock::new();

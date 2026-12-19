@@ -2,7 +2,7 @@
 //! sha256 校验 → 解压 → 改名让位 + 覆盖 exe → 启动新版 → 本进程退出。
 //!
 //! 信任根 = 本文件硬编码的 ed25519 公钥（私钥在打包机 %APPDATA%\mini-card\keys\，
-//! 打包脚本 docs/verify/mc_pack_release.py）。签名口径：payload = "<version>|<sha256>"。
+//! 打包脚本 tools/verify/mc_pack_release.py）。签名口径：payload = "<version>|<sha256>"。
 //! **先验签、再按清单里的 sha256 校验下载到的 zip**，两条都过才允许动 exe —— 只靠 HTTPS 不够：
 //! 这一步替换的是可执行文件。
 //!
