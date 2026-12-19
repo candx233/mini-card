@@ -36,12 +36,12 @@ python tools/verify/mc_update_e2e.py good badsha
 ```
 
 - **输入**：当前 debug `mini-card.exe`（沙箱被更新前）、当前 release `mini-card.exe`（打进假更新包并被 good 场景替换进沙箱）、运行时私钥（假服务器给测试清单签名）。
-- **隔离配置**：工作目录固定在仓库 `.release/<version>/e2e/`（`WORK`），其中 `sandbox/` 是沙箱可执行目录，`cfg_<场景>/` 是隔离配置目录，`req_<场景>.log` 是假 API 请求日志，`result_<场景>.txt` 是自动安装结果文件。沙箱用 `MC_CONFIG_DIR` 指向隔离目录、用 `MC_LIVE_INSTANCE` 区分并行实例后缀，**不会**读写真实 `%APPDATA%\mini-card\` 的用户配置，也不会把测试配置复制进去。假 API 只监听 `127.0.0.1` 的随机高位端口，不访问真实 GitHub。
+- **隔离配置**：工作目录固定在仓库 `.release/<version>/e2e/`（`WORK`），其中 `sandbox/` 是沙箱可执行目录，`cfg_<场景>/` 是隔离配置目录，`req_<场景>.log` 是假 API 请求日志，`result_<场景>.txt` 是自动安装结果文件。沙箱用 `MC_CONFIG_DIR` 指向隔离目录、用 `MC_LIVE_INSTANCE` 区分并行实例后缀，**不会**读写真实 `%APPDATA%\mini-card\` 的用户配置，也不会把测试配置复制进去。假 API 只监听 `127.0.0.1` 的本地端口（`PORT = 8700 + pid % 200`，范围 8700–8899，由进程 PID 推导以减少碰撞，并非真随机），不访问真实 GitHub。
 - **输出**：对每个场景打印 `[PASS]/[FAIL]`、结果文件原文、假服务器收到的请求、沙箱 exe 哈希与各项判据；结尾 `总计：N/5 场景通过`。全部通过退出 0，否则退出 1。
 - **场景**：`good`（替换后沙箱 exe == 假包内 release exe、26s 后沙箱新实例仍存活、隔离 `cards.toml` 的卡片位置与 `dock.toml` 自建条目保留）；`badsig`（签名坏，下载前拒绝）；`badsha`（清单 sha 改坏后用同一把真钥重签，验签通过并下载，最终由 sha256 比对拒绝）；`badzip`（服务字节被改坏，下载后 sha256 拒绝）；`readonly`（沙箱目录只读，提前报目录不可写）。拒绝类四个场景都要求沙箱 exe 未被改动。
 - **正式实例与单实例锁（跑前必读）**：`good` 分支会把沙箱 exe 换成**最终 release exe** 并验证它 26s 后仍存活。release 构建忽略仅 debug 的 `MC_ALLOW_MULTI`，新 release 实例会按正常单实例规则等待全局互斥锁（`--after-update` 最多等 20s 后自行退出），因此**全量五场景门禁要求跑前没有任何正式 release 实例在运行**。最终候选在跑时，先用正常退出握手（隐藏壳窗 `WM_CLOSE`，等待壳与绘制进程落盘自退、退出码 0）停掉正式实例，再运行本脚本；此时脚本检测不到非沙箱实例，不会强停任何进程，跑完也不会自动拉回，需再正常启动最终 release exe 并核对壳/子进程存活且 Responding=True。
 - **不要用 `--no-restore` 跑最终五场景门禁**：它不会停正式实例，调试沙箱可因 `MC_ALLOW_MULTI` 并存，但 `good` 替换成的 release 新版会被正在运行的正式实例挡在单实例锁外而退出，实测表现为 `good` FAIL（其余拒绝类可 PASS）。该开关只适合在不干扰正式实例的前提下单独调试 `badsig`/`badsha`/`badzip`/`readonly`。不带 `--no-restore` 的默认模式若检测到正式实例会按 PID 树强停它并在结束时拉回，不符合最终候选“正常落盘退出”的口径，所以最终验证应先正常退出正式实例再跑默认模式。
-- 脚本内部依赖同目录 `mc_update_test_server.py`；运行期间不要同时跑其它会调用 `--no-restore` 以外清理逻辑的实例测试。
+- 脚本内部依赖同目录 `mc_update_test_server.py`；每轮启动假服务器前会清理命令行含 `mc_update_test_server` 的遗留 Python 服务器，因此不要与另一轮 E2E 并发运行。
 
 ### 3. `mc_update_test_server.py` — 假 GitHub API（E2E 内部助手）
 
@@ -62,8 +62,8 @@ python tools/verify/mc_rel_check.py
 python tools/verify/mc_rel_check.py <release_id> v0.1.7
 ```
 
-- **输入**：环境变量 `GH_TOK`；本地 annotated tag（必须指向发布提交）；`src-tauri/Cargo.toml` 版本；`src-tauri/src/update.rs` 的 `PUBKEY_B64`；本地 `.release/<version>/MiniCard-v<version>-win-x64.zip` 与 `latest.json`（由 `mc_pack_release.py` 产出）；`src-tauri/target/release/mini-card.exe`。脚本用上述本机 release exe 与本地包作为期望值现场推导，不手抄旧哈希。
-- **核对**：GitHub 上对应 draft/release 的 `tag_name` 与 `target_commitish` 指向发布提交；资产恰为 `[zip, latest.json]` 且大小与本地一致；远端 zip SHA-256 == 本地清单 == 本地发布 exe 所在包；远端 `latest.json` 与本地逐字段一致且 `version/tag/size/sha256/pubkey` 自洽；Ed25519 签名可用 `latest.json` 公钥（应等于 `update.rs` 内公钥）验过；包内 exe 哈希 == 本地 release exe。
+- **输入**：环境变量 `GH_TOK`；本地 annotated tag（必须指向发布提交）；`src-tauri/Cargo.toml` 版本；`src-tauri/src/update.rs` 的 `PUBKEY_B64`；本地签名包与清单（由 `mc_pack_release.py` 产出）：优先读 `.release/<version>/dist/MiniCard-v<version>-win-x64.zip` 与 `dist/latest.json`（`0.1.7` 发版目录即如此），该目录没有产物时回退读 `.release/<version>/` 下同名产物（`mc_pack_release.py` 省略 outdir 时的默认位置）；`src-tauri/target/release/mini-card.exe`。脚本用上述本机 release exe 与本地包作为期望值现场推导，不手抄旧哈希。
+- **核对**：GitHub 上对应 draft/release 的 `tag_name` 指向本地 tag，`target_commitish` 解析后的提交等于该 tag 指向的发布提交（接受完整 SHA、本地可解析的短 SHA/分支或 tag 名，以及仅远端可见时经 GitHub commits 只读 API 解析的 ref）；资产恰为 `[zip, latest.json]` 且大小与本地一致；远端 zip SHA-256 == 本地清单 == 本地发布 exe 所在包；远端 `latest.json` 与本地逐字段一致且 `version/tag/size/sha256/pubkey` 自洽；Ed25519 签名可用 `latest.json` 公钥（应等于 `update.rs` 内公钥）验过；包内 exe 哈希 == 本地 release exe。
 - **输出**：逐项打印本地/远端摘要，全部通过打印 `ALL RELEASE CHECKS PASS` 并退出 0；缺 `GH_TOK`、缺本地 tag、任何不一致都会断言失败非零退出。
 - **凭证边界**：只做 GitHub API 的读取核对，不上传、不修改 Release、不打 tag；`GH_TOK` 只从环境注入，本仓库不保存 token。
 

@@ -6,7 +6,8 @@
     GH_TOK=<token> python tools/verify/mc_rel_check.py [release_id] [tag]
 
 期望值全部现场推导，不手抄：
-  - zip / latest.json 取 .release/<version>（先跑 mc_pack_release.py 打过包）
+  - zip / latest.json 优先取 .release/<version>/dist（mc_pack_release.py 传入 outdir）；
+    该目录没有产物时回退 .release/<version>（mc_pack_release.py 省略 outdir 的默认输出）
   - exe 取 CARGO_TARGET_DIR/release 或 src-tauri/target/release、版本取 src-tauri/Cargo.toml、
     commit 取本地 tag 指向的提交（A1 起去 Tauri，版本单一来源 = Cargo.toml）
   - 公钥从 src-tauri/src/update.rs 的 PUBKEY_B64 抽取（信任根口径）
@@ -25,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -71,6 +73,35 @@ def release_exe():
     return os.path.join(rel, "mini-card.exe")
 
 
+def local_artifact_dir(ver, zip_name):
+    """本地候选目录：优先 .release/<ver>/dist，其次 .release/<ver>（保留时须含 zip 与 latest.json）。"""
+    base = os.path.join(ROOT, ".release", ver)
+    for d in (os.path.join(base, "dist"), base):
+        if os.path.isfile(os.path.join(d, zip_name)) and os.path.isfile(os.path.join(d, "latest.json")):
+            return d
+    return None
+
+
+def target_matches_commit(raw, commit):
+    """target_commitish 可以是提交 SHA、短 SHA 或分支名；只有解析结果等于 tag 指向的提交才算匹配。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return False
+    if raw == commit:
+        return True
+    r = subprocess.run(["git", "-C", ROOT, "rev-parse", "--verify", "--quiet", "%s^{commit}" % raw],
+                       capture_output=True, text=True)
+    if r.returncode == 0:
+        return r.stdout.strip() == commit
+    # 只在本地无法解析时（如仅远端存在的分支/短 SHA）用 GitHub commits API 只读解析；任何失败按不匹配处理。
+    try:
+        info = req("GET", "%s/commits/%s" % (API, urllib.parse.quote(raw, safe="")))
+        return info.get("sha") == commit
+    except Exception as e:
+        print("target_commitish 无法解析为提交：%r（%s）" % (raw, type(e).__name__))
+        return False
+
+
 def main():
     assert TOK, "缺 GH_TOK"
     args = sys.argv[1:]
@@ -89,10 +120,11 @@ def main():
     assert os.path.exists(exe_path), "找不到 release exe：%s（检查 CARGO_TARGET_DIR / 是否已 release 构建）" % exe_path
     exe_sha = sha256_file(exe_path)
     zip_name = "MiniCard-v%s-win-x64.zip" % ver
-    local_dir = os.path.join(ROOT, ".release", ver)
+    local_dir = local_artifact_dir(ver, zip_name)
+    assert local_dir, (
+        "先跑 mc_pack_release.py：在 .release/%s/dist 或 .release/%s 找不到 %s 与 latest.json" % (ver, ver, zip_name))
     zip_path = os.path.join(local_dir, zip_name)
     man_path = os.path.join(local_dir, "latest.json")
-    assert os.path.exists(zip_path), "先跑 mc_pack_release.py：找不到 " + zip_path
     zip_sha = sha256_file(zip_path)
     zip_size = os.path.getsize(zip_path)
     man = json.load(open(man_path, encoding="utf-8"))
@@ -113,7 +145,8 @@ def main():
     print("release %d | tag_name=%s | draft=%s | target=%s" % (
         rel["id"], rel["tag_name"], rel["draft"], rel["target_commitish"][:9]))
     assert rel["tag_name"] == tag, "tag_name 不是 %s（force 移 tag 后要 PATCH 绑回）" % tag
-    assert rel["target_commitish"] == commit, "target_commitish 不是当前 HEAD"
+    assert target_matches_commit(rel.get("target_commitish"), commit), (
+        "target_commitish=%r 未指向本地 tag %s 的提交 %s" % (rel.get("target_commitish"), tag, commit))
 
     assets = {a["name"]: a for a in rel["assets"]}
     assert set(assets) == {zip_name, "latest.json"}, "资产清单不是 [zip, latest.json]: %s" % sorted(assets)

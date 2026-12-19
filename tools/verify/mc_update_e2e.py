@@ -26,14 +26,16 @@
     （update.rs 在下载前查目录可写；此阶段只剩该检查能让它停下且不下载）
 
 前提处理（旧脚本 kill_all 口径的原生版）：开跑前若检测到非沙箱的 mini-card.exe 在跑
-（正式 release 实例，属预期占用），打印日志后停机它与其 minicard-bin 子进程（按 pid 树杀，
+（正式 release 实例，属预期占用），默认模式打印日志后停机它与其 minicard-bin 子进程（按 pid 树杀，
 只动被检测到的 pid），全部场景结束（含异常 finally）时用 release exe 路径拉回正式实例并核验列进程在。
---no-restore 关闭这对停机/拉回（沙箱靠 MC_ALLOW_MULTI 与正式实例并存；此时 good 的单实例锁
-等待回归护栏变弱，见 bench-f0-report.md 遗留）。
+--no-restore 关闭这对停机/拉回。最终候选做发版门禁时，应先让它走正常退出握手落盘退出，再跑默认完整
+五场景；不要用默认模式强停正式实例，也不要用 --no-restore 在正式实例仍持锁时期待 good 通过。
 
 注意：沙箱子进程环境会被 good 场景拉起的新版 release 实例继承（MC_ALLOW_MULTI 等），
-release 构建忽略全部 MC_UPDATE_* 钩子，不会二次自动安装；但 MC_ALLOW_MULTI 会绕过新版
-的单实例锁等待，故 26s 判据此版只验「新版起来且活着」，不再能验「等锁不自杀」全语义（遗留注）。
+release 构建忽略全部 MC_UPDATE_* 钩子，不会二次自动安装；release 同样忽略仅 debug 的 MC_ALLOW_MULTI，
+新版 release 按正常单实例规则等待全局互斥锁（--after-update 最多等 20s 后自行退出）。因此若跑前有正式
+release 实例在运行，good 会在替换后因看不到仍存活的沙箱新版而 FAIL（2026-12-19 实测 4/5）；完整五场景
+要求正式实例不在运行时执行默认模式（运行细节见 tools/verify/README.md）。
 
 用法（在仓库根目录）：python tools/verify/mc_update_e2e.py [good|badsig|badsha|badzip|readonly ...] [--no-restore]
 不带场景默认全跑五场景。隔离工作目录为 .release/<version>/e2e（本地忽略）；
