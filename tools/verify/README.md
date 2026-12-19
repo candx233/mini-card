@@ -29,7 +29,7 @@ python -m py_compile tools/verify/mc_pack_release.py
 
 ```powershell
 python tools/verify/mc_update_e2e.py
-# 已有一个正式实例在跑、希望保持它不动时（沙箱靠 debug-only MC_ALLOW_MULTI 并存）：
+# 只调试拒绝类场景、且明确不要求 good 通过时，可保留正式实例：
 python tools/verify/mc_update_e2e.py --no-restore
 # 只跑某几个场景：
 python tools/verify/mc_update_e2e.py good badsha
@@ -39,7 +39,8 @@ python tools/verify/mc_update_e2e.py good badsha
 - **隔离配置**：工作目录固定在仓库 `.release/<version>/e2e/`（`WORK`），其中 `sandbox/` 是沙箱可执行目录，`cfg_<场景>/` 是隔离配置目录，`req_<场景>.log` 是假 API 请求日志，`result_<场景>.txt` 是自动安装结果文件。沙箱用 `MC_CONFIG_DIR` 指向隔离目录、用 `MC_LIVE_INSTANCE` 区分并行实例后缀，**不会**读写真实 `%APPDATA%\mini-card\` 的用户配置，也不会把测试配置复制进去。假 API 只监听 `127.0.0.1` 的随机高位端口，不访问真实 GitHub。
 - **输出**：对每个场景打印 `[PASS]/[FAIL]`、结果文件原文、假服务器收到的请求、沙箱 exe 哈希与各项判据；结尾 `总计：N/5 场景通过`。全部通过退出 0，否则退出 1。
 - **场景**：`good`（替换后沙箱 exe == 假包内 release exe、26s 后沙箱新实例仍存活、隔离 `cards.toml` 的卡片位置与 `dock.toml` 自建条目保留）；`badsig`（签名坏，下载前拒绝）；`badsha`（清单 sha 改坏后用同一把真钥重签，验签通过并下载，最终由 sha256 比对拒绝）；`badzip`（服务字节被改坏，下载后 sha256 拒绝）；`readonly`（沙箱目录只读，提前报目录不可写）。拒绝类四个场景都要求沙箱 exe 未被改动。
-- **正式实例**：默认情况下若检测到非沙箱的 `mini-card.exe`，脚本会按 PID 树停掉它，结束（含异常 finally）后用 release exe 拉回；`--no-restore` 关闭这一停机/拉回行为。发版重建后的最终验证建议用 `--no-restore` 保留正在运行的正式候选。
+- **正式实例与单实例锁（跑前必读）**：`good` 分支会把沙箱 exe 换成**最终 release exe** 并验证它 26s 后仍存活。release 构建忽略仅 debug 的 `MC_ALLOW_MULTI`，新 release 实例会按正常单实例规则等待全局互斥锁（`--after-update` 最多等 20s 后自行退出），因此**全量五场景门禁要求跑前没有任何正式 release 实例在运行**。最终候选在跑时，先用正常退出握手（隐藏壳窗 `WM_CLOSE`，等待壳与绘制进程落盘自退、退出码 0）停掉正式实例，再运行本脚本；此时脚本检测不到非沙箱实例，不会强停任何进程，跑完也不会自动拉回，需再正常启动最终 release exe 并核对壳/子进程存活且 Responding=True。
+- **不要用 `--no-restore` 跑最终五场景门禁**：它不会停正式实例，调试沙箱可因 `MC_ALLOW_MULTI` 并存，但 `good` 替换成的 release 新版会被正在运行的正式实例挡在单实例锁外而退出，实测表现为 `good` FAIL（其余拒绝类可 PASS）。该开关只适合在不干扰正式实例的前提下单独调试 `badsig`/`badsha`/`badzip`/`readonly`。不带 `--no-restore` 的默认模式若检测到正式实例会按 PID 树强停它并在结束时拉回，不符合最终候选“正常落盘退出”的口径，所以最终验证应先正常退出正式实例再跑默认模式。
 - 脚本内部依赖同目录 `mc_update_test_server.py`；运行期间不要同时跑其它会调用 `--no-restore` 以外清理逻辑的实例测试。
 
 ### 3. `mc_update_test_server.py` — 假 GitHub API（E2E 内部助手）
@@ -70,4 +71,5 @@ python tools/verify/mc_rel_check.py <release_id> v0.1.7
 
 - 上述自动化门禁**不可用豁免顶掉**：打包非零、单测有 failed、P0 自动化失败、更新 E2E 非 5/5、清单/签名/远端一致性任一失败，立即停止发版流程并修复根因；不得用旧包、旧哈希或手工改写清单绕过。
 - 仅人工/物理硬件验证可按发布清单记录为“未验—用户豁免（2026-12-19）”，自动化结果必须如实记录为实际运行值。
+- 失败即停也意味着不能把失败的 E2E 运行改写成 PASS：保留失败日志、定位是产品缺陷还是台架前置条件，再按正确前置条件在最终候选上重跑，只有实跑达到 5/5 才进入发布记录。
 - 最后公开 GitHub Release 必须由用户本人操作；代理与这些脚本都不执行公开动作。
