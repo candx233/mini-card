@@ -1,6 +1,6 @@
 # Mini Card
 
-> Rust 原生自绘的 Windows 桌面玻璃卡片。
+> Rust 原生自绘的 Windows 桌面玻璃卡片+dock。
 
 **当前版本：`0.1.7` （纯 Win32 壳，零 Tauri / WebView2 依赖）。**
 
@@ -8,6 +8,7 @@
 
 ## 样式展示
 版本持续更新，样式可能已经发生变化
+为什么不换新图？因为lazy...
 
 <img src="https://img.candx.cn/blog/minicard/cards.png" width="820" alt="桌面卡片：桌面时钟 / 天气 / 性能监控 / 磁盘容量 / 网络速率 / 番茄钟">
 
