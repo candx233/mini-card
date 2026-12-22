@@ -4,7 +4,7 @@
 //! 壳窗给的图标矩形（物理 px）→ 按任务栏所在边算锚点（上/下/左/右四向）→
 //! 在**专用线程**里跑阻塞模态（不阻塞壳 UI 线程）→ `PostMessage(WM_APP_TRAY_PICK)` 回壳窗执行。
 //!
-//! 0.1.5 的实现是 `tray_menu.rs` + `web/menu.html`（WebView2 窗口）；0.1.6 起运行时不再创建
+//! 旧 WebView 版（已删除）的实现是 `tray_menu.rs` + `web/menu.html`（WebView2 窗口，0.1.5）；0.1.6 起运行时不再创建
 //! 任何 WebView 窗口，菜单文字也统一走 v4 栅格（与卡片/Dock 同一条）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +18,7 @@ use minicard_menu::{Anchor, Item, BOX_W};
 
 /// 菜单项文案（顺序 = 返回下标 = 动作）。
 pub const ITEMS: [&str; 2] = ["显示主窗口", "退出 Mini Card"];
-/// 菜单盒与托盘图标之间的间隙（DIP，`web/menu.html` 的 `bottom: calc(100% + 8px)`）。
+/// 菜单盒与托盘图标之间的间隙（DIP，沿用旧 WebView 版（已删除）的 `web/menu.html` 的 `bottom: calc(100% + 8px)`）。
 pub const GAP: f32 = 8.0;
 /// 菜单项下标（壳窗 `WM_APP_TRAY_PICK` 的 wParam）。
 pub const PICK_SHOW: usize = 0;

@@ -1,9 +1,9 @@
-//! P0 验收（`docs/shell-plan-v1.md` §3.5）：**配置拆文件 + 壳↔绘制意图队列**的进程级验收。
+//! P0 验收：**配置拆文件 + 壳↔绘制意图队列**的进程级验收。
 //!
 //! 三个用例都真的起子进程（测试二进制 spawn 自己，靠环境变量进 worker 分支），
 //! 因为要验的东西（丢更新 / 半截文件）只在**两个真实进程并发**时才出现：
 //!
-//! | 用例 | 计划 §3.5 | 验什么 |
+//! | 用例 | 原验收条目 | 验什么 |
 //! |---|---|---|
 //! | `two_processes_200_rounds_keep_both_sides` | 第 1 条 | 绘制 200 轮写位置（自己的 cards.toml）+ 壳 200 轮切启用（只能发 inbox 意图），结束后两边改动都在、队列已清空 |
 //! | `old_single_file_structure_does_lose_updates` | 第 2 条 | 同一场景走 0.1.5 的「整文件读-改-写」必然丢更新 —— 证明第 1 条不是自证 |
@@ -11,6 +11,10 @@
 //!
 //! `MC_CONFIG_DIR` 是**进程级**环境变量，所以三个用例在文件级 `LOCK` 上串行化；
 //! 子进程是独立进程，各自用自己的 `MC_CONFIG_DIR`，不碰这把锁。
+
+// 本文件验收的是分段文件 + inbox 意图队列；回退到旧单文件后这些协议不启用，由两个
+// legacy_config_*_hot_reload 集成文件分别覆盖运行期与 feature 模式。
+#![cfg(not(feature = "legacy_config"))]
 
 use std::ffi::OsString;
 use std::fs;
@@ -28,7 +32,7 @@ use minicard_core::store::{INBOX_DIR, LEGACY_FILE};
 /// 子进程里不要碰它（它们各自有独立的进程环境）。
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// 用例 1 / 用例 2 的轮数（计划 §3.5 第 1、2 条都写「200 轮」）
+/// 用例 1 / 用例 2 的轮数（两条验收都要求「200 轮」）
 const ROUNDS: usize = 200;
 /// 用例 2 每个子进程的轮数
 const OLD_ROUNDS: u32 = 200;
@@ -230,7 +234,7 @@ fn shell_worker() {
             c.cards.len()
         );
         let j = i % 3;
-        // 计划 §3.5 第 1 条：「一边循环切换卡片启用（壳写 inbox）」。
+        // 验收条款 1：「一边循环切换卡片启用（壳写 inbox）」。
         // 必须是「翻到与刚读到的值相反」：`enabled = true` 落在已经启用的卡上没有差量，
         // 产不出意图（意图 = 载入快照 → 当前值的差量），那就证明不了壳走的是意图。
         c.cards[j].enabled = !c.cards[j].enabled;
@@ -295,7 +299,7 @@ fn render_worker() {
         );
         c.cards[i % 3].pos = [i as f32, (i % 2) as f32];
         c.save().expect("绘制 save 失败");
-        // 模拟绘制进程每拍热载：每轮吃一次 inbox（计划 §3.3 规则 2）。
+        // 模拟绘制进程每拍热载：每轮吃一次 inbox。
         let mut c2 = Config::load();
         applied_total += c2.poll_inbox().expect("绘制 poll_inbox 失败");
     }
@@ -321,7 +325,7 @@ fn render_worker() {
     eprintln!("[绘制] {ROUNDS} 轮写位置完成，共吃掉 {applied_total} 条意图");
 }
 
-/// 计划 §3.5 第 1 条：两个真实进程并发 200 轮，**两边改动都在**。
+/// 验收条款 1：两个真实进程并发 200 轮，**两边改动都在**。
 #[test]
 fn two_processes_200_rounds_keep_both_sides() {
     // ── 子进程分支 ──
@@ -478,7 +482,7 @@ fn two_processes_200_rounds_keep_both_sides() {
         );
     }
 
-    // ── 断言 3：意图队列已清空（§3.3 规则 2：消费成功即删；不该有 failed）──
+    // ── 断言 3：意图队列已清空（消费成功即删；不该有 failed）──
     let pending = inbox_names(&dir);
     assert!(
         pending.is_empty(),
@@ -549,7 +553,7 @@ fn read_legacy_retry(path: &Path, round: u32) -> toml::Table {
     panic!("第 {round} 轮：200ms 内没读到一份完整的旧结构 config.toml");
 }
 
-/// 计划 §3.5 第 2 条：同样两个进程、同样 200 轮，旧结构**必须**丢更新。
+/// 验收条款 2：同样两个进程、同样 200 轮，旧结构**必须**丢更新。
 ///
 /// 这条是**对照**：如果旧结构这一轮居然一个更新都没丢，说明本文件里的「丢更新」用例
 /// 对竞态不敏感，第 1 条的通过就没有说服力 —— 所以这种情况要判失败。
@@ -642,7 +646,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// 计划 §3.5 第 4 条：进程在 `save()` 中途被强杀，**不许留下半截 toml**（`tmp → rename`）。
+/// 验收条款 4：进程在 `save()` 中途被强杀，**不许留下半截 toml**（`tmp → rename`）。
 ///
 /// 判据：
 /// 1. 目录里每个 `*.toml` 都能被 `toml` 完整解析（半截文件会解析失败）；

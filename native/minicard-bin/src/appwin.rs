@@ -367,6 +367,7 @@ fn pick_item<'a>(wins: &'a [WinRow], key: &str, want_visible: bool) -> Option<&'
 }
 
 /// 同一档里按「像主窗」从高到低排（隐藏窗要逐个试，见 `activate_item`）
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 fn ranked_item<'a>(wins: &'a [WinRow], key: &str, want_visible: bool) -> Vec<&'a WinRow> {
     let stem = item_stem(key);
     let title_keys: &[String] = if stem.is_empty() {
@@ -424,7 +425,7 @@ fn activate_visible(w: &WinRow) -> &'static str {
     "activated"
 }
 
-/// 抢前台四连兜底（与 `src-tauri/src/dock.rs:784-851` 同口径）：
+/// 抢前台四连兜底（与旧 Tauri 壳的 Dock 激活路径同口径）：
 /// SetForegroundWindow → AttachThreadInput → 合成 ALT → SwitchToThisWindow；
 /// 全败抬到 z 顶 + 闪任务栏。返回值 = 是否真拿到前台。
 fn raise_window(hwnd: isize) -> bool {
@@ -667,6 +668,7 @@ fn paints_content(hwnd: isize) -> Option<u32> {
 }
 
 /// 验收钩子：量一个窗口「有没有内容」——`Some(墨迹率 %)`；`None` = 量不了。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 pub fn probe_content(hwnd: isize) -> Option<u32> {
     paints_content(hwnd)
 }
@@ -680,6 +682,7 @@ pub fn probe_content(hwnd: isize) -> Option<u32> {
 /// 全是空壳就什么都不显示，**绝不**借机再启动一个实例。
 pub fn click(item_path: &str, args: &str) -> String {
     // 验收钩子：模拟「打开要很久」的条目（不真启动应用），用来量点击期间帧是否还在走
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     if let Ok(ms) = std::env::var("MC_DOCK_SLOW") {
         if let Ok(ms) = ms.parse::<u64>() {
             std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -727,49 +730,56 @@ fn activate_item(key: &str) -> Option<&'static str> {
 
     // ② 只有隐藏窗（应用关到托盘）：默认不激活死窗，回 None 让 `click()` 启动新实例。
     //    需要旧的「拉起隐藏窗」行为做 A/B 时，设 MC_DOCK_ACTIVATE_HIDDEN=1。
-    if std::env::var("MC_DOCK_ACTIVATE_HIDDEN").is_err() {
-        return None;
-    }
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    {
+        if std::env::var("MC_DOCK_ACTIVATE_HIDDEN").is_err() {
+            return None;
+        }
 
-    // ③ 旧路径（默认停用）：按「像主窗」排序后逐个拉起、验内容
-    let cands = ranked_item(&wins, key, false);
-    if cands.is_empty() {
-        return None;
-    }
-    for w in cands {
-        unsafe {
-            let cmd = if w.iconic { SW_RESTORE } else { SW_SHOW };
-            let _ = ShowWindow(HWND(w.hwnd as *mut _), cmd);
+        // ③ 旧路径（默认停用）：按「像主窗」排序后逐个拉起、验内容
+        let cands = ranked_item(&wins, key, false);
+        if cands.is_empty() {
+            return None;
         }
-        // ⚠️ 先抢前台、再验内容（2026-11-29 实测）：QQ 藏到托盘后窗口是「挂起」的，
-        // 只 SW_SHOW 不激活时 PrintWindow 读到整块空白（墨迹 0%），会把它误判成空壳藏回去；
-        // 到前台后 Electron 才恢复绘制（同一窗口墨迹 63%）。顺序反了 = 点了 QQ 什么都不出来。
-        let fg = raise_window(w.hwnd);
-        // 给 Electron 一帧时间把内容画出来（与 `activate_app` 同一口径）
-        std::thread::sleep(Duration::from_millis(180));
-        let mut ink_seen = None;
-        if let Some(ink) = paints_content(w.hwnd) {
-            if ink < 3 {
-                unsafe {
-                    let _ = ShowWindow(HWND(w.hwnd as *mut _), SW_HIDE);
-                }
-                minicard_shell::mlog!(
-                    "dock 点击：{key} 隐藏窗 hwnd={} 是空壳（墨迹 {ink}%），跳过",
-                    w.hwnd
-                );
-                continue;
+        for w in cands {
+            unsafe {
+                let cmd = if w.iconic { SW_RESTORE } else { SW_SHOW };
+                let _ = ShowWindow(HWND(w.hwnd as *mut _), cmd);
             }
-            ink_seen = Some(ink);
+            // ⚠️ 先抢前台、再验内容（2026-11-29 实测）：QQ 藏到托盘后窗口是「挂起」的，
+            // 只 SW_SHOW 不激活时 PrintWindow 读到整块空白（墨迹 0%），会把它误判成空壳藏回去；
+            // 到前台后 Electron 才恢复绘制（同一窗口墨迹 63%）。顺序反了 = 点了 QQ 什么都不出来。
+            let fg = raise_window(w.hwnd);
+            // 给 Electron 一帧时间把内容画出来（与 `activate_app` 同一口径）
+            std::thread::sleep(Duration::from_millis(180));
+            let mut ink_seen = None;
+            if let Some(ink) = paints_content(w.hwnd) {
+                if ink < 3 {
+                    unsafe {
+                        let _ = ShowWindow(HWND(w.hwnd as *mut _), SW_HIDE);
+                    }
+                    minicard_shell::mlog!(
+                        "dock 点击：{key} 隐藏窗 hwnd={} 是空壳（墨迹 {ink}%），跳过",
+                        w.hwnd
+                    );
+                    continue;
+                }
+                ink_seen = Some(ink);
+            }
+            minicard_shell::mlog!(
+                "dock 点击：{key} 隐藏窗 hwnd={} 已显示并到前台={fg}（墨迹 {ink_seen:?}%）",
+                w.hwnd
+            );
+            return Some("activated");
         }
-        minicard_shell::mlog!(
-            "dock 点击：{key} 隐藏窗 hwnd={} 已显示并到前台={fg}（墨迹 {ink_seen:?}%）",
-            w.hwnd
-        );
+        // 全是空壳：宁可什么都不显示，也不能借机再启动一个实例（同 `activate_app`）
+        minicard_shell::mlog!("dock 点击：{key} 只有空壳隐藏窗，放弃显示（不重开实例）");
         return Some("activated");
     }
-    // 全是空壳：宁可什么都不显示，也不能借机再启动一个实例（同 `activate_app`）
-    minicard_shell::mlog!("dock 点击：{key} 只有空壳隐藏窗，放弃显示（不重开实例）");
-    Some("activated")
+    #[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+    {
+        None
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -1078,6 +1088,7 @@ mod tests {
 
     /// Dock 点击：QQ 关到托盘（顶层窗全隐藏）时按**目标 exe** 选主窗 —— 旧实现只枚举
     /// 可见窗，匹配不到就 ShellExecute，于是「点开 QQ 还是新开 QQ」（2026-11-29 用户报）。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     #[test]
     fn 点图标优先激活隐藏主窗() {
         let key = r"e:\qq\qq.exe";

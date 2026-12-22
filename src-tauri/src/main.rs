@@ -6,13 +6,13 @@
 //! （`minicard-bin` 子进程）与托盘右键菜单（`tray_menu_native`）全部是 Rust 原生 D2D 自绘。
 //! 壳用自建 `GetMessageW` 泵与普通隐藏窗负责系统集成（`shell.rs`）；配置按所有权拆成
 //! `settings/window/cards/dock/runtime.toml`（`minicard_core::store`）——
-//! 壳只写前两个，卡片/Dock 的改动走 `inbox/` 意图交给绘制进程（docs/shell-plan-v1.md §3）。
+//! 壳只写前两个，卡片/Dock 的改动走 `inbox/` 意图交给绘制进程。
 
 // 配置与采样快照已抽到 `native/minicard-core`（自绘卡进程共用同一份实现）。
 // `pub use` 而不是 `mod`：`crate::config::…` / `crate::data::…` 的引用一处都不用改。
 pub use minicard_core::{config, data};
 
-/// 发布防呆标记：`docs/verify/mc_pack_release.py` 在 exe 里搜 `APPDATAmini-card<版本>`，
+/// 发布防呆标记：`tools/verify/mc_pack_release.py` 在 exe 里搜 `APPDATAmini-card<版本>`，
 /// 确认编进 exe 的是本次版本（不是上一版产物）。版本唯一来源 = `src-tauri/Cargo.toml`。
 /// 0.1.6 删掉 `web/` 后二进制里不再天然出现这段相邻字符串，所以显式留一个；
 /// main() 里用 `black_box` 引用一次，保证它不会被优化掉。
@@ -20,12 +20,13 @@ pub(crate) const VERSION_MARK: &str = concat!("APPDATAmini-card", env!("CARGO_PK
 
 /// 原生绘制进程的发布期内嵌。
 ///
-/// release 构建时 `build.rs` 把 `native/minicard-bin/target/release/minicard-bin.exe`
-/// 写进 `OUT_DIR/native/assets.rs`；首次启动解到
+/// release 构建时 `build.rs` 把同一 workspace target 目录里的 `release/minicard-bin.exe`
+/// 写进 `OUT_DIR/native/assets.rs`（由 `cargo xtask build-release` 保证先构建 native 且源码新鲜）；
+/// 首次启动解到
 /// `%APPDATA%\mini-card\native\<版本>\`。这样 0.1.1 的旧更新器只换主 exe 也不会
 /// 出现「没有绘制进程、九张卡全没」；debug 构建拿到空常量，走开发态路径。
 ///
-/// 2026-12-10：主窗只用 400（docs/typography-system.md v3），不请求 500/600/700，
+/// canonical v4（docs/typography-system.md）：主窗只用 400，不请求 500/600/700，
 /// 也不内嵌 MiSans；同一角色（正文/说明）始终是同一个字面，层级靠字号和颜色。
 /// 卡片侧同口径 §6，唯一字重例外是时钟大数字 72/600。
 mod native_embed {
@@ -183,7 +184,7 @@ fn locate_native(mut cfg: Config, id: &str) -> bool {
             }
         }
     }
-    // 短暂置顶当作「高亮」：原生卡没有前端 __flash 圈，用户看到的是卡片跳出来
+    // 短暂置顶当作「高亮」：原生卡没有旧 WebView 前端（已删除）的 __flash 圈，用户看到的是卡片跳出来
     unsafe {
         let _ = SetWindowPos(
             h,
@@ -613,7 +614,7 @@ fn anchor_hwnd() -> *mut core::ffi::c_void {
     f
 }
 
-/// 补上 WS_EX_NOACTIVATE（tao 每次整份重写 exstyle 后由 WM_STYLECHANGING 兜回）
+/// 补上 WS_EX_NOACTIVATE（外部样式重写后仍由 WM_STYLECHANGING 兜回）
 fn ensure_noactivate(card: *mut core::ffi::c_void) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
@@ -653,8 +654,8 @@ fn apply_desktop_zorder(card: *mut core::ffi::c_void) {
 /// 主窗只负责持有句柄，配置以 store 里的五个段文件为真源（壳只拥有 settings/window）。
 static NATIVE_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
-/// 找绘制进程的可执行文件：开发态在 native/minicard-bin/target/debug，
-/// 装好的版本跟主程序同目录（`minicard-cards.exe`）。
+/// 找绘制进程的可执行文件：装好的版本跟主程序同目录（`minicard-bin.exe` /
+/// 旧名 `minicard-cards.exe`）；workspace 开发态两进程都在 `target/<profile>/`。
 fn native_cards_exe() -> Option<PathBuf> {
     // 发布版：绘制进程内嵌在主 exe，首次启动已解到 APPDATA（旧更新器只换主 exe 也能用）
     if let Some(p) = native_embed::ensure() {
@@ -663,14 +664,20 @@ fn native_cards_exe() -> Option<PathBuf> {
         }
     }
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let cands = [
-        exe_dir.join("minicard-bin.exe"),
-        exe_dir.join("minicard-cards.exe"),
-        // 开发态：优先 release 版绘制进程（帧循环 60fps，debug 版明显吃 CPU）
-        exe_dir.join("../../../native/minicard-bin/target/release/minicard-bin.exe"),
-        exe_dir.join("../../../native/minicard-bin/target/debug/minicard-bin.exe"),
-        exe_dir.join("../../native/minicard-bin/target/debug/minicard-bin.exe"),
-    ];
+    let local_native = exe_dir.join("minicard-bin.exe");
+    let legacy_native = exe_dir.join("minicard-cards.exe");
+    // debug 壳位于 target/debug；优先复用同 workspace 的 release native
+    // （帧循环 60fps，debug 版明显吃 CPU），没有 release 时才退回同目录 debug 版。
+    let is_debug_target = exe_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("debug"));
+    let release_native = exe_dir.join("../release/minicard-bin.exe");
+    let cands = if is_debug_target {
+        [release_native, local_native, legacy_native]
+    } else {
+        [local_native, legacy_native, release_native]
+    };
     cands.into_iter().find(|p| p.exists())
 }
 
@@ -799,7 +806,7 @@ pub(crate) fn flush_native_cards() {
 
 /// 收掉绘制进程：**先让它在自己的线程里落盘、自己退出**，超时才强杀。
 ///
-/// P0 报告 §6.2（计划 §4.2-5）：以前这里直接 `kill()` —— 进程在初始化时就死了，
+/// P0 退出握手的约定：以前这里直接 `kill()` —— 进程在初始化时就死了，
 /// `cfg` 里「拖动中 / 刚改完还没写回」的那点状态就丢了，而且没有任何握手能确认
 /// 「它写完了」。现在的顺序是：
 ///   ① PostMessage(落盘并退出) ② 等它自己退（≤`FLUSH_EXIT_WAIT_MS`）
@@ -933,7 +940,7 @@ fn main() {
     let weather_seed = weather_service.clone();
     native_main::install_data_sources(snap, weather_service);
 
-    // ④ P0（shell-plan-v1 §3）：壳是 settings/window 唯一写者；角色必须在第一次 Config::load
+    // ④ 壳是 settings/window 唯一写者；角色必须在第一次 Config::load
     // 之前声明，否则迁移会按 Standalone 把绘制进程的 cards/dock/runtime 也写了。
     minicard_core::config::set_role(minicard_core::config::Role::Shell);
     match Config::ensure_migrated() {

@@ -1,6 +1,6 @@
 //! WUC（`Windows.UI.Composition`）合成根：窗口的**唯一**合成方式。
 //!
-//! 方案见 `docs/composition-wuc-plan.md`。我们在 2026-12-05 把它定为唯一实现：
+//! 以下 WUC 合成方案自 2026-12-05 起被定为唯一实现（原方案文档未入库）：
 //!   * 合成根 = `DesktopWindowTarget` + 视觉树；内容 = 我们自己的 `CreateSwapChainForComposition` 交换链；
 //!   * 背板 = `CreateBackdropBrush`（采窗口背后的**实时合成结果**）+ 自建 GaussianBlur(σ) + 圆角几何裁剪；
 //!   * 动态壁纸（Wallpaper Engine 等）能直接透进玻璃（G2′ 真机已确认），不需要壁纸切片兜底。
@@ -245,7 +245,7 @@ pub const ADAPTIVE_AMPLITUDE: f32 = 0.42;
 /// 限亮曲线指数 p：只雕中间调（纯色/纯白格与 p 无关），1.1 为 D0 推荐折中。
 pub const ADAPTIVE_EXPONENT: f32 = 1.1;
 /// 最坏背板（纯白 underlay、纱 α=0）经限亮曲线后的 WCAG 相对亮度 Y≈0.147。
-/// 白字 token 对比度验收的统一最坏底（`docs/bench-d0-report.md` §3）。
+/// 白字 token 对比度验收的统一最坏底（D0 台架实测标定）。
 pub const ADAPTIVE_WORST_BG_Y: f32 = 0.147;
 
 /// 浅玻璃统一曲线（修订八）：`C_out = LIFT_AMPLITUDE·C + LIFT_OFFSETS_8[通道]/255`
@@ -308,7 +308,7 @@ fn tone_color_matrix(mode: BackdropMode) -> [f32; 20] {
     ]
 }
 
-/// GammaTransfer 描述节点（照 D0 台架 `effect.rs` 的官方常量口径）：
+/// GammaTransfer 描述节点（按 D0 台架验证过的官方常量口径）：
 /// 共 **17** 个属性（每通道 Amplitude/Exponent/Offset/Disable 交错排布，
 /// R 0–3、G 4–7、B 8–11、A 12–15，ClampOutput=16）；Disable/ClampOutput
 /// 的类型是 **BOOL** 不是 UINT32（UINT 装法工厂层 E_INVALIDARG，D0 已实测）。
@@ -1042,12 +1042,14 @@ impl WucRoot {
         if (*self.sigma_px.borrow() - sigma_px).abs() < 0.01 {
             return Ok(());
         }
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let t0 = std::time::Instant::now();
         let ebrush = make_backdrop_brush(sigma_px, self.mode.get())?;
         let ebrush2: CompositionBrush = ebrush.cast()?;
         self.backdrop.SetBrush(&ebrush2)?;
         *self.sigma_px.borrow_mut() = sigma_px;
         *self.brush.borrow_mut() = ebrush;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         if std::env::var_os("MC_WUC_TIME").is_some() {
             crate::mlog!(
                 "WUC σ={sigma_dip:.2} 换 effect brush 用时 {:.2} ms",

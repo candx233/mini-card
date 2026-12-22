@@ -1,6 +1,6 @@
 //! 设计 token（S2）：颜色角色、文字角色、圆角/间距、阴影、accent 墨色。
 //!
-//! 颜色口径来自 `docs/mainui-native/P2-PLAN.md` §2.2：
+//! 颜色口径（以下为现行约束）：
 //! - `FG #1C2027` / `MUTED #39414D` / `MUTED2 #4F5865`（13.5 档不再是浅灰）
 //! - `accent` 只做开关/进度/描边/色点；文字与主按钮用 `accent_ink`（≥4.5:1）
 //! - 选中底用 `accent_soft`（accent 12% 叠白）

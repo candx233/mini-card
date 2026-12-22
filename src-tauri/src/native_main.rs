@@ -3,7 +3,7 @@
 //! 与本地 UI 台架（`ui-spike`，不入库）的区别：这里不带 P0 样张，只跑 `minicard-mainui` 四页；
 //! 窗口生命周期/位置落盘/托盘唤回/统一退出（`shell::request_exit`）都走产品路径。
 //!
-//! 0.1.6 起主界面**只有原生一条路**：运行时不再创建任何 WebView 窗口。
+//! 0.1.6 起主界面**只有原生一条路**：运行时不再创建任何 WebView 窗口（下文旧 WebView 版/`index.html` 等均指已删除的旧版）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
@@ -762,7 +762,7 @@ struct NativeMain {
     deck_acc: f32,
     /// 上一次卡堆滚轮时间：空闲 120ms 清零累积，两次手势不粘连。
     deck_wheel_at: Option<Instant>,
-    /// 卡堆翻页锁：翻一张后 460ms 内不再翻（与 WebView 版 DECK_LOCK 一致）。
+    /// 卡堆翻页锁：翻一张后 460ms 内不再翻（与已删除的旧 WebView 版 DECK_LOCK 一致）。
     deck_lock_until: Option<Instant>,
     /// 外观滑杆拖动时上一次把玻璃参数**流式**写盘的时间。
     /// 绘制进程按 config mtime 热载并逐帧补间，滑杆拖动即可实时看到白纱/模糊变化
@@ -1497,12 +1497,12 @@ impl NativeMain {
 
     /// 桌面卡片页的卡堆滚轮：累积到阈值才翻一张，翻完 460ms 内不再翻。
     ///
-    /// 手感照抄 WebView 版（`index.html` 的 `wheelPush` / `deckStep`）：
+    /// 手感沿用已删除的旧 WebView 版（`index.html` 的 `wheelPush` / `deckStep`）：
     /// - **累积**：精密触控板一次手势是几十个 1~3 单位的小 delta，攒够 40 才走一步；
     /// - **不粘连**：120ms 没有新的滚轮就清零，两次手势不互相借力；
     /// - **反向清零**：来回搓不会正负抵消成「纹丝不动」；
     /// - **翻页锁**：一次手势只翻一张，让 460ms 的滑动播完；
-    /// - **到头停住**（clamp，不循环），与 WebView 版 `goDeck` 的 clamp 一致。
+    /// - **到头停住**（clamp，不循环），与已删除的旧 WebView 版 `goDeck` 的 clamp 一致。
     fn deck_wheel(&mut self, delta: f32) {
         if !delta.is_finite() || delta == 0.0 {
             return;
@@ -2845,7 +2845,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     (cr.bottom - cr.top).max(1) as u32,
                 );
                 let nm = &mut *p;
-                // 最大化：直角（和 WebView 版 CSS 一致）；还原回 18。
+                // 最大化：直角（和已删除的旧 WebView 版 CSS 一致）；还原回 18。
                 let _ = nm
                     .gfx
                     .set_radius(if IsZoomed(hwnd).as_bool() { 0.0 } else { WIN_RADIUS });
@@ -3233,7 +3233,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             }
             LRESULT(0)
         }
-        // ── 关机 / 重启（计划 §4.2-6）─────────────────────────────────────────
+        // ── 关机 / 重启（退出握手）────────────────────────────────────────────
         // 系统的预算是 5 秒量级、超时直接强杀，所以这里**同步**把壳自己的段写完：
         // 设置页里改过但还没落盘的值 + 主窗几何（绕过节流），再让绘制进程落盘退出。
         // 两个进程各写各的段（P0 的所有权），互不踩。

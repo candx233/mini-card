@@ -1,4 +1,4 @@
-//! 自绘右键菜单（Dock 用）—— 0.1.6 P0-5 §5.1 起已提成共享 crate `minicard_menu`，
+//! 自绘右键菜单（Dock 用）—— 0.1.6 的 P0-5 整理起已提成共享 crate `minicard_menu`，
 //! 与 `src-tauri` 的托盘右键菜单共用同一套窗口/绘制/模态。
 //!
 //! 这里只留一层再导出：历史调用点（`crate::menu::Item / show / Anchor`）不用动，

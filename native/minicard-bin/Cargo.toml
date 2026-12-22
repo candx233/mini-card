@@ -3,19 +3,27 @@ name = "minicard-bin"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "自绘卡进程（0.1.2 只会渲染性能卡；其余 8 张按 docs/TODO-012-renderer.md 逐张接）"
+description = "Mini Card 原生绘制进程：桌面卡片、Dock、系统状态弹层与真实数据采样接线（纯 Win32 自绘）"
+
+[features]
+default = []
+# 开发/取证边界：debug 构建自动启用；默认 release 完全剔除 probe、dump、demo 与验收后门。
+# release 测试/台架需显式 --features dev-hooks（仅 native 侧），产物不得用于发版。
+dev-hooks = ["minicard-shell/dev-hooks", "minicard-draw/dev-hooks"]
+# 回退旧单文件配置：等价于运行期 MC_LEGACY_CONFIG=1；壳与绘制进程须分别带此 feature 构建。
+legacy_config = ["minicard-core/legacy_config"]
 
 [[bin]]
 name = "minicard-bin"
 path = "src/main.rs"
 
 [dependencies]
-minicard-cards = { path = "../minicard-cards" }
-minicard-core = { path = "../minicard-core" }
-minicard-draw = { path = "../minicard-draw" }
-minicard-menu = { path = "../minicard-menu" }
-minicard-shell = { path = "../minicard-shell" }
-windows = { version = "0.62.2", default-features = false, features = [
+minicard-cards = { workspace = true }
+minicard-core = { workspace = true }
+minicard-draw = { workspace = true }
+minicard-menu = { workspace = true }
+minicard-shell = { workspace = true }
+windows = { workspace = true, features = [
   "Foundation",
   "Win32_Foundation",
   "Win32_Graphics_Direct2D",
@@ -42,15 +50,11 @@ windows = { version = "0.62.2", default-features = false, features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
-windows-numerics = "0.3.1"
+# probe 的 Vector2/Matrix3x2 统一经 minicard-shell::gfx 复用，bin 不再直接依赖 windows-numerics。
 # #[implement] 展开时按字面量引用 windows_core，必须真有这个 crate 名
-windows-core = "0.62.2"
+windows-core = { workspace = true }
 # 图标 PNG 编码（解码走 WIC，编码只有 png 这一档要用）
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { workspace = true, features = ["png"] }
 
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = true
+[lints]
+workspace = true

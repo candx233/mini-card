@@ -45,6 +45,7 @@ const QPC_HZ: u64 = 10_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimingSource {
     /// `MC_REFRESH_HZ` 环境变量（台架覆盖）
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     Env,
     /// DWM 合成时序的 `rateRefresh`
     Dwm,
@@ -59,6 +60,7 @@ pub enum TimingSource {
 impl TimingSource {
     pub fn as_str(self) -> &'static str {
         match self {
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             TimingSource::Env => "MC_REFRESH_HZ",
             TimingSource::Dwm => "dwm",
             TimingSource::Qpc => "dwm-qpc",
@@ -150,6 +152,7 @@ pub fn ambient_frames_of(hz: u32) -> u32 {
 
 /// 解析 `MC_REFRESH_HZ`：非法（空/非数字/≤0/NaN）→ `None`（当没设，继续走系统探测）；
 /// 合法则四舍五入并钳到 24..=1000。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 pub fn parse_refresh_override(raw: Option<&str>) -> Option<u32> {
     let s = raw?.trim();
     if s.is_empty() {
@@ -192,6 +195,7 @@ pub fn advance_deadline(prev: Instant, now: Instant, step: Duration) -> (Instant
 /// 必须在窗口建好（有 HWND）之后调用；窗口跨屏移动 / 显示器增删 / DPI 变化后要重新探测。
 pub fn detect(hwnd: HWND) -> DisplayTiming {
     // 1) 环境变量覆盖（台架/复核；生产不设）
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     if let Some(hz) = parse_refresh_override(std::env::var("MC_REFRESH_HZ").ok().as_deref()) {
         return DisplayTiming::new(hz, TimingSource::Env);
     }
@@ -373,6 +377,7 @@ mod tests {
     }
 
     /// `MC_REFRESH_HZ` 解析：非法当没设；合法四舍五入并钳制
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     #[test]
     fn refresh_env_override_parsing_and_clamping() {
         assert_eq!(parse_refresh_override(Some("200")), Some(200));
@@ -451,6 +456,7 @@ mod tests {
     }
 
     /// 启动日志逐字要求：200Hz(dwm) → 帧 5.00ms / 连续补间 15.00ms（3 帧）
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     #[test]
     fn startup_log_line_is_exact() {
         let t = DisplayTiming::new(200, TimingSource::Dwm);

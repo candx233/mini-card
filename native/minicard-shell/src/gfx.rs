@@ -7,7 +7,7 @@
 //! 见 `composition.rs`）。背板 / GPU 模糊 / 几何裁剪都由它给；内容仍然是我们自己的交换链。
 
 use windows::core::{Interface, Result};
-use windows_numerics::Matrix3x2;
+pub use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::composition::WucRoot;
 
@@ -23,9 +23,13 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
@@ -94,9 +98,10 @@ pub struct Gfx {
     /// 鼠标在本卡内的位置（逻辑点）；None = 不在卡上。hover 态由各卡自己按 id/矩形判定。
     pub hover: Option<(f32, f32)>,
     pub d2d: ID2D1DeviceContext,
-    #[allow(dead_code)]
     pub factory: ID2D1Factory1,
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     device: ID3D11Device,
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     ctx11: ID3D11DeviceContext,
     pub brush: ID2D1SolidColorBrush,
     pub swap: IDXGISwapChain1,
@@ -119,12 +124,16 @@ pub struct Gfx {
     /// 栅格文字（卡片预览 0.9/1.4×、通知 pop 等）。`reset_transform` 归 1。
     text_scale: std::cell::Cell<f32>,
     /// 设了就把每帧的面板缓冲读回来落盘（BGRA 原始像素 + `<path>.txt` 里的 "宽x高"）
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     pub dump: Option<std::path::PathBuf>,
     /// 连续帧序列目录 + 剩余帧数（动效取证用）
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     pub dump_seq: Option<std::path::PathBuf>,
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     pub dump_seq_left: std::cell::Cell<u32>,
     /// 序列帧独立递增序号（从 0 命名 f000/f001…）：与 `dump_seq_left` 解耦，
     /// 避免旧命名 `400-left` 在 N≠400 时从 f370 之类怪号起（F0 台架取证）。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     pub dump_seq_idx: std::cell::Cell<u32>,
     /// 文字原点偏移（亚像素，px）——用来复验「我的字形原点是否比浏览器偏」。
     /// 2026-12-11 卡片全部接 v4 文字管线后，只剩日历卡 A/B 取证会用（默认 0）。
@@ -249,6 +258,8 @@ impl Gfx {
             )?;
             let device: ID3D11Device = device.unwrap();
             let ctx11: ID3D11DeviceContext = ctx11.unwrap();
+            #[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+            let _ = &ctx11;
             let dxgi_dev: IDXGIDevice = device.cast()?;
             let adapter = dxgi_dev.GetAdapter()?;
             let factory2: IDXGIFactory2 = adapter.GetParent()?;
@@ -326,7 +337,9 @@ impl Gfx {
                 gen: NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 hover: None,
                 d2d,
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 device,
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 ctx11,
                 factory,
                 brush,
@@ -342,9 +355,13 @@ impl Gfx {
                 dpi,
                 scale: ss as f32,
                 text_scale: std::cell::Cell::new(1.0),
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 dump: None,
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 dump_seq: None,
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 dump_seq_left: std::cell::Cell::new(0),
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 dump_seq_idx: std::cell::Cell::new(0),
             text_dx: 0.0,
             text_dy: 0.0,
@@ -537,11 +554,13 @@ impl Gfx {
             let t0 = std::time::Instant::now();
             self.d2d.EndDraw(None, None)?;
             self.t_end_raw.set(t0.elapsed().as_secs_f32() * 1000.0);
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if let Some(p) = &self.dump {
                 if let Err(e) = self.write_frame(p) {
                     crate::mlog!("读回失败: {e:?}");
                 }
             }
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if let Some(dir) = &self.dump_seq {
                 let left = self.dump_seq_left.get();
                 if left > 0 {
@@ -562,6 +581,7 @@ impl Gfx {
     }
 
     /// 把当前后台缓冲读回 CPU（staging texture），用于离屏取证（M1 的「渲成 PNG 比对」前置）
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     fn write_frame(&self, path: &std::path::Path) -> Result<()> {
         unsafe {
             let tex: ID3D11Texture2D = self.swap.GetBuffer(0)?;

@@ -6,9 +6,9 @@ license = "GPL-3.0-only"
 description = "mini-card 自绘右键菜单（D2D + WUC 背板）：Dock 右键菜单与托盘菜单共用"
 
 [dependencies]
-minicard-draw = { path = "../minicard-draw" }
-minicard-shell = { path = "../minicard-shell" }
-windows = { version = "0.62.2", default-features = false, features = [
+minicard-draw = { workspace = true }
+minicard-shell = { workspace = true }
+windows = { workspace = true, features = [
   "Foundation",
   "Win32_Foundation",
   "Win32_Graphics_Direct2D",
@@ -21,3 +21,6 @@ windows = { version = "0.62.2", default-features = false, features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[lints]
+workspace = true

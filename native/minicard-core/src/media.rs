@@ -1,7 +1,7 @@
 //! Windows SMTC 媒体会话（音乐卡数据源 · 2026-10-08 · 2026-10-11 改成只认音乐应用）
 //! 结构：
 //!   - 500ms 轮询线程：读当前**音乐**会话（曲目 / 状态 / 进度 / 封面）→ emit("music") 给所有窗口；
-//!   - 进度带 LastUpdatedTime 补偿（播放器 timeline 写入时刻 → 现在 的间隔补上），配合前端走表消滞后；
+//!   - 进度带 LastUpdatedTime 补偿（播放器 timeline 写入时刻 → 现在 的间隔补上），原先配合旧 WebView 前端（已删除）走表消滞后；
 //!   - 播放器**不给时间轴**时（实测网易云 3.1.41 原生 SMTC 恒为 0）走本地计时兜底：
 //!     位置按本地时钟累计（暂停冻结、恢复续走），时长从网易云客户端自己的队列文件里按歌名+歌手取。
 //!   - 封面 = Rust 侧缓存 dataURL（key = app|title|artist，换曲才重读缩略图；与 Spike 结论一致）；
@@ -499,7 +499,7 @@ fn read_snap(mgr: &SessionManager) -> Option<MusicSnap> {
 /// 音乐推送 payload：**没变的封面 dataURL 不进 payload**（缺 `cover` 字段 = 页面沿用上一张）。
 ///
 /// 封面是几十~上百 KB 的 PNG dataURL，2Hz 全量推 = 每秒把一张图序列化一遍、再拷给每个窗口
-/// （每个渲染进程各自解析一次）。页面那头（card.html `onMusic`）只认「换图」这一拍，
+/// （每个渲染进程各自解析一次）。旧 WebView 版（已删除）的页面那头（`card.html` `onMusic`）只认「换图」这一拍，
 /// 稳态下的这份开销是纯浪费。
 /// ⚠️ 空串照发：那是「这首歌确实没封面，清掉」的显式信号，不能当成「没变」省掉。
 fn music_payload(snap: &MusicSnap, last_cover: &mut String) -> serde_json::Value {
@@ -514,7 +514,7 @@ fn music_payload(snap: &MusicSnap, last_cover: &mut String) -> serde_json::Value
     serde_json::Value::Object(o)
 }
 
-/// 卡片首帧 / 预览轮询取数（外壳包一层 `#[tauri::command]` 即可）
+/// 卡片首帧 / 预览轮询取数（原生外壳直接调用；旧 Tauri 命令包装已随前端删除）。
 pub fn snapshot() -> Option<MusicSnap> {
     SNAP.lock().unwrap().clone()
 }

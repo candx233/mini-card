@@ -1,4 +1,4 @@
-//! dock 探针：验证 Dock 三条数据链路（0.1.2 A4 spike，见 docs/TODO-012.md）
+//! dock 探针：验证 Dock 三条数据链路（0.1.2 A4 调研留下的开发示例）
 //!
 //! 用法（cwd = src-tauri/）：
 //!   cargo run --example dock_probe -- icons <out_dir> <path>...

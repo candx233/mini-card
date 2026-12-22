@@ -53,7 +53,7 @@ pub struct DataSnapshot {
     pub net: NetInfo,
     /// 这一拍的采样时刻（unix 毫秒；0 = 还没采到）。
     ///
-    /// 卡片页判「数据异常」的口径是「3.5s 没有新值」（`card.html::computeState`），
+    /// 卡片页判「数据异常」的口径是「3.5s 没有新值」（沿用已删除的旧 WebView 版 `card.html::computeState`），
     /// 而**数值本身可能一连几秒完全不变**（空载机器的 CPU/内存/网速/盘占用都能一模一样），
     /// 所以时间戳必须由采样线程每拍自己打，不能靠「值变了没有」去推。
     pub at: u64,

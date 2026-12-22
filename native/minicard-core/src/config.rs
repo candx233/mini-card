@@ -47,7 +47,7 @@ impl CardKind {
     }
 
     /// 卡片尺寸（2026-10-02 用户「尺寸是定死的」）：每张卡**只有一个尺寸** = 基准方格 CELL 的整数倍。
-    /// 与前端 index.html 的 KINDS[].size 同源，改一处必须改两处。
+    /// 卡片尺寸以本文件的 `size_cells` 为唯一真源；旧 WebView 前端（已删除）的 `index.html` 里 `KINDS[].size` 仅作历史对照。
     /// 桌面上每张卡都是同一个 60px 方块的整数倍（手机桌面那种一格一格）。
     pub fn size_cells(&self) -> [u32; 2] {
         match self {
@@ -121,12 +121,12 @@ pub const DISK_SHOW_MAX: usize = 5;
 /// 磁盘卡的自动高度（px）：按检测到的盘数给整格高度 —— 与用户 2026-10-02 的映射一致
 /// （1 盘 1 格 / 2-3 盘 2 格 / 4-5 盘 3 格）。
 ///
-/// 取值来自 `docs/verify/minicard_center/disk_sweep3.py` 的离线实测：这五档在
+/// 取值来自离线扫盘实测（原始脚本与数据未入库）：这五档在
 /// 「根字号解耦（不跟窗口高变）」的前提下留白全部 ≤22px、不溢出。别凭感觉改。
 ///
 /// ⚠️ 高度是**派生值**：运行时算、只用于建窗 / set_size，**绝不写回 config**。
 /// 写回去的话，3 盘机器上跑一次就把 180 存成 120，换到 5 盘机器就是 5 行塞进 120 高。
-/// 与 `card.html::renderDisks` 的行距档（d3/d45/d5）必须成对改。
+/// 高度分档以本处常量为准，改档时一并核对本文件的 `disk_height_px`；旧 WebView 版（已删除）的 `card.html::renderDisks` 仅作历史对照。
 pub fn disk_height_px(count: usize) -> f32 {
     let cells = match count {
         0 => 3,          // 采样还没到：保持默认档，别先缩空态
@@ -153,7 +153,7 @@ impl Default for TodoItem {
 }
 
 /// Dock 条目（0.1.2）：一条玻璃启动栏上的一个应用 / 文件夹 / 网址。
-/// 规格正本 `docs/dock-plan.md` §3；图标缓存在 `%APPDATA%\mini-card\icons\`（源文件变了才重提）。
+/// 字段定义以本结构为准（早期 Dock 设计稿未入库）；图标缓存在 `%APPDATA%\mini-card\icons\`（源文件变了才重提）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockItem {
@@ -307,7 +307,7 @@ impl Dock {
     }
 
     /// 分组分隔线的额外占宽：组间 = 普通间距 12 + 8 = 20，1px 线居中后两侧各 9.5。
-    /// 改这个值必须同步 web/dock.html 的 `DIV_EXTRA` 与 web/index.html 的 `dockWinSize()`。
+    /// 分组分隔线额外占宽以本常量为准；旧 WebView 版（已删除）的 `web/dock.html` `DIV_EXTRA` 与 `web/index.html` `dockWinSize()` 仅作历史对照。
     pub const DIVIDER_EXTRA: f32 = 8.0;
 
     /// 边距恒 18（条宽与内容差恒 36，分隔线额外宽度两边都算）
@@ -316,9 +316,9 @@ impl Dock {
     pub const GAP: f32 = 12.0;
     /// 放大上限：`1 + 36/size`（48 档 = 1.75）
     pub const KMAX_EXTRA: f32 = 36.0;
-    /// 余弦窗口宽 = 5×图标（`dock.html` 的 `BUMP_W`）
+    /// 余弦窗口宽 = 5×图标（沿用旧 WebView 版（已删除）的 `dock.html` `BUMP_W`）
     pub const BUMP_W_MUL: f32 = 5.0;
-    /// 条以上的窗口预留（悬停气泡 + 右键菜单，取大者；`dock.html` 同口径）
+    /// 条以上的窗口预留（悬停气泡 + 右键菜单，取大者；沿用旧 WebView 版（已删除）的 `dock.html` 同口径）
     pub const TOP_RESERVE: f32 = 172.0;
     /// 悬停时窗口区域往上放开多少（`DOCK_HOVER_EXTRA`）
     pub const HOVER_EXTRA: f32 = 72.0;
@@ -353,7 +353,7 @@ impl Dock {
             .collect()
     }
 
-    /// 宽度累加 + **整行居中**（`dock.html::layoutPos`）：返回各图标中心（窗内 x）。
+    /// 宽度累加 + **整行居中**（沿用旧 WebView 版（已删除）的 `dock.html::layoutPos`）：返回各图标中心（窗内 x）。
     /// 指针只改各图标宽度，行中轴永远是窗心 —— 所以不会「跟着指针漂」。
     pub fn row_centers(&self, win_w: f32, ks: &[f32]) -> Vec<f32> {
         let size = self.size as f32;
@@ -373,7 +373,7 @@ impl Dock {
         out
     }
 
-    /// 悬停态固定条宽 = 扫遍指针位置的最大行宽 + 2×PAD（`dock.html::maxRowW`）
+    /// 悬停态固定条宽 = 扫遍指针位置的最大行宽 + 2×PAD（沿用旧 WebView 版（已删除）的 `dock.html::maxRowW`）
     pub fn bar_width_max(&self, win_w: f32) -> f32 {
         let n = self.items.len();
         if n == 0 {
@@ -396,7 +396,7 @@ impl Dock {
     }
 
     /// 侧向预留（逻辑 px）：悬停时条向两侧外扩，窗口两侧要留出这么多，
-    /// 免得外扩的玻璃/图标被窗口边缘裁掉。算法与 `dock.html` 的逐帧布局**同一套**
+    /// 免得外扩的玻璃/图标被窗口边缘裁掉。算法与旧 WebView 版（已删除）的 `dock.html` 逐帧布局**同一套**
     /// （扫指针位置，取「以指针下图标为锚、两侧让位」这一布局的上界）。
     pub fn side_reserve(&self) -> f32 {
         let n = self.items.len();
@@ -468,7 +468,7 @@ impl Dock {
     }
 
     /// 玻璃条宽（逻辑 px）= n × (图标 + 间距 12) + 左右内边距 24 + 分隔线额外宽度。
-    /// 7 个 48px 图标无分隔线 → 444（dock-plan §1 的 `n*60+24`）；每多一条分组线 +8。
+    /// 7 个 48px 图标无分隔线 → 444（即 `n*60+24`）；每多一条分组线 +8。
     pub fn bar_width(&self) -> f32 {
         let n = self.items.len() as f32;
         (n * (self.size as f32 + 12.0) + 24.0 + self.divider_count() as f32 * Self::DIVIDER_EXTRA).max(24.0)
@@ -820,7 +820,7 @@ pub const DOCK_ITEM_IDS_VERSION: u32 = 1;
 
 /// 主窗默认尺寸。界面字号整档上调（正文 13→14px）时，外壳/控件/间距一起放大一档，
 /// 窗口也跟着长 —— 928×628 → 992×672（+6.9%，与字号同比例）。
-/// 改这里必须同时改 tauri.conf.json 的 width/height 并递增 UI_VERSION（老 config 靠它迁移）。
+/// 改默认尺寸需递增 UI_VERSION（老 config 靠它迁移）；当前主窗尺寸以这里的常量为唯一真源。
 pub const MAIN_W: f32 = 992.0;
 pub const MAIN_H: f32 = 672.0;
 
@@ -1095,7 +1095,7 @@ mod tests {
     }
 
     /// 磁盘卡自动高度：盘数 → 整格高度（1 盘 1 格 / 2-3 盘 2 格 / 4-5 盘 3 格）。
-    /// 与 card.html::renderDisks 的行距档成对存在，改一处必须重量另一处。
+    /// 与 `disk_height_px` 的行距档配套，改档时以本文件的常量为准；旧 WebView 版（已删除）的 `card.html::renderDisks` 仅作历史对照。
     #[test]
     fn disk_height_follows_disk_count() {
         assert_eq!(disk_height_px(0), 3.0 * CELL, "采样未到时要保持默认档，别先缩成空态");
@@ -1207,7 +1207,7 @@ native_cards = false
         }
     }
 
-    /// Dock 几何：与 dock-plan §1 的定数一致（48 档：条高 64、窗口高 92；7 图标条宽 444）
+    /// Dock 几何：钉住既定定数（48 档：条高 64、窗口高 92；7 图标条宽 444）
     #[test]
     fn dock_geometry_matches_spec() {
         let d = Dock::default();
@@ -1270,7 +1270,7 @@ native_cards = false
     }
 
     /// 分组分隔线（A 档）：组间 12 → 20、条宽每条 +8、中心按前缀累加。
-    /// 这三个数与 web/dock.html 的 gapAfter/REST/BARW0、web/index.html 的 dockWinSize 是同一套口径。
+    /// 这三个数以本文件的常量为准；旧 WebView 版（已删除）的 `web/dock.html` gapAfter/REST/BARW0、`web/index.html` dockWinSize 仅作历史对照。
     #[test]
     fn dock_divider_geometry_and_drop_slot() {
         let mut d = Dock::default();

@@ -1,4 +1,4 @@
-//! 日历卡：`web/card.html` 的 `.card-cal` / `.cal-*` 搬到 D2D（240×180）。
+//! 日历卡：旧 WebView 版（已删除）的 `web/card.html` 的 `.card-cal` / `.cal-*` 搬到 D2D（240×180）。
 //!
 //! 结构：标题行（年/月 + 今日节日 + ‹ ›）· 星期行（周一起始）· 6×7 网格（当天有强调色圆角块）。
 //! 网格行数按月份算（5 或 6 行），跨月格子 32% 不透明。
@@ -215,7 +215,7 @@ pub fn weekday(y: i32, m: u32, d: u32) -> u32 {
     ((yy + yy / 4 - yy / 100 + yy / 400 + T[(m - 1) as usize] + d as i32) % 7) as u32
 }
 
-/// 公历节日（口径同 `card.html:FEST_SOLAR`）
+/// 公历节日（口径同已删除的旧 WebView 版 `card.html:FEST_SOLAR`）
 fn fest_solar(m: u32, d: u32) -> Option<&'static str> {
     Some(match (m, d) {
         (1, 1) => "元旦",
@@ -236,7 +236,7 @@ fn fest_solar(m: u32, d: u32) -> Option<&'static str> {
     })
 }
 
-/// 农历节日（口径同 `card.html:FEST_LUNAR`）
+/// 农历节日（口径同已删除的旧 WebView 版 `card.html:FEST_LUNAR`）
 ///
 /// 增补口径（0.1.3）：中元节 / 寒衣节 / 下元节是传统祭祀三节，此前表里没有，
 /// 2026-11-09（农历十月初一）寒衣节当天卡面空白就是这个缺口。
@@ -265,7 +265,7 @@ fn nth_weekday(y: i32, m: u32, wd: u32, n: u32) -> u32 {
     1 + ((wd + 7 - first) % 7) + (n - 1) * 7
 }
 
-/// 当天节日标签（空串 = 没有）。顺序与 `card.html:holidayOf` 一致：
+/// 当天节日标签（空串 = 没有）。顺序与已删除的旧 WebView 版 `card.html:holidayOf` 一致：
 /// 明天正月初一 → 除夕；农历节日；位次节日；公历节日。
 ///
 /// 尚未收录**节气**（清明 / 冬至 / 立春…）——节气日期逐年浮动，需要一套太阳黄经算法，
@@ -891,7 +891,7 @@ fn hovering(g: &Gfx, r: &minicard_draw::layout::Rect) -> bool {
     }
 }
 
-/// 翻月动画只动「星期行 + 日期网格」（`card.html` 里是 `.cal-page`）
+/// 翻月动画只动「星期行 + 日期网格」（已删除的旧 WebView 版 `card.html` 里是 `.cal-page`）
 fn is_page_id(id: u32) -> bool {
     (9520..9530).contains(&id) || (9600..9800).contains(&id)
 }

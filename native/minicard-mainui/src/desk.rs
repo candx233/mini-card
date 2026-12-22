@@ -42,7 +42,7 @@ pub const ID_TB_CLOSE: u32 = 212;
 // ─── 桌面卡片页几何（DIP）────────────────────────────────────────────────────
 /// 卡堆轨道步长（沿用既有卡片预览视觉比例；卡片内部不归本规范管）。
 pub const DECK_STEP: f32 = 280.0;
-/// 非选中卡的减光幅度：WebView 版 `.slide:not(.on)` 的 opacity .42 → 1 − .58。
+/// 非选中卡的减光幅度：旧 WebView 版（已删除）的 `.slide:not(.on)` 的 opacity .42 → 1 − .58。
 pub const DECK_DIM: f32 = 0.58;
 /// 舞台上下渐隐高度：邻居在边上被吃掉，看起来才像一条能上下滚的轨道。
 pub const DECK_FADE_H: f32 = 56.0;

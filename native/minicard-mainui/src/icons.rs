@@ -1,9 +1,9 @@
 //! 24×24 线图标：品牌 logo、rail 四页、窗口三键、按钮小图标。
 //!
 //! ## 形状口径
-//! `web/index.html` 里 `viewBox="0 0 24 24"` 的 SVG 是权威形状，本文件能照抄的照抄；
+//! 当前形状以本文件里的 Rust 绘制代码与几何常量为唯一真源；历史形状来源是旧 WebView 版（已删除）的 `web/index.html` 里 `viewBox="0 0 24 24"` 的 SVG。
 //! `<rect rx>` / `<circle>` 用 [`Path::rounded_rect`] / [`Path::circle`] 等价表达。
-//! 网页里没有对应 SVG 的（搜索、勾、铃铛、文件夹等）按同一套圆头圆角手绘，形状见各枚举
+//! 旧 WebView 版（已删除）的网页里没有对应 SVG 的（搜索、勾、铃铛、文件夹等）按同一套圆头圆角手绘，形状见各枚举
 //! 变体的文档注释。
 //!
 //! ## 为什么不逐字贴 SVG 原文
@@ -167,7 +167,7 @@ fn line(d: &str) -> Path {
 /// 24×24 网格里的图标几何。`draw` 与测试共用，保证测试覆盖的就是实际绘制的形状。
 fn glyph(icon: Icon) -> Glyph {
     match icon {
-        // 64 网格 logo（web/index.html: x=7 y=7 38×38 rx=10.5、内块 x=35 y=35 24×24 rx=7）
+        // 64 网格 logo（历史形状来自旧 WebView 版（已删除）的 web/index.html：x=7 y=7 38×38 rx=10.5、内块 x=35 y=35 24×24 rx=7）
         // 按 24/64 缩到 24 网格：外框 2.625 起、14.25 宽；内块 13.125 起、9 宽。
         Icon::Logo => Glyph::new()
             .stroke(rrect(2.625, 2.625, 14.25, 14.25, 3.94))
@@ -190,7 +190,7 @@ fn glyph(icon: Icon) -> Glyph {
             .stroke(circle(12.0, 12.0, 8.5))
             .fill(Path::new().arc(12.0, 12.0, 8.5, -90.0, 180.0).close()),
 
-        // 齿轮原文照抄，只重排数字分隔（`-2.3.9` → `-2.3 .9`，否则解析器会丢数字）。
+        // 齿轮路径原文照抄已删除的旧 WebView 版 SVG，只重排数字分隔（`-2.3.9` → `-2.3 .9`，否则解析器会丢数字）。
         // 末尾 z 闭合；中心 <circle r=3/> 单独描边。
         Icon::Settings => Glyph::new()
             .stroke(line(

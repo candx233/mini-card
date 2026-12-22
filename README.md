@@ -36,6 +36,17 @@
 MiSans 字体版权归小米科技有限责任公司所有，适用《MiSans 字体知识产权许可协议》，
 **不在本仓库 GPL-3.0 的授权范围内**。
 
+## 开发与验证
+
+前置：Windows x64、Rust stable（MSVC 工具链）与 Windows SDK，在仓库根目录执行。
+
+```powershell
+cargo xtask test            # 全 workspace 测试
+cargo xtask build-release   # 按 native → 壳顺序构建 release 并自检
+```
+
+最短开发循环、命令表与产物布局见 [docs/development.md](docs/development.md)；全部文档索引见 [docs/README.md](docs/README.md)。
+
 ## License
 
 [GPL-3.0](LICENSE)

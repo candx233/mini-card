@@ -66,7 +66,7 @@ fn run() -> windows::core::Result<()> {
     let access = listener.GetAccessStatus()?;
     println!("access_status = {access:?}");
 
-    // 官方文档要求 UI 线程；未打包进程的实测见 docs/research-013/notify-card-eval.md §2.2。
+    // 官方文档要求 UI 线程；未打包进程的实测做法：先在 MTA 线程初始化，再调用 RequestAccessAsync 并等待结果（原始评测记录未入库）。
     let requested = listener.RequestAccessAsync()?.join()?;
     println!("request_access = {requested:?}");
 

@@ -1,6 +1,6 @@
 //! Dock 的 OLE 拖放目标（把桌面/资源管理器里的图标拖进 Dock 就加进来）。
 //!
-//! 结构照 WebView 版 `dock.html` 的 `dragover/drop`：拖到条上 → 画落点竖线，
+//! 结构照旧 WebView 版（已删除）的 `dock.html` 的 `dragover/drop`：拖到条上 → 画落点竖线，
 //! 松手 → 按落点插进 `cfg.dock.items` 并落盘，然后重建 Dock 窗（条宽会变）。
 //!
 //! 口径：

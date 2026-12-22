@@ -64,7 +64,7 @@ pub fn fill_rect(g: &Gfx, rect: D2D_RECT_F) -> Result<()> {
 /// 椭圆，从轨道左圆头里戳出去 —— 用户 2026-11-26 报的「占用接近 0 时填充条变成细长
 /// 小条、超出框」就是它（轨道本身没变，是填充的圆角退化了）。宽度够时填充天然在轨道
 /// 内，不建遮罩层（PushLayer 有成本，别每帧每条都开）。
-/// 等价于 `card.html` 里 `.bar { overflow:hidden; border-radius:999px }` 对 SVG 填充的裁剪。
+/// 等价于已删除的旧 WebView 版 `card.html` 里 `.bar { overflow:hidden; border-radius:999px }` 对 SVG 填充的裁剪。
 pub fn fill_progress_pill(
     g: &Gfx,
     rect: D2D_RECT_F,

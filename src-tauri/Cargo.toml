@@ -5,30 +5,38 @@ edition = "2021"
 description = "mini-card Win32 shell (mailbox, tray, hotkeys, single-instance wake, updater)"
 license = "GPL-3.0-only"
 
+[features]
+default = []
+# 与 native/minicard-bin 的同名 feature 分别开启（等价于运行期 MC_LEGACY_CONFIG=1），回到旧单文件配置回退。
+legacy_config = ["minicard-core/legacy_config"]
+
 [dependencies]
-# 卡片端共享内核（config / data）；自绘卡进程也用它，见 docs/TODO-012-renderer.md A 段
-minicard-core = { path = "../native/minicard-core" }
-minicard-draw = { path = "../native/minicard-draw" }
-minicard-mainui = { path = "../native/minicard-mainui" }
-minicard-shell = { path = "../native/minicard-shell" }
+# 卡片端共享内核（config / data）；自绘卡进程也用它
+minicard-core = { workspace = true }
+minicard-draw = { workspace = true }
+minicard-mainui = { workspace = true }
+minicard-shell = { workspace = true }
 # 托盘右键菜单（与 Dock 右键菜单共用同一份自绘窗口/绘制/模态）
-minicard-menu = { path = "../native/minicard-menu" }
-minicard-ui = { path = "../native/minicard-ui" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
-ureq = "3.4.2"
+minicard-menu = { workspace = true }
+minicard-ui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+ureq = { workspace = true }
 # 自更新用（见 src/update.rs）：ed25519 验签 / sha256 校验 / 解 zip
-sha2 = "0.10"
-ed25519-dalek = "2"
-base64 = "0.22"
-zip = { version = "2", default-features = false, features = ["deflate"] }
-windows = { version = "0.62.2", default-features = false, features = ["Media_Control", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Controls",
+sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+base64 = { workspace = true }
+zip = { workspace = true }
+windows = { workspace = true, features = ["Media_Control", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Controls",
   "Win32_UI_Input_Ime",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem"] }
-# dock 图标缓存（HICON → PNG；见 docs/dock-plan.md）
-image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "bmp"] }
+# dock 图标缓存（HICON → PNG）
+image = { workspace = true, features = ["png", "ico", "jpeg", "bmp"] }
 
 [build-dependencies]
-winres = "0.1.12"
+winres = { workspace = true }
+
+[lints]
+workspace = true

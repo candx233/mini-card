@@ -1,4 +1,4 @@
-//! 配置存储层（P0）：**拆文件 + 单写者 + 意图队列**，见 `docs/shell-plan-v1.md` §3。
+//! 配置存储层（P0）：**拆文件 + 单写者 + 意图队列**。
 //!
 //! # 为什么拆
 //! 0.1.6 里壳（`mini-card.exe`）与绘制进程（`minicard-bin.exe --live`）都做
@@ -27,7 +27,7 @@
 //! ```json
 //! { "schema_version": 1, "seq": 42, "op": "card.enable", "body": { "id": "weather-1", "kind": null, "enabled": false } }
 //! ```
-//! 规则（与 §6.2 的 7 条消息契约一一对应）：
+//! 规则（P0 定下的 7 条消息契约）：
 //! 1. `op` 前缀分域（`card.*` / `dock.*` / `settings.*` / `window.*` / `runtime.*`）；
 //! 2. `body` 只传值，不传句柄；
 //! 3. 命令语义：消费方必须真的生效或进 `inbox/failed/`；
@@ -1962,33 +1962,41 @@ fn feed(h: &mut u64, v: u64) {
     *h = h.wrapping_mul(0x0100_0000_01b3);
 }
 
+fn feed_path(h: &mut u64, p: &Path) {
+    match fs::metadata(p) {
+        Ok(md) => {
+            let t = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            feed(h, t);
+            feed(h, md.len());
+        }
+        Err(_) => feed(h, 0),
+    }
+}
+
 /// 配置 + 意图队列的「指纹」：绘制进程每拍比一次，变了就热载。
 ///
-/// 覆盖 5 个段文件的 mtime/size 与 inbox 的最大 seq —— 壳改设置（含 25Hz 的玻璃拖动）
-/// 和投意图都会让指纹变。
+/// 正常模式覆盖 5 个段文件的 mtime/size 与 inbox 的最大 seq —— 壳改设置（含 25Hz 的玻璃拖动）
+/// 和投意图都会让指纹变。回退模式（feature 或 `MC_LEGACY_CONFIG=1`）的真源是旧单文件
+/// `config.toml`，指纹只看它；否则壳改主题/玻璃/设置后绘制进程永远看不到变化。
 pub fn stamp() -> u64 {
     let dir = store_dir();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    if legacy_mode() {
+        feed_path(&mut h, &legacy_path());
+        return h;
+    }
     for sec in Section::ALL {
-        let p = dir.join(sec.file());
-        match fs::metadata(&p) {
-            Ok(md) => {
-                let t = md
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                feed(&mut h, t);
-                feed(&mut h, md.len());
-            }
-            Err(_) => feed(&mut h, 0),
-        }
+        feed_path(&mut h, &dir.join(sec.file()));
     }
     // 队列部分只扫 `inbox/`，不扫 `inbox/failed/`：`failed/` 里是「已作废」的意图，
     // 不会有谁再等它 —— 把它算进指纹只会为「多写了一份 .why」白触发一次热载。
     //
-    // 为什么没做成「目录 mtime 缓存」（P0 报告 §6.3 记的「索引化」）：
+    // 为什么没做成「目录 mtime 缓存」（P0 阶段讨论过的「索引化」方向）：
     // ①Windows 上目录时间戳是延迟写回的，新建/删除条目后**当场**读 `modified()` 常常
     //   还是旧值（实测直接读回 0 条 → 新意图永远看不见），不能当失效信号；
     // ②实测成本：一次扫描空目录 ~24µs、100 条 ~59µs，5 个段文件的 metadata ~38µs，
@@ -2004,7 +2012,9 @@ pub fn stamp() -> u64 {
 #[cfg(test)]
 pub(crate) static FS_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(test)]
+/// 这些单测验证五段文件/inbox 协议，只适用于正常分段模式；回退模式的单文件读写与
+/// 指纹由 `tests/legacy_config_hot_reload.rs`（运行期）和 feature-only 集成文件单独覆盖。
+#[cfg(all(test, not(feature = "legacy_config")))]
 mod tests {
     use super::*;
 
@@ -2434,6 +2444,8 @@ divider_before = true
     }
 
     /// 指纹只看 `inbox/`：失败档案（`failed/`）变化不该引起热载，但队列进出必须看见。
+    /// 仅分段模式适用；回退模式不消费 inbox，其指纹由独立集成测试覆盖。
+    #[cfg(not(feature = "legacy_config"))]
     #[test]
     fn stamp_tracks_inbox_but_not_the_failed_archive() {
         in_dir("stamp-scope", |dir| {
@@ -2457,6 +2469,7 @@ divider_before = true
     }
 
     /// 指纹仍然对「投意图 / 吃掉意图」敏感 —— 缓存不许把热载拖成瞎的。
+    #[cfg(not(feature = "legacy_config"))]
     #[test]
     fn stamp_follows_intent_enqueue_and_consume() {
         in_dir("stamp-live", |_dir| {

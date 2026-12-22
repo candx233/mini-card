@@ -7,6 +7,7 @@ pub mod color;
 pub mod coverage;
 pub mod dw;
 pub mod gradient;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 pub mod glass;
 pub mod image;
 pub mod layout;

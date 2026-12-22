@@ -25,11 +25,15 @@
   - readonly：reqlog 收到 /latest.json、没收到 /pkg.zip 且 exe 未变
     （update.rs 在下载前查目录可写；此阶段只剩该检查能让它停下且不下载）
 
-前提处理（旧脚本 kill_all 口径的原生版）：开跑前若检测到非沙箱的 mini-card.exe 在跑
-（正式 release 实例，属预期占用），默认模式打印日志后停机它与其 minicard-bin 子进程（按 pid 树杀，
-只动被检测到的 pid），全部场景结束（含异常 finally）时用 release exe 路径拉回正式实例并核验列进程在。
---no-restore 关闭这对停机/拉回。最终候选做发版门禁时，应先让它走正常退出握手落盘退出，再跑默认完整
-五场景；不要用默认模式强停正式实例，也不要用 --no-restore 在正式实例仍持锁时期待 good 通过。
+正式实例保护（跑前必读）：
+  · 默认模式若检测到任何非沙箱的 mini-card.exe，直接拒绝运行并返回非零；不结束、不拉回任何进程。
+  · 只有显式传 --stop-existing 才会按 pid 树停掉检测到的正式实例（壳 + 其 minicard-bin 子进程），
+    并在全部场景结束（含异常 finally）后只用被停进程原来的 exe 路径拉回、核验进程在；
+    --release-exe 候选不会用于恢复，避免把候选内嵌 native 写进真实已安装目录。
+  · --no-restore 不做停/拉回，且允许正式实例继续运行；它只适合单独调试拒绝类场景
+    （badsig/badsha/badzip/readonly），不能用于最终五场景门禁。
+  · 最终候选发版门禁请先正常退出正式实例，再跑默认完整五场景；不要用 --stop-existing 强停正式实例，
+    也不要在正式实例仍持锁时用 --no-restore 期待 good 通过。
 
 注意：沙箱子进程环境会被 good 场景拉起的新版 release 实例继承（MC_ALLOW_MULTI 等），
 release 构建忽略全部 MC_UPDATE_* 钩子，不会二次自动安装；release 同样忽略仅 debug 的 MC_ALLOW_MULTI，
@@ -37,9 +41,15 @@ release 构建忽略全部 MC_UPDATE_* 钩子，不会二次自动安装；relea
 release 实例在运行，good 会在替换后因看不到仍存活的沙箱新版而 FAIL（2026-12-19 实测 4/5）；完整五场景
 要求正式实例不在运行时执行默认模式（运行细节见 tools/verify/README.md）。
 
-用法（在仓库根目录）：python tools/verify/mc_update_e2e.py [good|badsig|badsha|badzip|readonly ...] [--no-restore]
+用法（在仓库根目录）：
+  python tools/verify/mc_update_e2e.py [good|badsig|badsha|badzip|readonly ...] [--stop-existing | --no-restore]
+  可选隔离参数：--debug-exe <当前 debug 壳> --release-exe <候选 release 壳> --work-dir <全新夹具目录>
 不带场景默认全跑五场景。隔离工作目录为 .release/<version>/e2e（本地忽略）；
-调试 exe 与正式 release exe 都按本仓库相对定位，不再引用本机固定路径。
+调试 exe 与正式 release exe 默认取仓库根 Cargo workspace 的 target 输出（CARGO_TARGET_DIR
+可覆盖 target 根，相对路径按仓库根解析）：<target>/debug/mini-card.exe 与
+<target>/release/mini-card.exe；不再引用本机固定路径。
+所有被测子进程的 APPDATA 都指向 `<work-dir>/appdata`，不会把内嵌 native 解到真实已安装目录；
+假更新服务器仍在父 Python 进程里读取既有签名私钥，不会复制私钥。
 """
 import ctypes
 import ctypes.wintypes as wt
@@ -54,12 +64,18 @@ import time
 import zipfile
 from pathlib import Path
 
+try:
+    import mc_paths
+except ModuleNotFoundError:
+    from tools.verify import mc_paths
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = str(Path(__file__).resolve().parents[2])
 
 
 def _cargo_version_tuple():
-    src = open(os.path.join(ROOT, "src-tauri", "Cargo.toml"), encoding="utf-8").read()
+    with open(os.path.join(ROOT, "src-tauri", "Cargo.toml"), encoding="utf-8") as f:
+        src = f.read()
     m = re.search(r'^version = "(\d+)\.(\d+)\.(\d+)"', src, re.M)
     assert m, "src-tauri/Cargo.toml 找不到 package version"
     return tuple(int(x) for x in m.groups())
@@ -70,8 +86,9 @@ VERSION = "%d.%d.%d" % VERSION_TUPLE
 SCRATCH = os.path.join(ROOT, ".release", VERSION)
 WORK = os.path.join(SCRATCH, "e2e")
 SANDBOX = os.path.join(WORK, "sandbox")
-DEBUG_EXE = os.path.join(ROOT, "src-tauri", "target", "debug", "mini-card.exe")
-RELEASE_EXE = os.path.join(ROOT, "src-tauri", "target", "release", "mini-card.exe")
+APP_DATA = os.path.join(WORK, "appdata")
+DEBUG_EXE = str(mc_paths.shell_debug_exe(repo_root=ROOT))
+RELEASE_EXE = str(mc_paths.shell_release_exe(repo_root=ROOT))
 PY = sys.executable
 _USER = os.environ.get("USERNAME") or getpass.getuser()
 PORT = 8700 + (os.getpid() % 200)   # 每次跑换个端口，避免上一轮孤儿服务器占着
@@ -85,6 +102,7 @@ def _next_ver():
 
 
 TEST_VER = _next_ver()
+PKG_TOP = "MiniCard-v%s" % TEST_VER
 
 
 def sh(cmd, **kw):
@@ -92,7 +110,8 @@ def sh(cmd, **kw):
 
 
 def sha256(p):
-    return hashlib.sha256(open(p, "rb").read()).hexdigest()
+    with open(p, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 def procs_parsed():
@@ -116,7 +135,29 @@ def procs():
 
 
 def _is_sandbox_path(path):
-    return path.lower().startswith(SANDBOX.lower())
+    root = os.path.normcase(os.path.abspath(SANDBOX)).rstrip("\\/")
+    candidate = os.path.normcase(os.path.abspath(path))
+    return candidate.startswith(root + os.sep)
+
+
+def _fresh_work_dir_error(path):
+    """自定义 --work-dir 必须是仓库之外/之下、非当前目录、且不存在或为空的目录。"""
+    p = os.path.normcase(os.path.abspath(path))
+    root = os.path.normcase(os.path.abspath(ROOT))
+    cwd = os.path.normcase(os.path.abspath(os.getcwd()))
+    if p == cwd:
+        return "--work-dir 不能是当前工作目录"
+    try:
+        if os.path.commonpath([p, root]) == p:
+            return "--work-dir 不能是仓库根或其祖先"
+    except ValueError:
+        pass
+    if os.path.exists(path):
+        if not os.path.isdir(path):
+            return "--work-dir 已存在且不是目录：%s" % path
+        if os.listdir(path):
+            return "--work-dir 必须是全新空目录（拒绝覆盖旧证据）：%s" % path
+    return None
 
 
 def kill_pid_tree(pid):
@@ -145,37 +186,49 @@ def stop_formal():
     for pid, path in formal_procs():
         print("检测到正式实例 pid=%d path=%s，将停机跑台架、结束拉回" % (pid, path))
         kill_pid_tree(pid)
-        stopped.append(pid)
+        stopped.append((pid, path))
     if stopped:
         time.sleep(2)
     return stopped
 
 
-def restore_formal(stopped_pids):
-    """用 release exe 路径拉回正式实例并核验它在进程列表里。"""
-    if not stopped_pids:
-        return None
-    if not os.path.exists(RELEASE_EXE):
-        print("⚠️ 无法拉回正式实例：release exe 不存在 %s" % RELEASE_EXE)
-        return None
-    sh('powershell -NoProfile -Command "Start-Process -FilePath \'%s\'"' % RELEASE_EXE)
+def restore_formal(stopped):
+    """只用被停进程的原始 exe 路径拉回正式实例，绝不用 --release-exe 候选覆盖真实安装。"""
+    if not stopped:
+        return []
+    expected = {}
+    for _pid, path in stopped:
+        if _is_sandbox_path(path) or not os.path.isfile(path):
+            print("⚠️ 跳过无法拉回的原始正式实例路径：%s" % path)
+            continue
+        expected[os.path.normcase(os.path.abspath(path))] = path
+        quoted = path.replace("'", "''")
+        sh("powershell -NoProfile -Command \"Start-Process -FilePath '%s'\"" % quoted)
+    restored = []
     for _ in range(30):
         time.sleep(0.5)
+        found = {}
         for pid, path in procs_parsed():
-            if path.lower() == RELEASE_EXE.lower():
+            if _is_sandbox_path(path):
+                continue
+            key = os.path.normcase(os.path.abspath(path))
+            if key in expected and key not in [os.path.normcase(os.path.abspath(p)) for p in found]:
+                found[key] = pid
                 print("正式实例已拉回 pid=%d path=%s" % (pid, path))
-                return pid
-    print("⚠️ 拉回后 15s 内正式实例不在进程列表里（再手动双击 release exe）:", procs())
-    return None
+        if len(found) >= len(expected):
+            restored = [found[k] for k in expected]
+            return restored
+    print("⚠️ 拉回后 15s 内原正式实例未全部回到进程列表（请手动启动原 release exe）:", procs())
+    return []
 
 
 def make_pkg(path, exe_source):
-    """假更新包：MiniCard-v0.1.1/mini-card.exe（= 指定 exe）+ 使用说明.txt"""
+    """假更新包：MiniCard-v<测试版本>/mini-card.exe（= 指定 exe）+ 使用说明.txt"""
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.write(exe_source, "MiniCard-v0.1.1/mini-card.exe")
-        zi = zipfile.ZipInfo("MiniCard-v0.1.1/使用说明.txt")
+        z.write(exe_source, PKG_TOP + "/mini-card.exe")
+        zi = zipfile.ZipInfo(PKG_TOP + "/使用说明.txt")
         zi.flag_bits |= 0x800
-        z.writestr(zi, "\ufeffMini Card v0.1.1 测试说明书\r\n".encode("utf-8"))
+        z.writestr(zi, ("\ufeffMini Card v%s 测试说明书\r\n" % TEST_VER).encode("utf-8"))
 
 
 def kill_orphan_servers():
@@ -209,6 +262,7 @@ def reset_sandbox():
             break
         time.sleep(1.5)
     os.makedirs(SANDBOX, exist_ok=True)
+    os.makedirs(APP_DATA, exist_ok=True)
     shutil.copyfile(DEBUG_EXE, os.path.join(SANDBOX, "mini-card.exe"))
     got = sha256(os.path.join(SANDBOX, "mini-card.exe"))
     assert got == sha256(DEBUG_EXE), "沙箱没恢复成 debug exe（可能还有进程占着）"
@@ -250,7 +304,10 @@ def seed_good_cfg(cfg_dir):
     env = dict(os.environ)
     for k in ("MC_UPDATE_API", "MC_UPDATE_AUTO_INSTALL", "MC_UPDATE_RESULT_FILE"):
         env.pop(k, None)
-    env.update({"MC_ALLOW_MULTI": "1", "MC_CONFIG_DIR": cfg_dir, "MC_LIVE_INSTANCE": "e2e_seed"})
+    env.update({
+        "MC_ALLOW_MULTI": "1", "MC_CONFIG_DIR": cfg_dir, "MC_LIVE_INSTANCE": "e2e_seed",
+        "APPDATA": APP_DATA,
+    })
     proc = subprocess.Popen([DEBUG_EXE], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         need = ("settings.toml", "cards.toml", "dock.toml", "runtime.toml", "window.toml")
@@ -294,6 +351,7 @@ def start_sandbox(result_file, cfg_dir, live_suffix):
         "MC_ALLOW_MULTI": "1",
         "MC_CONFIG_DIR": cfg_dir,
         "MC_LIVE_INSTANCE": live_suffix,
+        "APPDATA": APP_DATA,
     })
     env.pop("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", None)
     try:
@@ -314,7 +372,7 @@ def start_sandbox(result_file, cfg_dir, live_suffix):
     return None
 
 
-def scenario(mode, expect_kw, readonly=False):
+def scenario(mode, readonly=False):
     reqlog = os.path.join(WORK, "req_%s.log" % mode)
     result_file = os.path.join(WORK, "result_%s.txt" % mode)
     cfg_dir = os.path.join(WORK, "cfg_%s" % mode)
@@ -369,7 +427,7 @@ def scenario(mode, expect_kw, readonly=False):
     pkg_hash = sha256(os.path.join(WORK, "pkg.zip"))
     # 包内 exe 的 sha256（断言比这个，不是比 zip 的 sha）
     with zipfile.ZipFile(os.path.join(WORK, "pkg.zip")) as _z:
-        pkg_exe = hashlib.sha256(_z.read("MiniCard-v0.1.1/mini-card.exe")).hexdigest()
+        pkg_exe = hashlib.sha256(_z.read(PKG_TOP + "/mini-card.exe")).hexdigest()
     reqs = open(reqlog, encoding="utf-8").read() if os.path.exists(reqlog) else ""
     olds = _safe(lambda: [f for f in os.listdir(SANDBOX) if f.lower().startswith("mini-card.old")], "%s")
     live = procs()
@@ -424,35 +482,89 @@ def scenario(mode, expect_kw, readonly=False):
             "after": after[:16], "pkg": pkg_hash[:16], "pkg_exe": pkg_exe[:16]}
 
 
-def main():
+def main(argv=None):
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    argv = sys.argv[1:]
+    argv = list(sys.argv[1:] if argv is None else argv)
+    global DEBUG_EXE, RELEASE_EXE, WORK, SANDBOX, APP_DATA
+
+    def take_option(flag):
+        if flag not in argv:
+            return None
+        i = argv.index(flag)
+        if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+            raise ValueError("%s 缺少路径值" % flag)
+        value = argv[i + 1]
+        del argv[i:i + 2]
+        return value
+
+    try:
+        debug_override = take_option("--debug-exe")
+        release_override = take_option("--release-exe")
+        work_override = take_option("--work-dir")
+    except ValueError as exc:
+        print(str(exc))
+        return 2
+    if debug_override is not None:
+        DEBUG_EXE = os.path.abspath(debug_override)
+    if release_override is not None:
+        RELEASE_EXE = os.path.abspath(release_override)
+    if work_override is not None:
+        candidate_work = os.path.abspath(work_override)
+        work_err = _fresh_work_dir_error(candidate_work)
+        if work_err:
+            print(work_err)
+            return 2
+        WORK = candidate_work
+        SANDBOX = os.path.join(WORK, "sandbox")
+        APP_DATA = os.path.join(WORK, "appdata")
+    scenarios = ("good", "badsig", "badsha", "badzip", "readonly")
+    flags = ("--stop-existing", "--no-restore")
+    unknown = [a for a in argv if a not in scenarios + flags]
+    if unknown:
+        print("未知参数：%s（可用场景：%s；可选开关：%s）" % (
+            " ".join(unknown), "/".join(scenarios), " / ".join(flags)))
+        return 2
+    stop_existing = "--stop-existing" in argv
     no_restore = "--no-restore" in argv
-    only = [a for a in argv if a in ("good", "badsig", "badsha", "badzip", "readonly")]
+    if stop_existing and no_restore:
+        print("--stop-existing 与 --no-restore 互斥：不能同时要求强停既有实例和保留它们")
+        return 2
+    only = [a for a in argv if a in scenarios]
     modes = only or ["good", "badsig", "badsha", "badzip", "readonly"]
-    os.makedirs(WORK, exist_ok=True)
     stopped_formal = []
     report = []
-    try:
+    formal = formal_procs()
+    if formal and not stop_existing:
         if no_restore:
-            if formal_procs():
-                print("--no-restore：不会停机/拉回正式实例，正式实例留着跑（沙箱靠 MC_ALLOW_MULTI 并存）:",
-                      procs())
+            print("--no-restore：不会停机/拉回正式实例，正式实例留着跑（沙箱靠 MC_ALLOW_MULTI 并存）:",
+                  procs())
         else:
+            print("拒绝运行：检测到 %d 个非沙箱 mini-card.exe 实例，未停止或修改任何进程：" % len(formal))
+            for pid, path in formal:
+                print("  pid=%d path=%s" % (pid, path))
+            print("请先正常退出这些实例后重跑；只有明确允许脚本临时强停并在结束后拉回时，才传 --stop-existing。")
+            return 1
+    missing_exe = [p for p in (DEBUG_EXE, RELEASE_EXE) if not os.path.isfile(p)]
+    if missing_exe:
+        print("找不到 E2E 所需可执行文件：%s" % ", ".join(missing_exe))
+        return 2
+    os.makedirs(WORK, exist_ok=True)
+    try:
+        if stop_existing:
             stopped_formal = stop_formal()
         make_pkg(os.path.join(WORK, "pkg.zip"), RELEASE_EXE)
         for mode in modes:
-            r = scenario(mode, "", readonly=(mode == "readonly"))
+            r = scenario(mode, readonly=(mode == "readonly"))
             report.append(r)
             print("[%s] %s  result=%s" % ("PASS" if r["ok"] else "FAIL", r["mode"],
                                          r.get("result", r.get("detail", ""))[:120]))
     finally:
         kill_sandbox()
         kill_orphan_servers()
-        if stopped_formal and not no_restore:
+        if stopped_formal:
             restore_formal(stopped_formal)
 
     print("=" * 78)

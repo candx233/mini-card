@@ -1,4 +1,5 @@
-//! 文字层：DirectWrite + 私有字体集（AddFontFile → 自建 font collection，不写注册表、不装系统字体）。
+//! 文字层：DirectWrite 排版与栅格化（下文浏览器/CSS 对照均指已删除的旧 WebView 版/Chromium 参考）。产品路径走系统字体集（`TextEngine::from_system`，
+//! 当前为 Microsoft YaHei）；私有字体加载器仅保留给历史单测夹具。
 //!
 //! 行盒口径按 CSS 复刻：line-height = size × lh；内容区 = (ascent+descent)×size；
 //! baseline = (lineHeight − 内容区)/2 + ascent×size（half-leading）。这样 1.15 这种紧行高
@@ -43,9 +44,9 @@ pub struct TextEngine {
     pub upem: u16,
     /// 字集里实际有的字面：`(声明的 CSS 字重, 字体内部的 OS/2 字重)`，按 CSS 档升序。
     ///
-    /// 这两个数**不是一回事**：MiSans 三份 TTF 的内部值是 330 / 380 / 520，而浏览器
-    /// 按 `@font-face` 的声明值 400 / 500 / 600 选面。DWrite 只认内部值，所以选面
-    /// 必须先按 CSS 算法挑「声明档」，再翻译回它认识的那个内部值。
+    /// 这两个数**不一定相同**：系统字体的标准字重档（如雅黑 400 / 700）两者一致；
+    /// 历史自定义字面（如 330 / 380 / 520）则需要先按 CSS 算法挑「声明档」
+    /// （400 / 500 / 600），再翻译回 DWrite 认识的内部值。
     faces: Vec<(u16, u16)>,
     /// 等宽数字（.num 的 font-variant-numeric: tabular-nums）
     typo: Option<IDWriteTypography>,
@@ -131,8 +132,8 @@ impl TextEngine {
         }
     }
 
-    /// 用**系统字体集**加载 family（2026-11-19 全栈换微软默认字体，见本地台账
-    /// `.engineering/font-swap-ms-default`，不入库）。与 [`Self::new_weights`] 的私有字集
+    /// 用**系统字体集**加载 family（2026-11-19 全栈换微软默认字体，切换过程只留在
+    /// 未入库的本地记录里）。与 [`Self::new_weights`] 的私有字集
     /// （AddFontFile 自建、无系统回退）不同，系统字体集自带 DWrite 的字体回退链：
     /// 字形缺失时由系统 fallback 映射，不再出豆腐块（历史文档多次建议、换系统字体后天然获得）。
     ///
@@ -301,8 +302,9 @@ impl TextEngine {
         unsafe {
             // 只选真字面（S4）：不做小字补墨、不做合成加粗。
             let face_w = self.css_weight(weight);
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if std::env::var("MC_DBG_WEIGHT").is_ok() {
-                eprintln!("want {} → face {} / 字面 {:?}", weight, face_w, self.faces);
+                minicard_shell::mlog!("want {} → face {} / 字面 {:?}", weight, face_w, self.faces);
             }
             let fmt = self.factory.CreateTextFormat(
                 &self.family,
@@ -590,8 +592,8 @@ impl TextEngine {
     ///
     /// 不能直接用字体 ascent：行盒顶不等于 em 顶，中间隔着 half-leading
     /// `(line_height - (ascent+descent)·size) / 2`。`line-height:1` 时它是**负的**
-    /// （MiSans 的字面框 1.326em 比行盒高），漏掉这一项会让基线对齐的兄弟节点
-    /// 整体下移 6.2px（网络卡单位「MB/s」就是这么偏的）。
+    /// （字面 ascent+descent 大于 1em 时，例如 1.326em 就会超出行盒），漏掉这一项会让
+    /// 基线对齐的兄弟节点整体下移数像素（网络卡单位「MB/s」曾因此偏移）。
     pub fn ascent_of(&self, t: &crate::layout::TextSpec) -> f32 {
         crate::metrics::baseline_from_top(t.line_h, self.ascent, self.descent, t.size)
     }
@@ -715,37 +717,36 @@ impl crate::layout::Measurer for TextEngine {
 mod tests {
     use super::*;
 
-    fn engine() -> Option<TextEngine> {
-        let p = std::path::Path::new("../assets/fonts/MiSans-Regular.ttf");
-        if !p.exists() {
-            eprintln!("跳过：字体不在 {}（先跑 assets/fonts/build_misans_ttf.py）", p.display());
-            return None;
-        }
-        Some(TextEngine::new(p, "MiSans").unwrap())
+    /// 系统字体引擎：产品自 2026-11-19 起走系统字体集，通用排版行为用例直接测
+    /// Microsoft YaHei（缺失时由 `from_system` 的系统回退兜底，不再依赖仓库内字体资产）。
+    fn engine() -> TextEngine {
+        TextEngine::from_system("Microsoft YaHei").expect("系统字体引擎不可用")
     }
 
-    /// 装齐三个字面（Regular 330 / Medium 380 / Semibold 520）的引擎 —— 选面口径的用例要用。
-    fn engine3() -> Option<TextEngine> {
+    /// 旧 MiSans 三字面（330 / 380 / 520）夹具：只服务按该参考字体标定的历史数值用例。
+    /// 这些用例已显式 `#[ignore]`，等待按系统字体重标定；若强制跑 `--ignored`，缺资产会直接失败。
+    fn engine3() -> TextEngine {
         let dir = std::path::Path::new("../assets/fonts");
         let files: Vec<std::path::PathBuf> =
             ["MiSans-Regular.ttf", "MiSans-Medium.ttf", "MiSans-Semibold.ttf"]
                 .iter()
                 .map(|n| dir.join(n))
-                .filter(|p| p.exists())
                 .collect();
-        if files.len() < 3 {
-            eprintln!("跳过：三个字面不全（{}）", dir.display());
-            return None;
-        }
+        assert!(
+            files.iter().all(|p| p.exists()),
+            "旧 MiSans 参考字面已从仓库移除（{}）；请按系统字体重标定后再运行",
+            dir.display()
+        );
         let refs: Vec<&std::path::Path> = files.iter().map(|p| p.as_path()).collect();
-        Some(TextEngine::new_weights(&refs, "MiSans").unwrap())
+        TextEngine::new_weights(&refs, "MiSans").unwrap()
     }
 
     /// CSS 字重必须落到浏览器会用的那一面：400 → Regular(330)、500 → Medium(380)、
     /// 600 → Semibold(520)。400 若落到 Medium，tnum 数字每字宽就从 595 变 604/1000 em。
     #[test]
+    #[ignore = "MiSans 参考字体已移除；等待按系统字体重定标后启用"]
     fn css_字重映射到正确的内部字面() {
-        let Some(te) = engine3() else { return };
+        let te = engine3();
         let pic = |w: u16| te.css_weight(w);
         assert_eq!(pic(400), 330, "CSS 400 应取 Regular(330)，字面表 {:?}", te.faces);
         assert_eq!(pic(500), 380, "CSS 500 应取 Medium(380)，字面表 {:?}", te.faces);
@@ -822,8 +823,9 @@ mod tests {
     /// 选面的**后果**：400 的等宽数字是 Regular 的 594/1000 em（Medium 是 604）。
     /// 只断言 `css_weight` 的返回值不够 —— DWrite 拿到真值才真的换了面。
     #[test]
+    #[ignore = "MiSans 参考字体已移除；等待按系统字体重定标后启用"]
     fn css_400_的等宽数字是_regular_的宽度() {
-        let Some(te) = engine3() else { return };
+        let te = engine3();
         let size = 100.0;
         let w = |weight: u16| {
             let spec = crate::layout::TextSpec {
@@ -867,7 +869,7 @@ mod tests {
     /// 命中旧布局，数字会被右对齐到 4096 的位置，整块飞出卡片（看着像「数值消失了」）。
     #[test]
     fn 布局缓存键必须含宽度() {
-        let Some(te) = engine() else { return };
+        let te = engine();
         let fmt = te.format_cached(13.125, 15.09375, 1).unwrap();
         let wide = te.layout_cached(1, &fmt, "27%", 4096.0, 20.0, true).unwrap();
         let narrow = te.layout_cached(1, &fmt, "27%", 60.0, 20.0, true).unwrap();
@@ -885,7 +887,7 @@ mod tests {
 
     #[test]
     fn 不换行模式永远单行且宽度溢出() {
-        let Some(te) = engine() else { return };
+        let te = engine();
         let fmt = te.format_mode(SIZE, LH, 0, Mode::Clip).unwrap();
         let l = te.layout_mode(0, &fmt, LONG, 60.0, LH, false, Mode::Clip).unwrap();
         let (w, _, lines) = metrics(&l);
@@ -895,7 +897,7 @@ mod tests {
 
     #[test]
     fn 换行模式按盒宽折行且高等于行数乘行高() {
-        let Some(te) = engine() else { return };
+        let te = engine();
         let fmt = te.format_mode(SIZE, LH, 0, Mode::Wrap).unwrap();
         let l = te.layout_mode(0, &fmt, LONG, 60.0, 400.0, false, Mode::Wrap).unwrap();
         let (w, h, lines) = metrics(&l);
@@ -909,7 +911,7 @@ mod tests {
 
     #[test]
     fn 中文按字符折行() {
-        let Some(te) = engine() else { return };
+        let te = engine();
         let fmt = te.format_mode(SIZE, LH, 0, Mode::Wrap).unwrap();
         // 中文没有空格：按词粒度会整段不折，必须按字符
         let l = te.layout_mode(0, &fmt, "迷你卡片测试歌名", 40.0, 400.0, false, Mode::Wrap).unwrap();
@@ -919,7 +921,7 @@ mod tests {
 
     #[test]
     fn 省略号把宽度收进盒内且比裁剪模式窄() {
-        let Some(te) = engine() else { return };
+        let te = engine();
         let clip_fmt = te.format_mode(SIZE, LH, 0, Mode::Clip).unwrap();
         let ell_fmt = te.format_mode(SIZE, LH, 0, Mode::Ellipsis).unwrap();
         let clip = te.layout_mode(0, &clip_fmt, LONG, 60.0, LH, false, Mode::Clip).unwrap();
@@ -934,7 +936,7 @@ mod tests {
 
     #[test]
     fn 放得下时不加省略号() {
-        let Some(te) = engine() else { return };
+        let te = engine();
         let clip_fmt = te.format_mode(SIZE, LH, 0, Mode::Clip).unwrap();
         let ell_fmt = te.format_mode(SIZE, LH, 0, Mode::Ellipsis).unwrap();
         let clip = te.layout_mode(0, &clip_fmt, "AB", 200.0, LH, false, Mode::Clip).unwrap();
@@ -947,7 +949,7 @@ mod tests {
 
     #[test]
     fn 度量区分_nowrap_与_wrap() {
-        let Some(mut te) = engine() else { return };
+        let mut te = engine();
         use crate::layout::Measurer;
         // nowrap：宽度就是自然宽（父容器负责裁），高恒为一行
         let nowrap = crate::layout::TextSpec::new(LONG, SIZE, LH);
@@ -967,8 +969,9 @@ mod tests {
     /// 用今天块（19 宽）量左右留白反推：10 → 左 2.0 / 右 1.0（偏右 +0.50）；31 → 左 1.33 / 右 3.0（偏左 −0.83）。
     /// 之所以不直接信"居中"：DWrite 居的是 advance 盒，「1」的字形在 advance 里偏左。
     #[test]
+    #[ignore = "MiSans 参考字体已移除；等待按系统字体重定标后启用"]
     fn ink_偏差与像素测量同口径() {
-        let Some(te) = engine3() else { return };
+        let te = engine3();
         let mut spec = crate::layout::TextSpec::new("10", 14.0, 17.5);
         spec.weight = 600;
         spec.tabular = true;
@@ -1026,8 +1029,8 @@ pub fn draw_text(
 
 /// 出图用的 gamma。
 ///
-/// 实测（`--probe clock` 240×120、`--glass 0 --no-glass`，对 `_card_ref.py` 的真
-/// WebView2 参考图；判据见 `docs/verify/minicard_center/_aa_edge.py`）：
+/// 实测（`--probe clock` 240×120、`--glass 0 --no-glass`，对照当时脚本生成的真
+/// WebView2 参考图；判据是已不入库的离线抗锯齿边缘分析）：
 ///
 /// | gamma | 平均差 | p95 | 墨量 | 边缘 10–90 宽度 p50 |
 /// |-------|--------|-----|------|--------------------|

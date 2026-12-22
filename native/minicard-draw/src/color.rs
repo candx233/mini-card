@@ -203,7 +203,7 @@ impl Palette {
         self
     }
 
-    /// 浅色主题（主界面「深色字」）：照 card.html::__setTheme(false) 的四个 token
+    /// 浅色主题（主界面「深色字」）：沿用已删除的旧 WebView 版 `card.html::__setTheme(false)` 的四个 token
     /// 换 fg/muted/border，其余由 fg 派生的色一并重算。
     pub fn with_theme(mut self, dark: bool) -> Self {
         if dark {
@@ -231,7 +231,7 @@ impl Palette {
         self
     }
 
-    /// 按 config 的强调色覆盖 `--accent` / `--on-accent`（口径同 `card.html:paintOnAccent()`）：
+    /// 按 config 的强调色覆盖 `--accent` / `--on-accent`（口径同已删除的旧 WebView 版 `card.html:paintOnAccent()`）：
     /// 只有「近白强调色」才把压在强调色上的字翻成深色，粉/蓝/绿一律白字。
     ///
     /// `accent_mix`（accent 66% + fg 34%，日历节日标签用）在混合后按墨色方向
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn light_theme_recomputes_fg_derived_colors() {
         let p = Palette::new(30.0, false).with_theme(false);
-        // 浅色主题是深字（card.html --fg 0.28），所有由 fg 派生出来的色也要跟着暗
+        // 浅色主题是深字（已删除的旧 WebView 版 `card.html` 的 --fg 0.28），所有由 fg 派生出来的色也要跟着暗
         assert!(p.fg.r < 0.40, "fg 应翻成深色，实际 {}", p.fg.r);
         assert!(p.muted.r < 0.60, "muted 应翻成深色，实际 {}", p.muted.r);
         assert!(p.fill.r < 0.45, "fill 应跟 fg 一起暗，实际 {}", p.fill.r);
@@ -323,7 +323,7 @@ mod tests {
 
     /// 最坏亮底（纯白 underlay 经 A=0.42 曲线后 sRGB 107、Y≈0.147，纱 α=0）
     /// 之上的逐 token 对比度。半透明 token 先按 source-over 合成到该底上再算。
-    /// 目标口径（`docs/luminance-adaptive-plan.md` §4.2 / D2）：
+    /// 目标口径（D2 定的对比度目标）：
     /// fg/fill ≥4.5（正文级，纱 α=0 时由曲线保证），muted ≥4.2，
     /// warn/accent_mix/danger ≥图形级（饱和色在中灰底上的物理上限，典型暗底另验）。
     /// 白纱 α>0 时白字对比度下降是已声明取舍（见模块头注与下方地板断言）。

@@ -1,7 +1,7 @@
-//! 天气卡：`web/card.html` 的 `.card-weather` / `.w-*` 搬到 D2D（320×240 基准）。
+//! 天气卡：旧 WebView 版（已删除）的 `web/card.html` 的 `.card-weather` / `.w-*` 搬到 D2D（320×240 基准；下文浏览器口径均指这个已删除的旧版）。
 //!
 //! 三块：城市 + 大温度 + 当前图标（左右分置）· 三日预报（三列，上下各一条 1px 分隔线）·
-//! 底行空气质量 / 湿度。图标是 `card.html` 里那 7 个 WMO 小图，路径原文搬过来走
+//! 底行空气质量 / 湿度。图标是旧 WebView 版（已删除）的 `card.html` 里那 7 个 WMO 小图，路径原文搬过来走
 //! `Path::svg`（含 SVG 端点式圆弧的换算），不是切图。
 
 use windows::core::Result;
@@ -40,9 +40,9 @@ pub struct Weather {
     /// 空气质量指数 AQI（2026-11-29 用户「空气质量换成空气良 + 数值」）；None = 没取到
     pub aqi: Option<f64>,
     pub humidity: Option<i32>,
-    /// 还没拿到快照（浏览器口径：整卡「等待数据…」）
+    /// 还没拿到快照（已删除的旧 WebView 版浏览器口径：整卡「等待数据…」）
     pub empty: bool,
-    /// 快照超过 35 分钟没更新（浏览器口径：整卡「数据异常」，`card.html::computeState`）
+    /// 快照超过 35 分钟没更新（已删除的旧 WebView 版浏览器口径：整卡「数据异常」，`card.html::computeState`）
     pub error: bool,
 }
 
@@ -162,7 +162,7 @@ impl Tokens {
             temp_lh: 4.75 * r * 0.92,
             // 3.375 → 4.125（2026-11-10 用户「大天气图标也可以调大一点」）：66px 设计 / 49.5px 活卡（240×180）。
             // 上限卡在「顶部左列自然高」= city_lh + city_mb + temp_lh = 89.56px 设计 / 67.17px 活卡：
-            // 再大顶栏会被图标撑高、整栈下移，底行离下沿不足 6px（三档对比见 docs/verify/wx-tune/）。
+            // 再大顶栏会被图标撑高、整栈下移，底行离下沿不足 6px（当时的三档对比取证图未入库）。
             sun_sz: 4.125 * r,
             sun_stroke: 1.5,
             d3_gap: 0.5 * r,
@@ -295,7 +295,7 @@ fn deg(v: Option<f32>) -> String {
 }
 
 fn tree(t: &Tokens, w: &Weather) -> Node {
-    // 与浏览器同口径：没快照 = 等待数据…；有快照但超过 35 分钟没更新 = 数据异常
+    // 与已删除的旧 WebView 版浏览器同口径：没快照 = 等待数据…；有快照但超过 35 分钟没更新 = 数据异常
     let state_text = if w.error {
         Some("数据异常")
     } else if w.empty {
@@ -526,7 +526,7 @@ fn paint_tree(
     if pl.id == 8020 {
         // 1px 分隔线吸附整行（CSS 同样会吸附；跟着分数坐标画会摊成两行各半）
         let r = pl.rect;
-        // 向下取整：浏览器把 109.42 处的 1px 边框画在第 109 行（不是 110）
+        // 向下取整：旧 WebView 版（已删除）的浏览器把 109.42 处的 1px 边框画在第 109 行（不是 110）
         let top = r.y.floor();
         let bottom = r.bottom().floor() - 1.0;
         set_color(
@@ -662,7 +662,7 @@ mod tests {
     /// 2026-11-10 用户「今天明天后天字太小了 / 大天气图标也可以调大一点」：
     /// 三日日期 13.5→17 设计 px、当前天气大图标 54→66 设计 px（活卡 240×180 → 12.75 / 49.5px）。
     /// 图标边长必须 ≤ 顶部左列自然高（城市行盒 + 城市下边距 + 大温度行盒）：再大顶栏会被撑高、
-    /// 整栈下移，底行会贴到卡下沿（三档对比见 `docs/verify/wx-tune/cmp2.png`）。
+    /// 整栈下移，底行会贴到卡下沿（当时的三档对比取证图未入库）。
     #[test]
     fn 天气日期与大图标调大后的预算() {
         let t = Tokens::weather(320.0, 240.0);
@@ -795,7 +795,7 @@ mod tests {
         // 三日块高 = day_lh + 2×day_gap + day_ic + t_fs + 2×(d3_pv + 1px 边框)；2026-12-10 字体收档后 88.40（旧 90.55）
         let block = t.day_lh + 2.0 * t.day_gap + t.day_ic + t.t_fs + 2.0 * (t.d3_pv + 1.0);
         assert!((block - 88.40).abs() < 0.05, "三日块高 {:.2} 偏离 88.40", block);
-        // 活卡档 240×180（k = 0.75）与浏览器同口径
+        // 活卡档 240×180（k = 0.75）与旧 WebView 版（已删除）的浏览器同口径
         let s = Tokens::weather(240.0, 180.0);
         assert!((s.day_ic - 22.5).abs() < 0.01, "活卡 day_ic = {:.2}", s.day_ic);
         assert!((s.air_fs - 15.0).abs() < 0.01, "活卡 air_fs = {:.2}", s.air_fs);
@@ -827,7 +827,7 @@ mod tests {
         assert!((icon.rect.w - t.day_ic).abs() < 0.01, "图标盒宽 {:.2}", icon.rect.w);
     }
 
-    /// 状态文案与浏览器同口径（card.html::computeState）：
+    /// 状态文案与旧 WebView 版（已删除）的浏览器同口径（`card.html::computeState`）：
     /// 没快照 = 「等待数据…」；有快照但 >35 min 没更新 = 「数据异常」，且 error 优先于 empty。
     #[test]
     fn 天气状态文案() {

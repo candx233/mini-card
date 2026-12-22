@@ -1,6 +1,6 @@
 //! Dock 后端（0.1.2）：图标提取缓存 / 启动 / 运行态。
 //!
-//! 数据链路全部在 `docs/dock-spike.md`（真机 spike，一键复跑 `docs/verify/mc_dock_spike.py`）里验过：
+//! 以下数据链路均在 0.1.2 的真机 spike 中验过（当时的记录与一键复跑脚本未入库）：
 //! · 图标：SHGetFileInfoW → SHGetImageList(JUMBO/EXTRALARGE/LARGE) → IImageList::GetIcon
 //!   → DrawIconEx 到 32bpp DIB（BI_BITFIELDS + alpha 掩码）→ 反预乘 → PNG。
 //!   ⚠️ 路径**必须反斜杠**（正斜杠一律返回 0）；DIB 是**预乘 alpha**；
@@ -66,7 +66,7 @@ fn fnv1a_hex_bytes(b: &[u8]) -> String {
 /// 条目图标（PNG 路径）。
 /// · `item.icon` 非空且文件存在 → 直接用（用户自定义）
 /// · 缓存命中（缓存文件比源文件新）→ 直接用
-/// · 否则现提一次；URL / 不存在的路径 → None（前端落首字母色块）
+/// · 否则现提一次；URL / 不存在的路径 → None（原生端落首字母色块；旧 WebView 前端的同名回退已删除）
 pub fn ensure_icon(item: &DockItem) -> Option<PathBuf> {
     if !item.icon.is_empty() {
         let p = PathBuf::from(&item.icon);

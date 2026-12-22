@@ -4,7 +4,7 @@
 //! - 探针（`minicard-bin --probe menu/menu-hover`）也调它，保证「探针出图 = 真菜单」。
 //!
 //! 坐标全是 **DIP**：`Gfx` 的 DPI 决定物理像素，圆角/行高/描边不需要再逐项乘。
-//! 与 `web/menu.html` 的对应：盒 = 168×80 的 `.menu`（宽可被文案撑开）、行 = 32、
+//! 与旧 WebView 版（已删除）的 `web/menu.html` 的对应：盒 = 168×80 的 `.menu`（宽可被文案撑开）、行 = 32、
 //! 左右文字留白 10、字号 13.5、1px 描边、danger hover 红。
 
 use minicard_draw::color::Palette;

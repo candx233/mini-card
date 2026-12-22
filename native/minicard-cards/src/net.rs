@@ -1,6 +1,6 @@
-//! 网络卡：`web/card.html` 的 `.card-net` / `.net-*` 搬到 D2D（120×120）。
+//! 网络卡：旧 WebView 版（已删除）的 `web/card.html` 的 `.card-net` / `.net-*` 搬到 D2D（120×120）。
 //!
-//! 排版口径（`card.html` 七改之后）：
+//! 排版口径（沿用已删除的旧 WebView 版 `card.html` 七改之后）：
 //! - 两行 `flex:1 1 0` 各占半卡、行内垂直居中 → 数值「到卡边」与「到分隔线」等距（30/30）；
 //! - 分隔线不挂在行上，画在 rows 盒的 50%（y = 60），走 padding box 所以恒在正中；
 //! - 箭头是 22px 白字装进 12px **固定列**（x 恒为左 padding）；2026-11-19 换系统字体后
@@ -23,7 +23,7 @@ use minicard_draw::paint::{fill_rect, fill_round, set_color, stroke_round};
 use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
-/// 补间时长（与 card.html 的 `netTick` 一致）
+/// 补间时长（与已删除的旧 WebView 版 `card.html` 的 `netTick` 一致）
 pub const TWEEN_MS: f32 = 320.0;
 
 pub struct Tokens {

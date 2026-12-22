@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """打发布包 + ed25519 签名（自更新的信任根）。
 
-  python mc_pack_release.py genkey            # 生成私钥（已存在则复用）；打印要编进 exe 的公钥
+  python mc_pack_release.py genkey            # 仅首次建钥（已存在则复用）；已有发布私钥时切勿运行
   python mc_pack_release.py pubkey            # 只打印公钥（Rust 常量形态）
   python tools/verify/mc_pack_release.py 0.1.0 [outdir]    # 打 zip + 签名 → 生成 latest.json
   不传 outdir 时默认输出到 <仓库根>/.release/<version>。
@@ -26,16 +26,15 @@ import sys
 import zipfile
 from pathlib import Path
 
-# 仓库根随脚本定位（tools/verify -> 仓库根）。产物路径优先跟 CARGO_TARGET_DIR 走，
-# 否则回退到 src-tauri/target/release；绘制进程默认在 native/minicard-bin/target/release。
+try:
+    import mc_paths
+except ModuleNotFoundError:
+    from tools.verify import mc_paths
+
+# 仓库根随脚本定位（tools/verify -> 仓库根）。产物路径统一由 mc_paths 解析：
+# 默认 <repo>/target/release 下两产物；CARGO_TARGET_DIR 可覆盖 target 根（相对路径按仓库根解析）。
 ROOT = str(Path(__file__).resolve().parents[2])
-_TARGET = os.environ.get("CARGO_TARGET_DIR", "").strip()
-_REL = os.path.join(_TARGET, "release") if _TARGET else os.path.join(ROOT, "src-tauri", "target", "release")
-EXE = os.path.join(_REL, "mini-card.exe")
-NATIVE_EXE = (
-    os.path.join(_REL, "minicard-bin.exe")
-    if _TARGET else os.path.join(ROOT, "native", "minicard-bin", "target", "release", "minicard-bin.exe")
-)
+NATIVE_EXE, EXE = (str(p) for p in mc_paths.release_paths(repo_root=ROOT))
 LICENSE = os.path.join(ROOT, "LICENSE")
 KEYDIR = os.path.join(os.environ["APPDATA"], "mini-card", "keys")
 KEYFILE = os.path.join(KEYDIR, "minicard-signing.key")
@@ -56,7 +55,7 @@ README_TXT = (
     "怎么用",
     "  1. 双击 mini-card.exe 运行，无需安装。配置写在 %APPDATA%\\mini-card\\。",
     "  2. 桌面卡片可按住拖动改位置；显隐、开关、刷新频率和外观在主界面调整。",
-    "  3. 主界面右上角「添加卡片」是页内面板，一行一种卡，点击即可启用/停用。",
+    "  3. 卡片统一在「桌面卡片」页管理，用「显示在桌面」开关决定哪些卡片出现在桌面上。",
     "  4. 托盘图标：左键单击唤回主界面；右键菜单可「显示主窗口」或「退出 Mini Card」。",
     "     主窗口的关闭按钮 / Alt+F4 默认只是收进托盘（桌面卡片与 Dock 继续运行）；",
     "     需要彻底退出请用托盘菜单。设置里可改为关闭即退出。",
@@ -100,7 +99,10 @@ def load_key(create=False):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     if not os.path.exists(KEYFILE):
         if not create:
-            raise SystemExit("没找到私钥 %s —— 先跑 `python mc_pack_release.py genkey`" % KEYFILE)
+            raise SystemExit(
+                "缺少发布签名私钥 %s；请先从离线备份恢复与 src-tauri/src/update.rs 的 "
+                "PUBKEY_B64 配对的既有私钥，再重新打包" % KEYFILE
+            )
         os.makedirs(KEYDIR, exist_ok=True)
         k = Ed25519PrivateKey.generate()
         pem = k.private_bytes(
@@ -130,6 +132,14 @@ def cargo_version():
     src = open(os.path.join(ROOT, "src-tauri", "Cargo.toml"), encoding="utf-8").read()
     m = re.search(r'^version = "([^"]+)"', src, re.M)
     assert m, "src-tauri/Cargo.toml 找不到 package version"
+    return m.group(1)
+
+
+def cargo_pubkey_b64():
+    """更新端信任根：src-tauri/src/update.rs 的 PUBKEY_B64；打包前必须与私钥公钥一致。"""
+    src = open(os.path.join(ROOT, "src-tauri", "src", "update.rs"), encoding="utf-8").read()
+    m = re.search(r'PUBKEY_B64\s*:\s*&str\s*=\s*"([^"]+)"', src)
+    assert m, "src-tauri/src/update.rs 找不到 PUBKEY_B64"
     return m.group(1)
 
 
@@ -172,7 +182,7 @@ def verify_embedded_native(exe_bytes, native_path):
     nat = open(native_path, "rb").read()
     assert len(nat) > 1024 * 1024, "原生绘制进程体积异常：" + native_path
     off = exe_bytes.find(nat)
-    assert off >= 0, "exe 未内嵌当前 native/minicard-bin/target/release/minicard-bin.exe（内容不一致）"
+    assert off >= 0, "exe 未内嵌当前 release 绘制进程 minicard-bin.exe（内容不一致）：%s" % native_path
     return off
 
 
@@ -196,12 +206,25 @@ def main():
     outdir = args[1] if len(args) > 1 else os.path.join(ROOT, ".release", ver)
     os.makedirs(outdir, exist_ok=True)
     key = load_key()
+    signer_pubkey = pubkey_b64(key)
+    trusted_pubkey = cargo_pubkey_b64()
+    assert signer_pubkey == trusted_pubkey, (
+        "签名私钥对应公钥 %s 与 src-tauri/src/update.rs 的 PUBKEY_B64 不一致；"
+        "拒绝用不配对的密钥打包" % signer_pubkey
+    )
+    # 签名前先过 release 卫生门禁：误用 --features dev-hooks 构建的产物即使版本/PE 正确也拒绝打包。
+    try:
+        import mc_release_scan
+    except ModuleNotFoundError:
+        from tools.verify import mc_release_scan
+    scan_rc = mc_release_scan.main(["--native", NATIVE_EXE, "--shell", EXE])
+    assert scan_rc == 0, "release 卫生字节白名单门禁未通过，拒绝打包/签名（EXE=%s）" % EXE
     assert os.path.exists(EXE), "找不到 release exe：" + EXE
     assert os.path.exists(NATIVE_EXE), "找不到原生绘制进程：" + NATIVE_EXE
     # 2026-11-19 全栈换系统字体：build.rs 只把原生绘制进程嵌进主 exe，不再内嵌字体，
-    # 发布包不含字体文件。主 exe 比原生绘制进程旧 = 嵌的是上一版，必须先重编 src-tauri。
+    # 发布包不含字体文件。主 exe 比原生绘制进程旧 = 嵌的是上一版，必须按 native -> shell 重编。
     assert os.path.getmtime(EXE) >= os.path.getmtime(NATIVE_EXE), (
-        "mini-card.exe 比原生绘制进程旧，先重编 src-tauri --release（否则嵌的是旧版）"
+        "mini-card.exe 比原生绘制进程旧，先用 cargo xtask build-release 重编（否则嵌的是旧版）"
     )
     with open(EXE, "rb") as _f:
         _exe_bytes = _f.read()
@@ -236,6 +259,10 @@ def main():
         zi.compress_type = zipfile.ZIP_DEFLATED
         z.writestr(zi, ("\ufeff" + txt).encode("utf-8"))   # BOM：老记事本当 UTF-8 读
 
+    with zipfile.ZipFile(zip_path) as zz:
+        bad_member = zz.testzip()
+        assert bad_member is None, "更新包 zip CRC 校验失败：%s" % bad_member
+
     data = open(zip_path, "rb").read()
     sha = hashlib.sha256(data).hexdigest()
     payload = ("%s|%s" % (ver, sha)).encode()
@@ -247,19 +274,19 @@ def main():
         "size": len(data),
         "sha256": sha,
         "sig": sig,
-        "pubkey": pubkey_b64(key),
+        "pubkey": signer_pubkey,
         "signed": "ed25519(version|sha256), base64",
     }
     mpath = os.path.join(outdir, "latest.json")
     with open(mpath, "w", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
 
-    zz = zipfile.ZipFile(zip_path)
-    print("->", zip_path, "%.2f MB" % (len(data) / 1048576.0))
-    print("   包  sha256:", sha)
-    print("   内 exe    :", hashlib.sha256(zz.read(top + "/mini-card.exe")).hexdigest()[:24])
-    print("   testzip   :", zz.testzip() or "OK")
-    print("   内 LICENSE :", hashlib.sha256(zz.read(top + "/LICENSE")).hexdigest()[:24])
+    with zipfile.ZipFile(zip_path) as zz:
+        print("->", zip_path, "%.2f MB" % (len(data) / 1048576.0))
+        print("   包  sha256:", sha)
+        print("   内 exe    :", hashlib.sha256(zz.read(top + "/mini-card.exe")).hexdigest()[:24])
+        print("   testzip   : OK")
+        print("   内 LICENSE :", hashlib.sha256(zz.read(top + "/LICENSE")).hexdigest()[:24])
     print("->", mpath, "(sig %d 字符)" % len(sig))
     print()
     print("上传这两个文件到 Release（同一个 tag）：")

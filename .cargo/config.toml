@@ -1,0 +1,3 @@
+[alias]
+# 工作区固定入口：cargo xtask <test|check|build-release|verify>
+xtask = "run --package xtask --"

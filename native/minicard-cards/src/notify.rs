@@ -4230,7 +4230,7 @@ mod tests {
     }
 
     /// 配额挤出的行要跟着塌缩，不能在入场那一帧瞬消——否则下面整列先上跳一格再滑回来
-    /// （240×300 实测 -38 DIP 抖动，见 docs/verify/_notify_motion_20261116）。
+    /// （240×300 实测 -38 DIP 抖动；当时的逐帧取证记录未入库）。
     #[test]
     fn squeezed_row_collapses_so_following_group_does_not_jump() {
         let t = Tokens::notify(240.0, 300.0);

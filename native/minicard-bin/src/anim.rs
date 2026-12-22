@@ -1,6 +1,6 @@
-//! 条宽补间：与 `web/card.html` 的 `barEase/barTween/barMs` 同一条曲线、同一套口径。
+//! 条宽补间：沿用已删除的旧 WebView 版 `web/card.html` 的 `barEase/barTween/barMs`：同一条曲线、同一套口径。
 //!
-//! 关键约定（照搬浏览器版，别自己发明）：
+//! 关键约定（沿用已删除的旧 WebView 版的浏览器实现，别自己发明）：
 //!   · 目标值一变就从**当前显示值**起步（位置连续，不回到 0）；
 //!   · 目标值没变就别重启时间轴（否则速度断档）；
 //!   · 文字立刻显示目标值，只有条宽是补间的；
@@ -8,9 +8,9 @@
 
 use std::time::Instant;
 
-/// card.html 的 BAR_R
+/// 已删除的旧 WebView 版 `card.html` 的 BAR_R
 pub const BAR_R: f32 = 0.12;
-/// card.html 的 barMs()：1 s 推送时 clamp(1000×0.95, 300..1500) = 950
+/// 已删除的旧 WebView 版 `card.html` 的 barMs()：1 s 推送时 clamp(1000×0.95, 300..1500) = 950
 pub const DEFAULT_MS: f32 = 950.0;
 
 pub fn ease(u: f32) -> f32 {

@@ -5,9 +5,14 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "mini-card 自绘绘制层：文本 / 玻璃 / 颜色 / 图元"
 
+[features]
+default = []
+# debug 自动启用；release 测试/台架由上层（目前仅 minicard-bin）显式转发 dev-hooks。
+dev-hooks = []
+
 [dependencies]
-minicard-shell = { path = "../minicard-shell" }
-windows = { version = "0.62.2", default-features = false, features = [
+minicard-shell = { workspace = true }
+windows = { workspace = true, features = [
   "Foundation",
   "Win32_Foundation",
   "Win32_Graphics_Direct2D",
@@ -18,9 +23,12 @@ windows = { version = "0.62.2", default-features = false, features = [
   "Win32_Graphics_Imaging",
   "Win32_System_Com",
 ] }
-windows-numerics = "0.3.1"
-windows-core = "0.62.2"
+windows-numerics = { workspace = true }
+windows-core = { workspace = true }
 
 [dev-dependencies]
 # 测试要拿「真正产封面字符串的那份编码器」做往返，别自己再造一个
-minicard-core = { path = "../minicard-core" }
+minicard-core = { workspace = true }
+
+[lints]
+workspace = true

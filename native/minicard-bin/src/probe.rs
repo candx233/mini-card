@@ -239,7 +239,7 @@ pub fn shapes(g: &Gfx, te: &TextEngine, w: f32, h: f32) -> Result<()> {
         let fmt = te.format_cached(20.0, 24.0, 0)?;
         let lay = te.layout_cached(0, &fmt, "ABCDEFGHIJKLMNOP", 400.0, 24.0, false)?;
         g.d2d.DrawTextLayout(
-            windows_numerics::Vector2 { X: 0.0, Y: 212.0 },
+            minicard_shell::gfx::Vector2 { X: 0.0, Y: 212.0 },
             &lay,
             &g.brush,
             windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -364,7 +364,7 @@ pub fn text_sheet(g: &Gfx, te: &TextEngine, _w: f32, _h: f32) -> Result<()> {
         let lay = te.layout_mode(0, &fmt, text, box_w, LH, tabular, fmt_mode)?;
         unsafe {
             g.d2d.DrawTextLayout(
-                windows_numerics::Vector2 { X: x, Y: y },
+                minicard_shell::gfx::Vector2 { X: x, Y: y },
                 &lay,
                 &g.brush,
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -516,7 +516,7 @@ pub fn motion(
     frame: u32,
 ) -> Result<()> {
     use minicard_draw::image;
-    use windows_numerics::Matrix3x2;
+    use minicard_shell::gfx::Matrix3x2;
 
     let f = frame as f32;
     g.begin()?;
@@ -565,7 +565,7 @@ pub fn motion(
     let lay = te.layout_mode(0, &fmt, "运动中的字形", 200.0, 23.0, false, minicard_draw::text::Mode::Clip)?;
     unsafe {
         g.d2d.DrawTextLayout(
-            windows_numerics::Vector2 { X: 10.0 + f * 2.0, Y: 110.0 },
+            minicard_shell::gfx::Vector2 { X: 10.0 + f * 2.0, Y: 110.0 },
             &lay,
             &g.brush,
             windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -587,8 +587,8 @@ pub fn motion(
 
 /// 第六张测试图：磁盘卡（240×180、5 盘、FIXED_SCALE 档）。
 ///
-/// 固定数值与 `docs/verify/minicard_center/_card_ref.py` 里的 SNAP 一致，
-/// 所以能和无头 Edge 渲出的真 WebView2 版逐像素比。
+/// 固定数值沿用已删除的旧 WebView 版浏览器参考的 SNAP（参考脚本与快照未入库），
+/// 用于和当时无头 Edge 渲出的 WebView2 版（已删除）逐像素对比。
 pub fn disks_sheet(
     g: &Gfx,
     te: &TextEngine,
@@ -621,7 +621,7 @@ pub fn disks_sheet(
     disks::paint(g, te, pal, &t, &list, None, true, false)
 }
 
-/// 第七张测试图：时钟卡（240×120，静止态；日期取固定串以便与浏览器对比）。
+/// 第七张测试图：时钟卡（240×120，静止态；日期取固定串以便与已删除的旧 WebView 版浏览器对比）。
 /// `glass` 传入时画真实玻璃底（真机 1× 对照窗用），None = 透明底（离屏逐像素对照用）。
 pub fn clock_sheet(
     g: &Gfx,
@@ -1318,7 +1318,7 @@ pub fn menu_sheet(
 //
 // 用法（240×300、2× 超采样、60fps 合成时间轴）：
 //   minicard-bin.exe --probe notify-motion --w 240 --h 300 --ss 2 ^
-//     --dump-seq docs\verify\_notify_motion_20261116\arrive --exit-after 2200
+//     --dump-seq target\notify-motion\arrive --exit-after 2200
 //
 // 环境变量：
 //   MC_NOTIFY_MOTION    arrive | arrive-group | remove | scroll | state | clear | hover（默认 arrive）

@@ -5,8 +5,13 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "mini-card 自绘外壳：窗口、DComp/WUC 合成根、D2D 设备、桌面层、读回取证"
 
+[features]
+default = []
+# debug 自动启用；release 测试/台架由上层（目前仅 minicard-bin）显式转发 dev-hooks。
+dev-hooks = []
+
 [dependencies]
-windows = { version = "0.62.2", default-features = false, features = [
+windows = { workspace = true, features = [
   "Foundation",
   "Graphics_Effects",
   "System",
@@ -32,6 +37,9 @@ windows = { version = "0.62.2", default-features = false, features = [
   "Win32_System_WinRT_Composition",
   "Win32_UI_WindowsAndMessaging",
 ] }
-windows-numerics = "0.3.1"
+windows-numerics = { workspace = true }
 # `#[implement]` / `#[interface]` 展开时按字面量引用 windows_core，必须真有这个 crate 名
-windows-core = "0.62.2"
+windows-core = { workspace = true }
+
+[lints]
+workspace = true

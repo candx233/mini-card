@@ -1,8 +1,9 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-/// 发布包只有一个 `mini-card.exe`：把原生绘制进程和字体嵌进主 exe，
+/// 发布包只有一个 `mini-card.exe`：release 构建把原生绘制进程嵌进主 exe，
 /// 首次运行解到 `%APPDATA%\mini-card\native\<版本>\`。
 ///
 /// 为什么不用「zip 里放两个 exe」：0.1.1 的旧更新器只会抽 `mini-card.exe`，
@@ -10,10 +11,9 @@ use std::path::PathBuf;
 /// 嵌进主 exe 后，旧更新器照常只换主 exe，新主 exe 自己把绘制进程落盘。
 ///
 /// debug 构建不嵌（保持改 native 后 `cargo build` 立即生效）；
-/// release 构建必须先把 `native/minicard-bin` 编出来，否则直接 panic。
+/// release 构建必须先在同一个 workspace target 目录里编出 native，再由本脚本校验源码
+/// 新鲜度并嵌入。推荐始终通过 `cargo xtask build-release` 产出发布二进制。
 fn main() {
-    println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
-
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let native_dir = out_dir.join("native");
     fs::create_dir_all(&native_dir).ok();
@@ -22,27 +22,43 @@ fn main() {
     let root = manifest.parent().expect("src-tauri 的父目录").to_path_buf();
     let release = env::var("PROFILE").unwrap_or_default() == "release";
 
-    // 绘制进程优先从 CARGO_TARGET_DIR/release 取（cargo 被重定向时产物在那里），
-    // 否则回退仓库内 native/minicard-bin/target/release。两者必须与实际构建产物一致，
-    // 否则会把旧版绘制进程嵌进新 exe（曾发生过：换环境后嵌入旧 native，native 层改动全失效）。
-    let bin = match env::var_os("CARGO_TARGET_DIR") {
-        Some(d) if !d.is_empty() => PathBuf::from(d).join("release/minicard-bin.exe"),
-        _ => root.join("native/minicard-bin/target/release/minicard-bin.exe"),
-    };
+    // OUT_DIR = <target_dir>/<profile>/build/<mini-card-hash>/out。取三级父目录即本次
+    // 编译实际使用的 profile 输出目录：根 workspace 默认 target/release，也自动跟随
+    // CARGO_TARGET_DIR、--target-dir 与交叉编译目录，不再猜测旧 per-crate target。
+    let profile_dir = out_dir
+        .ancestors()
+        .nth(3)
+        .expect("OUT_DIR 应位于 <target>/<profile>/build/<pkg>/out")
+        .to_path_buf();
+    let bin = profile_dir.join("minicard-bin.exe");
 
     let mut generated = String::new();
 
     if release {
-        if !bin.exists() {
+        let legacy_config = env::var_os("CARGO_FEATURE_LEGACY_CONFIG").is_some();
+        let rebuild = if legacy_config {
+            "cargo xtask build-release --legacy-config"
+        } else {
+            "cargo xtask build-release"
+        };
+        let native_inputs = native_inputs(&root);
+        for input in &native_inputs {
+            println!("cargo:rerun-if-changed={}", input.display());
+        }
+        // 重新编出 native 本身也会改变输入的 mtime，从而触发本脚本重跑并重新内嵌。
+        println!("cargo:rerun-if-changed={}", bin.display());
+
+        if !bin.is_file() {
             panic!(
-                "release 构建缺少原生绘制进程：{}\n先构建 native/minicard-bin：\n  cd native/minicard-bin && cargo build --release",
-                bin.display()
+                "release 构建缺少原生绘制进程：{}\n请从仓库根运行（顺序由 xtask 固化）：\n  {rebuild}",
+                bin.display(),
             );
         }
-        // 2026-12-05：设置页只用雅黑真实存在的 400/700 两档（不再请求 500/600，
-        // 也不再内嵌 MiSans）。层级靠字号/颜色，正文同角色始终同一字面。
+        assert_native_is_fresh(&bin, &native_inputs, rebuild);
+
+        // 2026-12-19 canonical v4：主界面只用微软雅黑 400，不请求 500/600/700，
+        // 也不内嵌 MiSans；层级靠字号、墨色与间距（docs/typography-system.md）。
         let src = bin;
-        println!("cargo:rerun-if-changed={}", src.display());
         let dst = native_dir.join(src.file_name().expect("文件名"));
         fs::copy(&src, &dst).unwrap_or_else(|e| {
             panic!("复制 {} 到 OUT_DIR 失败：{e}", src.display());
@@ -60,7 +76,7 @@ fn main() {
     // A1：Tauri 构建器换成本地资源脚本。版本取 Cargo.toml（winres 从 CARGO_PKG_* 生成
     // VERSIONINFO/FILEVERSION），图标取多帧 icon.ico；清单显式声明 PerMonitorV2、Win10/11
     // supportedOS、asInvoker 与 longPathAware。DPI 意识只由这里声明，运行期不再调用
-    // SetProcessDpiAwarenessContext（二者混用会受线程上下文覆盖，见 shell-plan-v1 §4.1 #13）。
+    // SetProcessDpiAwarenessContext（混用会受线程上下文覆盖，所以 DPI 意识只由清单声明）。
     #[cfg(windows)]
     {
         let rc = manifest.join("icons").join("icon.ico");
@@ -74,6 +90,105 @@ fn main() {
         res.compile()
             .unwrap_or_else(|e| panic!("编译 Win32 资源失败（需要 Windows SDK rc.exe）：{e}"));
     }
+}
+
+/// 默认 release 不编译、只在 debug / `dev-hooks` 台架里存在的原生源码。
+/// 它们的变化不会改变普通 release native，不能计入新鲜度（否则改 probe 注释也会永久误报）。
+/// `minicard-bin/src/main.rs` 与 `minicard-draw/src/lib.rs` 的 cfg 门控是这里的真源。
+const DEV_ONLY_NATIVE_SOURCES: &[&str] = &[
+    "native/minicard-bin/src/anim.rs",
+    "native/minicard-bin/src/probe.rs",
+    "native/minicard-draw/src/glass.rs",
+];
+
+/// 能改变默认 release native 二进制的输入：`minicard-bin` 及其依赖的 5 个 native crate
+/// 的清单、构建脚本与 `src/` 下参与 release 编译的源码/资源（含 `include_str!` 文本），
+/// 再加大局清单。排除上面三个 dev-only 模块；不把 examples/tests、未参与 native 链接的
+/// ui/mainui 或旧 per-crate 锁算进来，避免改无关文件后要求无意义的重编。
+/// 若未来新增 native 依赖或 dev-only 模块，需同步此表（`target/release/minicard-bin.d`
+/// 可直接核对实际参与链接的本地输入）。
+fn native_inputs(root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let entries = fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("读取原生源码目录 {} 失败：{e}", dir.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|e| panic!("枚举 {} 失败：{e}", dir.display()));
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .unwrap_or_else(|e| panic!("读取 {} 类型失败：{e}", path.display()));
+            if file_type.is_dir() {
+                walk(&path, out);
+            } else if file_type.is_file() {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut inputs = Vec::new();
+    for crate_name in [
+        "minicard-bin",
+        "minicard-cards",
+        "minicard-core",
+        "minicard-draw",
+        "minicard-menu",
+        "minicard-shell",
+    ] {
+        let crate_dir = root.join("native").join(crate_name);
+        for file in ["Cargo.toml", "build.rs"] {
+            let path = crate_dir.join(file);
+            if path.is_file() {
+                inputs.push(path);
+            }
+        }
+        walk(&crate_dir.join("src"), &mut inputs);
+    }
+    inputs.retain(|path| {
+        !DEV_ONLY_NATIVE_SOURCES
+            .iter()
+            .any(|relative| path == &root.join(relative))
+    });
+    for relative in ["Cargo.toml", "Cargo.lock"] {
+        let path = root.join(relative);
+        if path.is_file() {
+            inputs.push(path);
+        }
+    }
+    inputs.sort();
+    inputs
+}
+
+fn modified(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .unwrap_or_else(|e| panic!("读取 {} 修改时间失败：{e}", path.display()))
+}
+
+/// 拒绝把旧 native 静默嵌进新壳：只要任一 native 输入或根清单比 native 产物新，
+/// 就说明当前 native 不是由现有源码/统一配置构建的，直接失败并给出固定重建命令。
+fn assert_native_is_fresh(bin: &Path, inputs: &[PathBuf], rebuild: &str) {
+    let native_time = modified(bin);
+    let newer: Vec<&PathBuf> = inputs
+        .iter()
+        .filter(|input| modified(input) > native_time)
+        .collect();
+    if newer.is_empty() {
+        return;
+    }
+    let mut detail = String::new();
+    for path in newer.iter().take(8) {
+        detail.push_str(&format!("\n  {}", path.display()));
+    }
+    if newer.len() > 8 {
+        detail.push_str(&format!("\n  ……另有 {} 个", newer.len() - 8));
+    }
+    panic!(
+        "release 构建拒绝嵌入陈旧的原生绘制进程：{}\n\
+         以下 {} 个原生输入比 native 产物新：{detail}\n\
+         请从仓库根按固定顺序重建（先 native，再壳，再自检）：\n  {rebuild}",
+        bin.display(),
+        newer.len(),
+    );
 }
 
 /// 等价于旧 Tauri 生成的 Windows 清单，保留原生 EDIT 控件需要的 Common Controls 6。

@@ -3,21 +3,21 @@ name = "minicard-core"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "mini-card 卡片端共享内核：配置 / 采样 / 天气 / SMTC（Tauri 外壳与自绘外壳共用）"
+description = "Mini Card 共享内核：配置 / 存储 / 采样 / 天气 / 通知 / 系统状态（纯 Win32 壳与自绘进程共用）"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "1.1.6"
-sysinfo = "0.39.6"
-ureq = "3.4.2"
-windows-sys = { version = "0.61.2", features = [
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+sysinfo = { workspace = true }
+ureq = { workspace = true }
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_System_Performance",
   "Win32_System_Threading",
 ] }
-windows = { version = "0.62.2", default-features = false, features = [
+windows = { workspace = true, features = [
   "ApplicationModel",
   "Foundation",
   "Foundation_Collections",
@@ -45,13 +45,16 @@ windows = { version = "0.62.2", default-features = false, features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 # `#[implement]`（sysstatus 回调）展开按字面量引用 `windows_core`，必须有这个 crate 名（E0 台架同款结论）
-windows-core = "0.62.2"
+windows-core = { workspace = true }
 # Dock 常驻回收站条目的系统图标（空桶/满桶）编码成 PNG 走和大家同一套 `image` 缓存
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { workspace = true, features = ["png"] }
 
 [features]
-# 回退开关（docs/shell-plan-v1.md §3.6）：回到 0.1.6 的单文件读写（config.toml + 三方合并）。
-# 出问题用它编一版发回旧行为，不用改代码：
-#   cargo build --release --features legacy_config
+# 回退开关：回到 0.1.6 的单文件读写（config.toml + 三方合并）。
+# 应用级编译期回退：native/minicard-bin 与 src-tauri 都要带 --features legacy_config 构建
+# （先 native 再壳；两个清单均转发到本 feature）；只编 core 不会产出应用。
 # 运行期等价开关：环境变量 MC_LEGACY_CONFIG=1（现场排障用）。
 legacy_config = []
+
+[lints]
+workspace = true

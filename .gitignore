@@ -1,5 +1,7 @@
 # Rust build output
+/target/
 /src-tauri/target/
+/native/*/target/
 
 # Local logs & ad-hoc screenshots
 *.log

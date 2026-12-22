@@ -9,9 +9,9 @@
 //!   也就是 `text.rs::ascent_of` 那一条；
 //! - 吸附一律在**设备像素**上做：`f32::round` = 四舍五入、**半数远离零**
 //!   （`-17.5 → -18`，`17.5 → 18`），不是 `+0.5` 后截断（那样负数会往零偏）；
-//! - `ppem` 进缓存键前先过 [`to_26_6`]，用 26.6 定点吸收 f32 抖动（PLAN §3.4）。
+//! - `ppem` 进缓存键前先过 [`to_26_6`]，用 26.6 定点吸收 f32 抖动。
 //!
-//! 相位：v1 只用整像素吸附（S1-RESULT §3 D5：本轮落点全是整像素、未验证相位）；
+//! 相位：v1 只用整像素吸附（S1 阶段实测落点全是整像素、未验证相位）；
 //! [`phase_quarter`] 属 v2，提前把 Rune 的 `floor((x+0.125)×4)/4` 口径钉住，
 //! 等「长数字串相邻字形墨距 p90 ≤0.15px」不达标时再上（缓存 ×4）。
 //!
@@ -21,7 +21,7 @@
 ///
 /// 缓存键、gasp 分档（`NATURAL` / `NATURAL_SYMMETRIC`）与覆盖率栅格都必须按**这个**
 /// 值算，不是 DIP 字号：125% 下 14 DIP = 17.5ppem，跨的正是雅黑 Regular 21ppem /
-/// Bold 16ppem 那几个分界（S1-RESULT §4）。
+/// Bold 16ppem 那几个分界（S1 阶段实测）。
 #[inline]
 pub fn device_ppem(size_dip: f32, ppd: f32) -> f32 {
     size_dip * ppd
@@ -59,7 +59,7 @@ pub fn snap_origin(x_dip: f32, y_dip: f32, ppd: f32) -> (i32, i32) {
 /// 把基线吸到设备像素（y 轴向下，返回值即 D2D 位图落点的整数 y）。
 ///
 /// 与 [`snap_origin`] 的 y 分量同口径（半边远离零）；单独成函数是因为
-/// 「基线吸整、advance 保持分数」是度量层的契约（PLAN §3.5），调用点要能一眼看出。
+/// 「基线吸整、advance 保持分数」是度量层的契约，调用点要能一眼看出。
 #[inline]
 pub fn snap_baseline(baseline_dip: f32, ppd: f32) -> i32 {
     (baseline_dip * ppd).round() as i32
@@ -82,7 +82,7 @@ pub fn phase_quarter(x_dip: f32, ppd: f32) -> (i32, u8) {
     (q.div_euclid(4), q.rem_euclid(4) as u8)
 }
 
-/// f32 → 26.6 定点（缓存键用，PLAN §3.4「ppem/ppd 按 26.6 定点存」）。
+/// f32 → 26.6 定点（缓存键用；ppem/ppd 按 26.6 定点存）。
 ///
 /// 26.6 = 1/64 px 精度，`17.5 → 1120`、`1.25 → 80`；先 round 再转，避免
 /// `17.499999` 与 `17.5` 在键里分成两条。负值/NaN 钳到 0（ppem/ppd 本就不该为负）。

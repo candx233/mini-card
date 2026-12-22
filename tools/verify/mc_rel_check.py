@@ -8,7 +8,8 @@
 期望值全部现场推导，不手抄：
   - zip / latest.json 优先取 .release/<version>/dist（mc_pack_release.py 传入 outdir）；
     该目录没有产物时回退 .release/<version>（mc_pack_release.py 省略 outdir 的默认输出）
-  - exe 取 CARGO_TARGET_DIR/release 或 src-tauri/target/release、版本取 src-tauri/Cargo.toml、
+  - exe 取 <target>/release/mini-card.exe（默认 <repo>/target；CARGO_TARGET_DIR 可覆盖，
+    相对路径按仓库根解析）、版本取 src-tauri/Cargo.toml、
     commit 取本地 tag 指向的提交（A1 起去 Tauri，版本单一来源 = Cargo.toml）
   - 公钥从 src-tauri/src/update.rs 的 PUBKEY_B64 抽取（信任根口径）
 校验项：
@@ -30,6 +31,11 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
+
+try:
+    import mc_paths
+except ModuleNotFoundError:
+    from tools.verify import mc_paths
 
 ROOT = str(Path(__file__).resolve().parents[2])
 API = "https://api.github.com/repos/candx233/mini-card"
@@ -68,9 +74,7 @@ def cargo_version():
 
 
 def release_exe():
-    target = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    rel = os.path.join(target, "release") if target else os.path.join(ROOT, "src-tauri", "target", "release")
-    return os.path.join(rel, "mini-card.exe")
+    return str(mc_paths.shell_release_exe(repo_root=ROOT))
 
 
 def local_artifact_dir(ver, zip_name):

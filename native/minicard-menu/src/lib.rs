@@ -1,6 +1,6 @@
 //! mini-card 自绘右键菜单（D2D 绘制 + WUC 背板），Dock 右键菜单与托盘右键菜单共用。
 //!
-//! 来源：0.1.6 P0-5 §5.1 —— 把 `native/minicard-bin/src/menu.rs` 从 bin 里提成共享 crate，
+//! 来源：0.1.6 的 P0-5 整理 —— 把 `native/minicard-bin/src/menu.rs` 从 bin 里提成共享 crate，
 //! `minicard-bin`（Dock 图标/空白区右键）与 `src-tauri`（托盘右键）共用同一套窗口/绘制/模态。
 //!
 //! 为什么自绘：系统 `TrackPopupMenu` 是 Win32 老样式（灰底方角、系统字体），跟自绘 Dock 完全不搭。
@@ -8,7 +8,7 @@
 //! 背板由 WUC 合成器采样 + 高斯（见 `minicard_shell::composition`），内容层只压一层暗纱；
 //! 圆角 12、行高 32、内边距 6、hover 强调色 16%、danger 红、Esc/失焦/点外关闭。
 //!
-//! 0.1.6 的三处升级（行为等价，观感基线 = 本地台账 `.engineering/release-016/baseline/menu*.bgra`，不入库）：
+//! 0.1.6 的三处升级（行为等价；观感基线取自当时未入库的本地像素记录）：
 //!
 //! 1. **文字走 v4**：不再 `DrawTextLayout`（旧 D2D 灰阶），改 `minicard_draw::text::draw_text`
 //!    —— 与卡片/Dock 同一条五段式栅格。字重 400、字号 13.5、文字行盒 20（菜单行高仍是 32）。
@@ -26,7 +26,7 @@
 //! let pick = minicard_menu::show(anchor, &items, &te, &pal, owner_hwnd, blur);
 //! ```
 //!
-//! 托盘适配提醒（`src-tauri` 侧）：托盘菜单在 `web/menu.html` 里是**固定盒宽 168**，用
+//! 托盘适配提醒（`src-tauri` 侧）：托盘菜单沿用旧 WebView 版（已删除）的 `web/menu.html` 的**固定盒宽 168** 历史口径，用
 //! [`show_with_size`] 传 `Some((BOX_W, 该函数算出的高度))` 即可；[`show`] 按最长文案测算宽度
 //! （Dock 右键菜单的既有口径，0.1.5 观感基线依赖它）。
 
@@ -55,7 +55,7 @@ pub use paint::{colors, paint_sheet, row_top, text_y, Colors};
 
 /* ───────────────────────────── 规格（DIP） ───────────────────────────── */
 
-/// 菜单行高（含 hover 高亮整行）：`web/menu.html` 的 `.mi { height: 32px }`。
+/// 菜单行高（含 hover 高亮整行）：以本常量 `ROW_H` 为准；旧 WebView 版（已删除）的 `web/menu.html` 的 `.mi { height: 32px }` 仅作历史来源。
 pub const ROW_H: f32 = 32.0;
 /// 菜单盒上下内边距（左右也用它）：`.menu { padding: 6px }`。
 pub const PAD: f32 = 6.0;
@@ -63,7 +63,7 @@ pub const PAD: f32 = 6.0;
 pub const RADIUS: f32 = 12.0;
 /// 菜单盒描边宽度。
 pub const BORDER: f32 = 1.0;
-/// 菜单字号（`menu.html` 的 `font-size: 13.5px`）。
+/// 菜单字号：以本常量 `FONT_SIZE` 为准；旧 WebView 版（已删除）的 `menu.html` 的 `font-size: 13.5px` 仅作历史来源。
 pub const FONT_SIZE: f32 = 13.5;
 /// 文字行盒高度（`.mi { line-height: 20px }`）：文字在 32 高的行里垂直居中。
 pub const LINE_H: f32 = 20.0;
@@ -73,12 +73,12 @@ pub const TEXT_PAD: f32 = 10.0;
 pub const HOVER_RADIUS: f32 = 8.0;
 /// 菜单盒最小宽度（文案很短时也撑得住圆角与 hover 块）。
 pub const MIN_W: f32 = 140.0;
-/// 托盘菜单的固定盒宽（`web/menu.html` 的 `.menu { width: 168px }`，Dock 菜单不强制）。
+/// 托盘菜单的固定盒宽：以本常量 `BOX_W` 为准；旧 WebView 版（已删除）的 `web/menu.html` 的 `.menu { width: 168px }` 仅作历史来源，Dock 菜单不强制。
 pub const BOX_W: f32 = 168.0;
 /// 菜单盒离工作区边缘的最小距离（屏幕夹紧用）。
 pub const SCREEN_MARGIN: f32 = 8.0;
 
-/// 投影余量（`web/menu.html` 的 `--pad-top/--pad-x/--pad-bottom`，窗口比菜单盒多出的透明边）。
+/// 投影余量（历史值来自旧 WebView 版（已删除）的 `web/menu.html` 的 `--pad-top/--pad-x/--pad-bottom`；窗口比菜单盒多出的透明边）。
 ///
 /// 0.1.5 的 Dock 菜单窗口 = 菜单盒（没有阴影余量，观感基线不能动）；这三个值留给托盘适配层，
 /// 用来算「含投影余量的窗口尺寸」或将来给 `minicard_draw::shadow` 预留画布。
@@ -90,7 +90,7 @@ pub const SHADOW_BOTTOM: f32 = 8.0;
 
 /// 菜单锚点（**物理像素**）：水平中心 + 底边应该落在哪。
 ///
-/// Dock 的用法是「图标中心 x」+「条顶再往上 6px」（`web/dock.html` 的 `.menu{bottom: bar + 6}`）；
+/// Dock 的用法是「图标中心 x」+「条顶再往上 6px」（历史口径见旧 WebView 版（已删除）的 `web/dock.html` 的 `.menu{bottom: bar + 6}`）；
 /// 托盘适配层给「菜单盒中心 x」+「图标顶再往上 8px」即可让 [`show`] 把盒放回原位。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Anchor {
@@ -120,7 +120,7 @@ impl Item {
 
 /// 菜单盒高度（DIP）= n × 行高 + 上下内边距。
 ///
-/// 与 0.1.5 的 Dock 菜单口径一致（3 项 = 108）。注意它**不含** `web/menu.html` 里
+/// 与 0.1.5 的 Dock 菜单口径一致（3 项 = 108）。注意它**不含**旧 WebView 版（已删除）的 `web/menu.html` 里
 /// `gap:2px + border:1px` 那 4px：Dock 菜单 0.1.5 的观感基线就是 108，不能为了让托盘
 /// 菜单凑 80 而把 Dock 菜单改高。
 pub fn box_height(n: usize) -> f32 {
@@ -434,7 +434,7 @@ pub fn show(
 
 /// 同 [`show`]，但可以指定菜单盒的 DIP 尺寸（`None` = 按文案测算 / Dock 口径）。
 ///
-/// 托盘适配层用 `Some((BOX_W, box_height(items.len())))` 拿到 `web/menu.html` 的 168 宽。
+/// 托盘适配层用 `Some((BOX_W, box_height(items.len())))` 拿到固定 168 宽（沿用旧 WebView 版（已删除）的 `web/menu.html` 口径）。
 #[allow(clippy::too_many_arguments)]
 pub fn show_with_size(
     anchor: Anchor,

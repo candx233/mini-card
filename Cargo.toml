@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+  "native/minicard-core",
+  "native/minicard-shell",
+  "native/minicard-ui",
+  "native/minicard-draw",
+  "native/minicard-menu",
+  "native/minicard-cards",
+  "native/minicard-mainui",
+  "native/minicard-bin",
+  "src-tauri",
+  "xtask",
+]
+
+# 版本只在根清单维护；成员按需追加 feature，使用 path/version 时一律 workspace = true。
+# Cargo.lock 的解析沿用合并前两份锁里已有的版本（同包取较新者）：ureq 3.5.0 / ring TLS、
+# toml 1.1.8、serde_json 1.0.154、zip 2.4.2 等，不随本次 workspace 收敛顺手升级大版本。
+# 唯一例外：上游撤回了 serde 1.0.229（含 serde_core/serde_derive），无法重新锁定，故用 1.0.230。
+[workspace.dependencies]
+minicard-core = { path = "native/minicard-core" }
+minicard-shell = { path = "native/minicard-shell" }
+minicard-ui = { path = "native/minicard-ui" }
+minicard-draw = { path = "native/minicard-draw" }
+minicard-menu = { path = "native/minicard-menu" }
+minicard-cards = { path = "native/minicard-cards" }
+minicard-mainui = { path = "native/minicard-mainui" }
+
+base64 = "0.22"
+ed25519-dalek = "2"
+image = { version = "0.25", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sysinfo = "0.39.6"
+toml = "1.1.6"
+ureq = "3.4.2"
+windows = { version = "0.62.2", default-features = false }
+windows-core = "0.62.2"
+windows-numerics = "0.3.1"
+windows-sys = "0.61.2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[workspace.dependencies.winres]
+version = "0.1.12"
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+unused_unsafe = "deny"
+
+# 壳与绘制进程共用同一发布策略：两进程都做 LTO、单 codegen unit、去除符号并中止 panic。
+# panic=abort 只影响发布/测试以外配置；测试配置仍保持 unwind 以支持 FFI 守卫用例。
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

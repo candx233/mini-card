@@ -1,6 +1,6 @@
 //! Dock 自绘：玻璃条 + 真图标 + 分组线 + 运行点 + **悬停余弦放大**。
 //!
-//! 几何口径全部照 `web/dock.html` 抄（那边是验收基准，不是参考）：
+//! 现行几何口径与验收基准是本文件常量及 Rust 测试（不是历史页面）；已删除的旧 WebView 版 `web/dock.html` 仅作历史对照：
 //! * 条高 = `size + 16`；条宽 = `n×(size+12) + 24 + 分组线数×8`（16 项/48px/2 线 = 1000）；
 //! * 窗口 = 条宽 + 两侧 `side_reserve`、条高 + `TOP_RESERVE`（172，留给气泡/菜单）；
 //! * 放大：`u = (rest_i − px)/(5·size) + 0.5`、`b = (1−cos 2πu)/2`（窗口外恒 0）、
@@ -272,7 +272,7 @@ pub struct Bubble<'a> {
     pub alpha: f32,
 }
 
-/// Dock 通知融合要画的东西（`None` = 本次不画：WebView 回退 / `dock.notify=false`）。
+/// Dock 通知融合要画的东西（`None` = 本次不画：旧 WebView 回退已删除 / `dock.notify=false`）。
 pub struct NotifyDraw<'a> {
     /// 每个 Dock 条目的未读数（长度可短于 items，短的当 0）
     pub badges: &'a [usize],
@@ -481,7 +481,7 @@ fn divider_x(t: &Tokens, d: &Dock, geo: &Geo, i: usize) -> Option<f32> {
     Some((ax + bx) / 2.0 - 0.5)
 }
 
-/// 在 `on(ease)` 进度的基础上跑临界阻尼阶跃（`dock.html` 同一套：τ=50ms、无过冲）。
+/// 在 `on(ease)` 进度的基础上跑临界阻尼阶跃（已删除的旧 WebView 版 `dock.html` 同一套：τ=50ms、无过冲）。
 /// 返回新的 `(ease, 速度)`；调用方按帧 `dt` 推进。
 ///
 /// ⚠️ 用**解析解**而不是显式/半隐式欧拉（2026-11-27 修「图标一帧变大」）：
@@ -1469,7 +1469,7 @@ mod tests {
         let mut d = Dock::default();
         d.size = 48;
         d.mag = 50;
-        // 浏览器真值基线与 Dock 通知/状态区无关：固定不带铃铛与状态格，逐项几何单独测
+        // 旧 WebView 版（已删除）的浏览器真值基线，与 Dock 通知/状态区无关：固定不带铃铛与状态格，逐项几何单独测
         d.notify = false;
         d.sys_audio = false;
         d.sys_network = false;
@@ -1491,7 +1491,7 @@ mod tests {
         d
     }
 
-    /// 常驻铃铛：条宽 = 图标区 1000 + 铃铛槽 68；图标行位置与浏览器基线**逐项不变**，
+    /// 常驻铃铛：条宽 = 图标区 1000 + 铃铛槽 68；图标行位置与旧 WebView 版（已删除）的浏览器基线**逐项不变**，
     /// 铃铛贴条右端（右内边距 18）。
     #[test]
     fn 铃铛加宽条但不移动图标() {
@@ -1502,7 +1502,7 @@ mod tests {
         assert_eq!(t.w, 1136.0);
         assert!(t.bar_w_max > t.bar_w0);
         let g = t.geo(&d, None, 0.0);
-        // 图标仍是浏览器基线（条左 34 + item_center_x）
+        // 图标仍是旧 WebView 版（已删除）的浏览器基线（条左 34 + item_center_x）
         for i in 0..16 {
             assert!((g.cx[i] - (34.0 + d.item_center_x(i))).abs() < 0.01, "cx[{i}]");
         }
@@ -1526,7 +1526,7 @@ mod tests {
         assert!(hit(&t, &g, cx, t.icon_bottom() - 24.0).is_none(), "铃铛位置不该命成第 16 个图标");
     }
 
-    /// 铃铛关上 = 老几何（回退开关真的能回到浏览器基线）
+    /// 铃铛关上 = 老几何（回退开关真的能回到旧 WebView 版（已删除）的浏览器基线）
     #[test]
     fn 关掉铃铛回到旧几何() {
         let mut d = dock_bell();
@@ -1705,8 +1705,8 @@ mod tests {
     }
 
 
-    // ── 浏览器真值（`docs/verify/_cdp.mjs` 驱动 dock.html 的 `__setMag(x)`，读 `__getMag()`）──
-    // 真值来源：16 项 / 48px / mag=50 / 分组线在 0、5、10；窗口 1068×236、侧留 34、条 1000↔1048。
+    // ── 浏览器真值（旧 WebView 版（已删除）的 dock.html 的 `__setMag(x)` / `__getMag()`；CDP 驱动脚本当时在本地，未入库）──
+    // 历史真值来源：旧 WebView 版（已删除）的 dock.html：16 项 / 48px / mag=50 / 分组线在 0、5、10；窗口 1068×236、侧留 34、条 1000↔1048。
     // 坐标**写死**，不与 Rust 共享任何计算 —— 一旦算法分叉这条必挂。
     fn dock_real() -> Dock {
         let mut d = dock_of(16, &[0, 5, 10]);
@@ -1715,7 +1715,7 @@ mod tests {
     }
 
 
-    /// 静置态（mag=0）图标中心真值：`web/dock.html` 里 `.item` 的 rect 实测
+    /// 静置态（mag=0）图标中心历史真值：旧 WebView 版（已删除）的 `web/dock.html` 里 `.item` 的 rect 实测
     /// left = 18,78,138,198,258,326,386,446,506,566,634,694,754,814,874,934（相对 .dock），
     /// 宽 48 → 中心 = left + 24 + 条左 34。
     #[test]

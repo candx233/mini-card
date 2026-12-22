@@ -1,11 +1,11 @@
-//! 真数据接线：一个进程、每张启用的卡片一个窗口，共用一份采样快照。
+//! 真数据接线：一个进程、每张启用的卡片一个窗口，共用一份采样快照（下文 `card.html`/`dock.html` 均指 0.1.6 起已删除的旧 WebView 版页面，仅作历史口径对照）。
 //!
 //! 与 `main.rs` 的单窗探针模式分开：探针用写死数据、逐像素对照；这里用 `minicard-core`
-//! 的真采样（与 Tauri 外壳同一份实现），窗口位置/尺寸/开关全部来自配置
+//! 的真采样（与 Win32 壳同一份实现），窗口位置/尺寸/开关全部来自配置
 //! （0.1.7 起是 `cards.toml` / `dock.toml` / `runtime.toml` 三个文件，见 `minicard_core::store`；
 //! 本进程是这三个文件的**唯一写者**，壳改卡片/Dock 只能通过 `inbox/` 意图）。
 //!
-//! 资源口径：**TextEngine 共享一份**（3.5 MB 字体只装一次），**Gfx 每窗一份**
+//! 资源口径：**TextEngine 共享一份**（系统字体引擎只建一次），**Gfx 每窗一份**
 //! （D2D 设备上下文是窗口绑定的）。绘制层的笔刷/描边/位图缓存键都带上下文身份，
 //! 所以共享 TextEngine 不会串。
 
@@ -24,9 +24,11 @@ use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+    keybd_event, GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU,
 };
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use minicard_cards::{calendar, clock, disks, lunar, music, net, notify as notify_card, perf, pomo, todo, weather};
@@ -48,15 +50,21 @@ use crate::dock_overlay::{self, OverlayAnchor, OverlayPlace, OverlayRect, Work a
 ///
 /// 2026-12-06 起卡片/Dock 文字改走 **FreeType 1× 栅格 + 覆盖率 LUT**，不再靠窗口级
 /// 超采样补墨或抹毛刺：2× 的加墨来自合成器降采样，代价是边缘更软（实测在
-/// 本地台账 `.engineering/text-arch-20261206/EVIDENCE.md`（不入库）：小字墨量 +31%，
+/// 当时的本地未入库实测：小字墨量 +31%，
 /// 边缘能量 114.5→102.8）。
 /// 1× 下的字形质量由栅格器保证，所以 `ss` 回到 1，`MC_SS=2` 保留作 A/B。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 pub(crate) fn ss_factor() -> u32 {
     std::env::var("MC_SS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(1)
         .clamp(1, 4)
+}
+
+#[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+pub(crate) fn ss_factor() -> u32 {
+    1
 }
 
 /// 当前 unix 毫秒（番茄钟持久化用绝对时刻，跨进程/跨重启都对得上）
@@ -266,7 +274,7 @@ fn flush_exit_msg() -> u32 {
     *MSG.get_or_init(|| reg_msg(minicard_core::FLUSH_EXIT_MSG_NAME))
 }
 
-/// 关机/退出前的**同步**落盘（计划 §4.2-6）：
+/// 关机/退出前的**同步**落盘：
 /// ①先把本段还挂着的意图吃掉（否则「壳投了、还没吃」的那几条会被带到下一个进程），
 /// ②再把内存态整段写回（拖到一半的卡片位置就存在 `cfg` 里）。
 ///
@@ -362,12 +370,14 @@ fn spawn_running_watcher() {
             let ev = crate::winevent::pump(100);
             let due = last.elapsed() > Duration::from_secs(3);
             if ev || due || !hooked {
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 let t0 = Instant::now();
                 let set = crate::appwin::running_set();
                 if let Ok(mut g) = RUNNING_SET.lock() {
                     *g = Some(set);
                 }
                 last = Instant::now();
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 if std::env::var("MC_DOCK_LOG").is_ok() {
                     minicard_shell::mlog!(
                         "运行点扫描：{} → {} ms（{}）",
@@ -451,7 +461,6 @@ static SNAP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 /// 一张卡窗口 + 它自己的绘制状态
 struct CardWin {
-    #[allow(dead_code)]
     hwnd: HWND,
     /// `Option`：磁盘卡按盘数改窗口高度时要「先丢旧 Gfx 再建新的」
     /// （`CreateTargetForHwnd` 在旧合成目标还在时会报 WINDOW_ALREADY_COMPOSED），
@@ -486,6 +495,7 @@ struct CardWin {
     /// 这张卡所在显示器的刷新率与动画节拍（建窗 / 跨屏 / 显示器变化时重新探测）
     timing: DisplayTiming,
     /// `MC_FPS_LOG=1` 时的动画帧间隔采样（默认 None：不分配、不动）
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     fps: Option<FpsProbe>,
     /// 对应的 `config.cards[i].id`。config 热载时按 id 对齐窗口（增/删/换序都不错卡）；
     /// 面板窗为空串。
@@ -619,7 +629,7 @@ fn index_after_move(i: usize, from: usize, to: usize) -> usize {
 ///
 /// `anchor` = **被点的那条图标下标**：气泡 x 每帧按它的视觉中心重算 —— 指针离开、整排
 /// 放大/收缩时图标中心会平移，气泡必须跟着走（用户：点完图标「启动中」定在原地不动）。
-/// 与 `dock.html` 的 `bubbleItem + placeBubble()` 同一口径。
+/// 与已删除的旧 WebView 版 `dock.html` 的 `bubbleItem + placeBubble()` 同一口径。
 struct Flash {
     text: String,
     t0: Instant,
@@ -849,6 +859,7 @@ enum State {
         /// 正在跑的那次翻转的方向（起翻时从 `flip_dir` 拷贝，动画期间不再变）
         flip_dir_run: f32,
         /// 仅 `MC_FLIP_DEMO=1` 用：下一次自动翻转的时刻（没有真换曲时也能看动画）
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         demo_t0: Option<Instant>,
         /// 换曲 → 换图判定：缩略图常比歌名晚到，晚到时要补翻（2026-11-15 用户报）
         plan: music::FlipPlan,
@@ -896,7 +907,7 @@ fn mem_ratio(snap: &data::DataSnapshot) -> f32 {
 
 /// 性能卡的行（CPU / RAM / GPU），关掉 GPU 选项时只留两行
 fn perf_rows(snap: &data::DataSnapshot, show_gpu: bool) -> Vec<perf::Row> {
-    // 口径同 card.html `perfRows()`：三行都是**百分比**，GPU 缺数据时写「未检测到」（不带 .num）
+    // 口径同已删除的旧 WebView 版 `card.html` 的 `perfRows()`：三行都是**百分比**，GPU 缺数据时写「未检测到」（不带 .num）
     let cpu = snap.cpu.round();
     let ram = mem_ratio(snap).round();
     let mut rows = vec![
@@ -1031,12 +1042,12 @@ fn recover_card_gfx(win: &mut CardWin, err: &windows::core::Error, blur: f32, no
 }
 
 /// 采样多久没有新值算「数据异常」。
-/// 与浏览器 `card.html::computeState` 的 `Date.now() - lastAt > 3500` 同一个口径。
+/// 与已删除的旧 WebView 版浏览器 `card.html::computeState` 的 `Date.now() - lastAt > 3500` 同一个口径。
 const DATA_STALE_MS: u64 = 3500;
 
 /// 采样健康度：性能 / 磁盘 / 网络三张卡的空态、异常态都由它决定。
 ///
-/// 浏览器是「没收到过快照 → `empty`」「3.5s 没新值 → `error`」两档；原生这边
+/// 旧 WebView 版（已删除）的浏览器是「没收到过快照 → `empty`」「3.5s 没新值 → `error`」两档；原生这边
 /// 快照自带 `at`（采样线程每拍打的 unix 毫秒，见 `data::DataSnapshot::at`），
 /// `at == 0` 就是还没采到。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1075,7 +1086,7 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 「整卡一行灰字」的几何：照 `card.html` 的
+/// 「整卡一行灰字」的几何：沿用已删除的旧 WebView 版 `card.html` 的
 /// `.card > .card-body > .empty { flex:1; display:grid; place-items:center; font-size:.78125rem }`。
 ///
 /// 居中盒是**卡片自己的 padding box**（每张卡的 padding 写在 `.card-*` 里，这里按下表取），
@@ -1494,6 +1505,7 @@ fn sync_panel_pop(win: &mut CardWin, scale: f32, alpha: f32) {
 ///
 /// 带 `PANEL_PREROLL_S` 的预跑：live 的第一帧也是「已经走了一帧」的状态，探针序列要
 /// 和真机逐帧对得上，所以这里同样把第 0 帧当成 `t = 1/60`。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 pub(crate) fn panel_pop_seq(frame: u32) -> (f32, f32) {
     let u = (((frame as f32 / 60.0) + PANEL_PREROLL_S) / PANEL_OPEN_S).clamp(0.0, 1.0);
     (
@@ -1741,6 +1753,7 @@ fn spawn_notify_panel(
         refresh: Duration::from_millis(1000),
         timing: crate::display::detect(hwnd),
         // 面板也是卡窗口：`MC_FPS_LOG=1` 时同样采样它的动画帧间隔（量「200Hz 到底跑没跑到」用）
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         fps: FpsProbe::enabled().then(FpsProbe::new),
         id: String::new(),
         cfg_idx: usize::MAX,
@@ -1829,6 +1842,7 @@ fn panel_show(wins: &mut [CardWin], cfg: &Config) {
     win.covered = false;
     win.cover_at = anim_now;
     // 取证：从这次开合动画的第一帧起逐帧读回（只设一次；配 `--exit-after` 收尾）
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     if let Ok(dir) = std::env::var("MC_DOCK_NOTIFY_DUMP_SEQ") {
         if win.gfx.as_ref().is_some_and(|g| g.dump_seq.is_none()) {
             let p = std::path::PathBuf::from(dir);
@@ -2246,6 +2260,7 @@ impl AudioPanel {
     /// 已建好的窗口原地搬到新矩形（同一 DPI）：SetWindowPos 改外框 → `Gfx::resize` 原地换
     /// 交换链缓冲 / D2D 目标 / 合成 surface 与圆角裁剪。不销毁 HWND、不重置开合变换与输入态。
     fn apply_geometry(&mut self, rect: OverlayRect, logical_h: f32, source: &str) {
+        let _ = source;
         let size_changed = rect.w != self.w_px || rect.h != self.h_px;
         let moved = rect.x != self.x_px || rect.y != self.y_px;
         if moved || size_changed {
@@ -2274,6 +2289,7 @@ impl AudioPanel {
         self.h_px = rect.h;
         self.h = logical_h;
         self.anchor = rect.anchor;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         if overlay_trace() {
             minicard_shell::mlog!(
                 "overlay trace: audio {source} hwnd={:?} rect=({},{},{}×{}) h={logical_h:.2} size_changed={size_changed}",
@@ -2312,6 +2328,8 @@ impl AudioPanel {
             moved = true;
         }
         self.anchor = rect.anchor;
+        let _ = moved;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         if moved && overlay_trace() {
             minicard_shell::mlog!(
                 "overlay trace: audio follow hwnd={:?} -> ({},{}) anchor=({:.2},{:.2})",
@@ -2469,7 +2487,7 @@ impl AudioPanel {
     fn show(&mut self, place: OverlayPlace, cfg: &Config, blur: f32) {
         use minicard_cards::audiopanel as ap;
         sys_init();
-        // 端点列表只在面板打开时重建（goal E1）。首次打开时先发刷新并等它落进快照
+        // 端点列表只在面板打开时重建。首次打开时先发刷新并等它落进快照
         // （通常几毫秒，最多 150ms），让窗口一出生就是带完整设备列表的最终高度：
         // 否则首帧只有标题+滑条，列表晚到会在 440ms 开场动画中途触发整窗重建，动画直接断掉。
         let _ = sys_with(|h| h.refresh_devices());
@@ -2566,6 +2584,7 @@ impl AudioPanel {
         APANEL_OPEN.store(true, Ordering::Relaxed);
         APANEL_CAPTURED.store(false, Ordering::Relaxed);
         // 验收取证（仅设了环境变量时）：从打开起逐帧读回 BGRA 序列
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         if let Ok(dir) = std::env::var("MC_AUDIO_DUMP_SEQ") {
             if self.gfx.as_ref().is_some_and(|g| g.dump_seq.is_none()) {
                 let p = std::path::PathBuf::from(dir);
@@ -2967,7 +2986,7 @@ impl AudioPanel {
             return;
         }
         if self.layout.settings_at(x, y) {
-            // 降级兜底：系统声音设置页（goal E3；launch 是带参 ShellExecute 的现成路）
+            // 降级兜底：系统声音设置页（launch 是带参 ShellExecute 的现成路）
             if let Err(e) = crate::appwin::launch("ms-settings:sound", "") {
                 minicard_shell::mlog!("打开系统声音设置失败: {e}");
             }
@@ -3064,7 +3083,7 @@ impl AudioPanel {
     }
 
     fn on_wheel(&mut self, delta: i32) {
-        // 滚轮只滚列表（V1 不做滚轮调音量，goal E3）；只改目标，显示值由 tick 平滑趋近
+        // 滚轮只滚列表（V1 不做滚轮调音量）；只改目标，显示值由 tick 平滑趋近
         let step = if delta > 0 { -90.0 } else { 90.0 };
         self.scroll_target = (self.scroll_target + step).clamp(0.0, self.layout.scroll_max);
     }
@@ -3360,6 +3379,7 @@ impl AuxPanel {
     /// `Gfx::resize` 原地调整交换链缓冲、D2D 目标、合成 surface 与圆角裁剪。
     /// 不销毁 HWND、不建新 Gfx、不重排/重建内容；逻辑状态原样保留。
     fn apply_geometry(&mut self, rect: OverlayRect, logical_h: f32, source: &str) {
+        let _ = source;
         let size_changed = rect.w != self.w_px || rect.h != self.h_px;
         let moved = rect.x != self.x_px || rect.y != self.y_px;
         if moved || size_changed {
@@ -3392,7 +3412,8 @@ impl AuxPanel {
         self.h_px = rect.h;
         self.h = logical_h;
         self.anchor = rect.anchor;
-        if overlay_trace() || std::env::var_os("MC_AUX_TRACE").is_some() {
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        if aux_trace() {
             minicard_shell::mlog!(
                 "overlay trace: aux {:?} {source} hwnd={:?} rect=({},{},{}×{}) h={logical_h:.2} size_changed={size_changed}",
                 self.kind, self.hwnd.0, rect.x, rect.y, rect.w, rect.h
@@ -3445,6 +3466,8 @@ impl AuxPanel {
             moved = true;
         }
         self.anchor = rect.anchor;
+        let _ = moved;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         if moved && overlay_trace() {
             minicard_shell::mlog!(
                 "overlay trace: aux {:?} follow hwnd={:?} -> ({},{}) h={:.2} anchor=({:.2},{:.2})",
@@ -3778,6 +3801,7 @@ impl AuxPanel {
         AUX_OPEN_KIND.store(kind.code(), Ordering::Relaxed);
         AUX_CAPTURED.store(false, Ordering::Relaxed);
         // 验收取证（仅设了环境变量时）：从打开起逐帧读回 BGRA 序列（配 --exit-after 收尾）
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         if let Ok(dir) = std::env::var("MC_AUX_DUMP_SEQ") {
             if self.gfx.as_ref().is_some_and(|g| g.dump_seq.is_none()) {
                 let p = std::path::PathBuf::from(dir);
@@ -4080,7 +4104,8 @@ impl AuxPanel {
                     if self.anim.is_none() {
                         self.sync_aux_pop(1.0, 1.0);
                     }
-                    if std::env::var_os("MC_AUX_TRACE").is_some() {
+                    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+                    if aux_trace() {
                         minicard_shell::mlog!(
                             "状态面板：分页完成 target={:?} h={target_h:.1} hwnd={:?} offsets={:?}",
                             target,
@@ -4391,7 +4416,8 @@ impl AuxPanel {
         // 若把这段睡眠算进 240ms 缓动，第一帧就会直接跳过 20%+ 进度（高度/位移跳一大格）。
         self.last_tick = Instant::now();
         self.paint_pending = true;
-        if std::env::var_os("MC_AUX_TRACE").is_some() {
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        if aux_trace() {
             minicard_shell::mlog!(
                 "状态面板：进入密码页 ssid={} hwnd={:?} from_h={:.2} pos={:.3}",
                 net.ssid,
@@ -4431,7 +4457,8 @@ impl AuxPanel {
         // 折返段同样从此刻重新计 dt（不把空闲睡眠算进第一帧）
         self.last_tick = Instant::now();
         self.paint_pending = true;
-        if std::env::var_os("MC_AUX_TRACE").is_some() {
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        if aux_trace() {
             minicard_shell::mlog!(
                 "状态面板：返回列表（丢弃密码）hwnd={:?} from_h={:.2} pos={:.3} target={:?}",
                 self.hwnd.0,
@@ -4632,6 +4659,7 @@ fn follow_overlays(
                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                             );
                         }
+                        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                         if overlay_trace() {
                             minicard_shell::mlog!(
                                 "overlay trace: notify follow hwnd={:?} -> ({},{})",
@@ -4880,6 +4908,7 @@ unsafe fn create_card_window(
             flip_t0: None,
             flip_dir: 1.0,
             flip_dir_run: 1.0,
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             demo_t0: None,
             plan: music::FlipPlan::new(),
             bad_cover: None,
@@ -4922,6 +4951,7 @@ unsafe fn create_card_window(
         next_draw: Instant::now(),
         refresh: Duration::from_millis(card.refresh_ms.clamp(200, 60_000)),
         timing,
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         fps: FpsProbe::enabled().then(FpsProbe::new),
         id: card.id.clone(),
         cfg_idx,
@@ -5034,6 +5064,32 @@ unsafe fn reconcile_card_windows(
     }
 }
 
+/// `MC_DOCK_RM=<index>` 验收钩子：启动满 2 秒后只移除一次指定 Dock 条目。
+///
+/// 缺失、非法或越界下标不算一次有效触发；一旦成功选中下标，`done` 保证后续帧不再删条目。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+fn dock_rm_index(
+    raw: Option<&str>,
+    elapsed_s: f32,
+    done: &AtomicBool,
+    item_count: usize,
+) -> Option<usize> {
+    if elapsed_s <= 2.0 {
+        return None;
+    }
+    let i = raw?.parse::<usize>().ok()?;
+    if i >= item_count {
+        return None;
+    }
+    if done
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return None;
+    }
+    Some(i)
+}
+
 pub fn run(
     mut cfg: Config,
     te: Arc<TextEngine>,
@@ -5055,6 +5111,7 @@ pub fn run(
     set_notify_enabled(notify_wanted(&cfg));
     // 验收钩子 `MC_TEST_DRAW_ERR=1`：让第一张要画的卡下一次绘制失败一次（见 `draw_one`）。
     // 只在启动时读一次环境变量；不设时后面每帧只是一次 Relaxed 原子读，行为与以前一致。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     if std::env::var_os("MC_TEST_DRAW_ERR").is_some() {
         TEST_DRAW_ERR.store(true, Ordering::Relaxed);
     }
@@ -5281,6 +5338,7 @@ pub fn run(
                     flip_t0: None,
                     flip_dir: 1.0,
                     flip_dir_run: 1.0,
+                    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                     demo_t0: None,
                     plan: music::FlipPlan::new(),
                     bad_cover: None,
@@ -5323,6 +5381,7 @@ pub fn run(
                 next_draw: Instant::now(),
                 refresh: Duration::from_millis(card.refresh_ms.clamp(200, 60_000)),
                 timing,
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 fps: FpsProbe::enabled().then(FpsProbe::new),
                 id: card.id.clone(),
                 cfg_idx,
@@ -5514,12 +5573,14 @@ pub fn run(
                     dw.next_paint = dw.next_draw;
                     dw.last_t = dw.next_draw;
                     // 验收钩子：把 Dock 首帧读回成 BGRA（真机角标/铃铛取证，不依赖截图）
+                    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                     if let Ok(path) = std::env::var("MC_DOCK_DUMP") {
                         if let Some(gfx) = dw.gfx.as_mut() {
                             gfx.dump = Some(std::path::PathBuf::from(path));
                         }
                     }
                     // 验收钩子：Dock 逐帧序列（验 ticker 长大 / 铃铛摆动 / 角标弹出）
+                    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                     if let Ok(dir) = std::env::var("MC_DOCK_DUMP_SEQ") {
                         let p = std::path::PathBuf::from(dir);
                         std::fs::create_dir_all(&p).ok();
@@ -5557,10 +5618,12 @@ pub fn run(
                 sys_init();
             }
             // 验收钩子：启动即打开面板（离屏/真机截图用，正常路径靠点铃铛）
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if std::env::var("MC_DOCK_NOTIFY_OPEN").is_ok() {
                 panel_show(&mut wins, &cfg);
             }
             // 验收钩子：注入一条假到达提醒（不依赖真通知；只影响本次进程）
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if std::env::var("MC_DOCK_TICKER_DEMO").is_ok() {
                 let icon_idx = dock_item_for_app(&cfg.dock.items, "微信");
                 *TICKER.lock().unwrap() = Some(TickerState {
@@ -5576,6 +5639,7 @@ pub fn run(
                 TICKER_VISIBLE.store(true, Ordering::Relaxed);
             }
             // 验收钩子：把面板首帧读回成 BGRA（面板在桌面层被窗口盖住也能验内容）
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if let Ok(path) = std::env::var("MC_DOCK_NOTIFY_DUMP") {
                 if let Some(win) = wins.iter_mut().find(|w| w.panel) {
                     if let Some(g) = win.gfx.as_mut() {
@@ -5614,26 +5678,41 @@ pub fn run(
         let mut cfg_stamp_at = Instant::now();
         // 诊断（MC_DRAW_LOG=1）：帧循环的耗时账本，2 秒打一行 —— 用来区分
         // 「画得太多」和「单帧太贵」。只读不改变行为。
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_last = Instant::now();
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_iters = 0u64;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_busy_us = 0u64;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_draws = 0u64;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_draw_us = 0u64;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_end_us = 0u64;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_present_us = 0u64;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_dock_draws = 0u64;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_dock_us = 0f64;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_kind_draws = [0u64; 10];
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         let mut st_cover_skips = 0u64;
         let mut rects_at = Instant::now();
         loop {
-            st_iters += 1;
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+            {
+                st_iters += 1;
+            }
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             let st_iter_t0 = Instant::now();
             // 先把消息吃完
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
-                    // 退出前统一落盘（P0 报告 §6.2）：ESC / 壳关进程 / 会话结束都走这里。
+                    // 退出前统一落盘：ESC / 壳关进程 / 会话结束都走这里。
                     flush_now(&mut cfg, "收到 WM_QUIT");
                     clean_exit();
                 }
@@ -6053,6 +6132,7 @@ pub fn run(
                                     }
                                     // 变异检验口：MC_DOCK_INLINE=1 走旧的「主线程直接执行」，
                                     // 用来证明停顿测量是灵敏的（不带这个变量才是线上路径）
+                                    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                                     if std::env::var("MC_DOCK_INLINE").is_ok() {
                                         CLICK_BUSY.store(true, Ordering::Relaxed);
                                         let t_inline = Instant::now();
@@ -6413,14 +6493,18 @@ pub fn run(
                 }
             }
 
-            if let Some(i) = std::env::var("MC_DOCK_RM")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-            {
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+            if let Ok(raw) = std::env::var("MC_DOCK_RM") {
                 use std::sync::OnceLock;
                 static T0: OnceLock<Instant> = OnceLock::new();
+                static DONE: AtomicBool = AtomicBool::new(false);
                 let t0 = *T0.get_or_init(Instant::now);
-                if t0.elapsed().as_secs_f32() > 2.0 && cfg.dock.items.get(i).is_some() {
+                if let Some(i) = dock_rm_index(
+                    Some(&raw),
+                    t0.elapsed().as_secs_f32(),
+                    &DONE,
+                    cfg.dock.items.len(),
+                ) {
                     let n = cfg.dock.items.remove(i);
                     save_cfg(&cfg);
                     minicard_shell::mlog!(
@@ -6432,6 +6516,7 @@ pub fn run(
                 }
             }
             // 验收钩子：MC_DOCK_DROP=<路径> 在 3s 后走一遍「拖入」的落库链路（不依赖真鼠标拖放）
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if let Ok(p) = std::env::var("MC_DOCK_DROP") {
                 use std::sync::OnceLock;
                 static T0: OnceLock<Instant> = OnceLock::new();
@@ -6445,6 +6530,7 @@ pub fn run(
                 }
             }
             // 验收钩子：MC_DOCK_CLICK=<i> 在 3s 后按图标中心模拟一次点击（不依赖真鼠标）
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if let Some(i) = std::env::var("MC_DOCK_CLICK")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
@@ -6467,7 +6553,7 @@ pub fn run(
                 }
             }
             // 验收钩子：MC_AUDIO_PANEL=1 在 3s 后打开音频面板（真机截图取证用，不走真鼠标）
-            #[cfg(debug_assertions)]
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if std::env::var("MC_AUDIO_PANEL").is_ok() {
                 use std::sync::OnceLock;
                 static T0: OnceLock<Instant> = OnceLock::new();
@@ -6492,6 +6578,7 @@ pub fn run(
                 }
             }
             // 验收钩子：MC_AUX_PANEL=network|battery 在 3s 后打开网络页/电量页（同音频面板口径）
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if let Ok(which) = std::env::var("MC_AUX_PANEL") {
                 use std::sync::OnceLock;
                 static T0: OnceLock<Instant> = OnceLock::new();
@@ -6534,6 +6621,7 @@ pub fn run(
             // UiEvent 完全相同入口）。动作：`down:x,y`、`up`、`click:x,y`、`move:x,y`、
             // `wheel:delta`、`char:ascii`、`text:ascii串`、`backspace`、`enter`、`esc`、`log:说明`。
             // 仅验收用：不设该环境变量时零开销、不解析。
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if std::env::var_os("MC_AUX_SCRIPT").is_some() {
                 use std::sync::atomic::AtomicUsize;
                 use std::sync::OnceLock;
@@ -6667,6 +6755,7 @@ pub fn run(
             // 验收钩子：启动后固定时刻开/收面板、模拟一条到达提醒（动效逐帧取证用，
             // 不依赖真鼠标/真通知）。配 `MC_DOCK_NOTIFY_DUMP_SEQ=<dir>` +
             // `MC_DOCK_NOTIFY_FORCE=1` + `--exit-after`。
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             {
                 use std::sync::atomic::AtomicBool as AB;
                 static DONE_OPEN: AB = AB::new(false);
@@ -6723,7 +6812,7 @@ pub fn run(
                     }
                 }
             }
-            // 工作线程跑完的点击结果 → 改气泡文案（与 dock.html 的
+            // 工作线程跑完的点击结果 → 改气泡文案（与已删除的旧 WebView 版 `dock.html` 的
             // 「已最小化 / 已切到前台 / 失败：…」同口径）
             let click_done = CLICK_RESULT.lock().ok().and_then(|mut g| g.take());
             if let Some((i, r)) = click_done {
@@ -6789,7 +6878,7 @@ pub fn run(
             let lunar_txt = lunar::lunar_text(y, mo, d).unwrap_or_default();
 
             // ── 采样健康度：性能/磁盘/网络三卡的「等待数据…／数据异常」都按它判 ──
-            // 判据与浏览器同一条（`card.html::computeState`）：没有快照 = 空态，
+            // 判据与已删除的旧 WebView 版浏览器同一条（`card.html::computeState`）：没有快照 = 空态，
             // 3.5s 没有新值 = 异常。`at` 由采样线程每拍打（`data::DataSnapshot::at`），
             // 不能拿「数值变了没有」去推 —— 空载机器的 CPU/内存/网速/盘占用能一连几秒一模一样。
             let health = {
@@ -7326,8 +7415,12 @@ pub fn run(
                 sync_dock_interaction(dw, &cfg.dock, want_interactive, now);
                 sync_dock_root_offset(dw, false);
                 // 验收用：`MC_DOCK_DEMO=<窗内 x>` 把指针钉死，不依赖真鼠标（截图取证）
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 let demo_x = std::env::var("MC_DOCK_DEMO").ok().and_then(|s| s.parse::<f32>().ok());
+                #[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+                let demo_x: Option<f32> = None;
                 // 性能台架：`MC_DOCK_SWEEP=1` 让指针在条上来回扫（真鼠标会被抢走，量不了帧率）
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 let sweep_x = if std::env::var("MC_DOCK_SWEEP").is_ok() {
                     use std::sync::OnceLock;
                     static T0: OnceLock<Instant> = OnceLock::new();
@@ -7341,6 +7434,8 @@ pub fn run(
                 } else {
                     None
                 };
+                #[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+                let sweep_x: Option<f32> = None;
                 // 未到位/隐藏时不接受任何悬停命中（原始 ptr_raw 只用于热区回差判定）。
                 let ptr = if dw.input_interactive { ptr_raw } else { None };
                 let px_in = if dw.input_interactive {
@@ -7353,7 +7448,7 @@ pub fn run(
                     None
                 };
                 let hit = px_in;
-                // 进出场：临界阻尼（τ=50ms），与 dock.html 同一个时钟感
+                // 进出场：临界阻尼（τ=50ms），与已删除的旧 WebView 版 `dock.html` 同一个时钟感
                 let target = if hit.is_some() { 1.0 } else { 0.0 };
                 if let Some(x) = px_in {
                     dw.px = x;
@@ -7413,6 +7508,7 @@ pub fn run(
                 }
                 // 验收钩子 `MC_DOCK_DRAG=<from>:<窗内 x>`：一次跑完「按下 → 拖 → 松手」，
                 // 不依赖真鼠标（用户鼠标一动，注入的拖拽就被抢走，量不了）
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 if let Ok(spec) = std::env::var("MC_DOCK_DRAG") {
                     use std::sync::OnceLock;
                     use std::sync::atomic::{AtomicBool, Ordering as AO};
@@ -7711,6 +7807,7 @@ pub fn run(
                     2 if badge_animating => minicard_cards::dock::badge_bump_scale(badge_p),
                     _ => 1.0,
                 };
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 if std::env::var("MC_DOCK_LOG").is_ok() {
                     use std::sync::atomic::{AtomicU64, Ordering as O};
                     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -7925,10 +8022,14 @@ pub fn run(
                     drop(ticker_guard);
                     let _ = r;
                     dock_paint_ms = paint_t0.elapsed().as_secs_f32() * 1000.0;
-                    st_dock_draws += 1;
-                    st_dock_us += dock_paint_ms as f64;
+                    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+                    {
+                        st_dock_draws += 1;
+                        st_dock_us += dock_paint_ms as f64;
+                    }
                     dw.last_sig = sig;
                     dw.needs_clean_paint = false;
+                    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                     if std::env::var("MC_DOCK_LOG").is_ok() {
                         static LAST_PAINT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
                         static DTS: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(Vec::new());
@@ -8044,6 +8145,7 @@ pub fn run(
             if glass_tweening {
                 earliest = now + Duration::from_millis(8);
             }
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             let mut drawn = 0usize;
             for win in wins.iter_mut() {
                 if now < win.next_draw {
@@ -8070,7 +8172,17 @@ pub fn run(
                 // 露出来的那一拍 `covered=false`，会立刻补一帧当前状态。
                 if !pop && now >= win.cover_at {
                     // 取证钩子：面板离屏 dump 时即使被窗口盖住也照画（正常路径不设）
-                    if win.panel && std::env::var_os("MC_DOCK_NOTIFY_FORCE").is_some() {
+                    let force_panel_dump = {
+                        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+                        {
+                            win.panel && std::env::var_os("MC_DOCK_NOTIFY_FORCE").is_some()
+                        }
+                        #[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+                        {
+                            false
+                        }
+                    };
+                    if force_panel_dump {
                         win.covered = false;
                     } else {
                         win.covered = card_fully_covered(win.hwnd, win.w, win.h);
@@ -8078,14 +8190,20 @@ pub fn run(
                     win.cover_at = now + Duration::from_millis(250);
                 }
                 if !pop && win.covered {
-                    st_cover_skips += 1;
+                    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+                    {
+                        st_cover_skips += 1;
+                    }
                     win.next_draw = now + Duration::from_millis(250);
                     if win.next_draw < earliest {
                         earliest = win.next_draw;
                     }
                     continue;
                 }
-                drawn += 1;
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+                {
+                    drawn += 1;
+                }
                 // 面板开合动画：玻璃跟着进度「起雾 / 退雾」。
                 // 现在背板在合成器里：每帧把 σ 设成 `目标 σ × 起雾系数` 就是连续雾化，
                 // 换 effect brush 实测 0.0–0.2ms，不用节流、也不再有「一帧转换」的台阶。
@@ -8138,6 +8256,7 @@ pub fn run(
                         }
                     }
                 }
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 let st_draw_t0 = Instant::now();
                 let drew = draw_one(
                     win,
@@ -8151,8 +8270,11 @@ pub fn run(
                     &date,
                     &lunar_txt,
                 );
-                st_draws += 1;
-                st_draw_us += st_draw_t0.elapsed().as_micros() as u64;
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+                {
+                    st_draws += 1;
+                    st_draw_us += st_draw_t0.elapsed().as_micros() as u64;
+                }
                 let animating = match drew {
                     Ok(animating) => {
                         // 上一次失败过 → 这拍画成了：记一行恢复（正常路径不写）
@@ -8160,11 +8282,15 @@ pub fn run(
                             let id = if win.id.is_empty() { "-" } else { win.id.as_str() };
                             minicard_shell::mlog!("卡绘制恢复（id {id} kind {:?}），继续出帧", win.kind);
                         }
+                        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                         if let Some(g) = win.gfx.as_ref() {
                             st_end_us += (g.t_end_raw.get() * 1000.0) as u64;
                             st_present_us += (g.t_present.get() * 1000.0) as u64;
                         }
-                        st_kind_draws[kind_index(win.kind)] += 1;
+                        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+                        {
+                            st_kind_draws[kind_index(win.kind)] += 1;
+                        }
                         animating
                     }
                     Err(e) => {
@@ -8193,15 +8319,16 @@ pub fn run(
                 // （保证 ≥60fps，别让常驻卡白烧 CPU）；静置按卡片自己的 refresh。
                 let anim_step = anim_step(win.kind, animating, win.refresh, &win.timing);
                 // 绝对 deadline：从上一拍按整步推进（不是 now + step），落后跳帧、不累积漂移
-                let (next, skipped) = advance_deadline(win.next_draw, now, anim_step);
+                let (next, _skipped) = advance_deadline(win.next_draw, now, anim_step);
                 win.next_draw = next;
                 if win.next_draw < earliest {
                     earliest = win.next_draw;
                 }
                 // MC_FPS_LOG=1：按卡统计动画帧间隔（静置帧不计入）
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 if let Some(fps) = win.fps.as_mut() {
                     if animating {
-                        fps.note(now, anim_step, skipped);
+                        fps.note(now, anim_step, _skipped);
                         fps.log_if_due(win.kind, win.timing.hz);
                     } else {
                         fps.reset();
@@ -8256,6 +8383,7 @@ pub fn run(
                 }
             }
 
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if std::env::var("MC_DRAW_LOG").is_ok() {
                 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
                 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -8308,7 +8436,10 @@ pub fn run(
             // 注意：合成窗的 Present(1) **不等 vblank**（实测不睡会跑成 200fps），
             // 所以节拍必须自己用 deadline 控；`dock_painted` 只用来决定卡片要不要让路。
 
-            st_busy_us += st_iter_t0.elapsed().as_micros() as u64;
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+            {
+                st_busy_us += st_iter_t0.elapsed().as_micros() as u64;
+            }
             let now2 = Instant::now();
             if earliest > now2 {
                 let wait = (earliest - now2).min(Duration::from_millis(100));
@@ -8320,10 +8451,12 @@ pub fn run(
 
 /// `MC_TEST_DRAW_ERR=1` 的验收开关：`run()` 读一次环境变量后置位，由 `draw_one` 消费一次。
 /// 默认 false：正常路径只有一次 Relaxed 原子读，不改变任何行为。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 static TEST_DRAW_ERR: AtomicBool = AtomicBool::new(false);
 
 /// `D2DERR_WRONG_STATE`（0x88990001）：`BeginDraw` 没配 `EndDraw` 时最常报的一个。
 /// `MC_TEST_DRAW_ERR` 注入也用它，日志里能一眼认出来是台架而不是真故障。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 const D2DERR_WRONG_STATE: i32 = 0x8899_0001u32 as i32;
 
 #[allow(clippy::too_many_arguments)]
@@ -8348,6 +8481,7 @@ fn draw_one(
     // 先 `begin()` 再返回错误、故意不配 `EndDraw` —— 这正是真实 paint 中途报错留下的
     // 「上下文不能再画」的坏状态，用来验证单卡失败不带走进程、且该卡下一拍自己恢复。
     // 未设环境变量时这里只是一次 Relaxed 原子读，不改变任何行为。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     if TEST_DRAW_ERR.swap(false, Ordering::Relaxed) {
         gfx.begin()?;
         return Err(windows::core::Error::new(
@@ -8358,7 +8492,7 @@ fn draw_one(
     // 背板由合成器给（真背板 + GPU 模糊），内容层不再画壁纸切片
     let glass_pair: Option<(&ID2D1Bitmap1, D2D_RECT_F)> = None;
     // 性能 / 磁盘 / 网络：采样没到 → 「等待数据…」，3.5s 没新值 → 「数据异常」。
-    // 浏览器口径是整卡替换（`card.html::computeState` + `.empty`），内容/进度条都不画。
+    // 旧 WebView 版（已删除）的浏览器口径是整卡替换（`card.html::computeState` + `.empty`），内容/进度条都不画。
     if let Some(txt) = health.text() {
         if matches!(
             win.kind,
@@ -8373,7 +8507,7 @@ fn draw_one(
     let animating = match (&mut win.state, win.kind) {
         (State::Perf { show_gpu, tweens }, _) => {
             let mut rows = perf_rows(&snap_r, *show_gpu);
-            // 条宽补间：时长照抄 card.html::barMs（采样间隔 ×0.95，钳 300..1500），
+            // 条宽补间：时长沿用已删除的旧 WebView 版 `card.html::barMs`（采样间隔 ×0.95，钳 300..1500），
             // 短了就是「一秒跳一格」，用户看到的就是不连续
             let ms = (win.refresh.as_millis() as f32 * 0.95).clamp(300.0, 1500.0);
             for (i, row) in rows.iter_mut().enumerate() {
@@ -8476,7 +8610,7 @@ fn draw_one(
         }
         (State::Weather { seen_at }, _) => {
             let ws = wshared.read().unwrap().clone();
-            // 浏览器口径（card.html::computeState）：>35 分钟没新快照 = 整卡「数据异常」
+            // 旧 WebView 版（已删除）的浏览器口径（`card.html::computeState`）：>35 分钟没新快照 = 整卡「数据异常」
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -8523,7 +8657,12 @@ fn draw_one(
             *seen_at = ws.as_ref().map(|s| s.at).unwrap_or(i64::MIN);
             false
         }
-        (State::Music { cover, prev, flip_t0, flip_dir, flip_dir_run, demo_t0, plan, bad_cover }, _) => {
+        (State::Music {
+            cover, prev, flip_t0, flip_dir, flip_dir_run,
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+            demo_t0,
+            plan, bad_cover,
+        }, _) => {
             let m = media::snapshot();
             let mw = match &m {
                 Some(s) if s.present => music::Music {
@@ -8615,6 +8754,7 @@ fn draw_one(
                 *prev = None;
             }
             // 开发用：MC_FLIP_DEMO=1 时每 2s 自翻一次（没有真换曲也能验动画）
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if std::env::var_os("MC_FLIP_DEMO").is_some() && cover.is_some() {
                 let due = demo_t0.map(|t| now >= t).unwrap_or(true);
                 if due && flip_t0.is_none() {
@@ -8661,6 +8801,7 @@ fn draw_one(
             }
             // 台架钩子（默认关）：没有用户点击也能持续产生短动效，用来量「每显示帧」的节拍。
             // 每 N 毫秒调一次 flip + roll_header（真实点击时两者同时起跑；月份不变，只验动效）。
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             if let Some(period) = cal_demo_period() {
                 static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
                 let due = {
@@ -9159,16 +9300,24 @@ fn apply_z(hwnd: HWND, z: minicard_core::config::ZOrder) {
 }
 
 /// 取证开关：`MC_OVERLAY_TRACE=1` 时把弹层跟随/层级/焦点变化打进日志（默认静默）。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 fn overlay_trace() -> bool {
     std::env::var_os("MC_OVERLAY_TRACE").is_some()
 }
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+fn aux_trace() -> bool {
+    overlay_trace() || std::env::var_os("MC_AUX_TRACE").is_some()
+}
+
 /// 弹层层级映射（纯函数）：0.1.7 智能避让收口后，旧 `dock.z` 的 Top/Desktop/Normal 一律按置顶处理。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlayZ {
     Topmost,
 }
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 fn overlay_z_of(_z: minicard_core::config::ZOrder) -> OverlayZ {
     OverlayZ::Topmost
 }
@@ -9176,6 +9325,7 @@ fn overlay_z_of(_z: minicard_core::config::ZOrder) -> OverlayZ {
 /// 四个弹层统一恒置顶：兼容旧 `dock.z=Desktop/Normal` 配置，不再把面板降到普通窗口之下。
 /// 参数保留仅为日志可追踪旧配置；每次显示、收起动画完成与热载时都调它。
 fn apply_overlay_z(hwnd: HWND, z: minicard_core::config::ZOrder) {
+    let _ = z;
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -9186,6 +9336,7 @@ fn apply_overlay_z(hwnd: HWND, z: minicard_core::config::ZOrder) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         if overlay_trace() {
             use windows::Win32::UI::WindowsAndMessaging::{
                 GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST,
@@ -9224,6 +9375,7 @@ fn apply_overlay_z(hwnd: HWND, z: minicard_core::config::ZOrder) {
 }
 
 /// 本线程创建的弹层窗口当前是否同时持有前台与键盘焦点。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 fn panel_owns_focus(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd && GetFocus() == hwnd }
 }
@@ -9233,6 +9385,7 @@ fn panel_owns_focus(hwnd: HWND) -> bool {
 fn activate_panel_on_layer(hwnd: HWND, z: minicard_core::config::ZOrder) {
     activate_audio_panel(hwnd);
     apply_overlay_z(hwnd, z);
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     if overlay_trace() {
         minicard_shell::mlog!(
             "overlay trace: activated hwnd={:?} legacy_dock_z={:?} owns_focus={}",
@@ -9855,6 +10008,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // 客户区像素点击（游戏全屏时 SetCursorPos 会被 ClipCursor 吃掉，只能走这条）。
         // 入队的是与 WM_LBUTTONUP 完全相同的 UiEvent::Click，走同一套 hit/click 代码。
         // wParam 必须为 'MC'（0x4D43），防其他进程误触/误投。
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         m if m == debug_click_msg() => {
             if wp.0 == 0x4D43 {
                 let x = (lp.0 & 0xFFFF) as u16 as i16 as i32;
@@ -9867,7 +10021,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
-        // ── 关机 / 退出（P0 报告 §6.2）────────────────────────────────────────
+        // ── 关机 / 退出（P0 定下的退出握手）────────────────────────────────────
         // 会话结束前系统给每个顶层窗发 WM_QUERYENDSESSION，预算约 5 秒。这里只入队：
         // wndproc 拿不到 `cfg`（它是 `run()` 的局部量），主循环当拍（≤100ms）就写，
         // 远在预算之内。返回 TRUE = 同意结束会话（不要阻塞在这个消息里）。
@@ -9898,12 +10052,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// 验收钩子用的窗口消息（RegisterWindowMessageW；名字全系统唯一）
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 fn debug_click_msg() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
     *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("MiniCardDebugClick")) })
 }
 
 /// 诊断用：把卡型映射到固定下标（`st_kind_draws` 的分布列）。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 fn kind_index(k: CardKind) -> usize {
     match k {
         CardKind::Performance => 0,
@@ -9982,6 +10138,7 @@ fn anim_step(
 }
 
 /// Dock 交互动画的一步：默认每个显示帧；`MC_DOCK_HZ` 只给台架覆盖（30..=1000）。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 fn dock_step_of(timing: &DisplayTiming) -> Duration {
     static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
     let hz = OVERRIDE.get_or_init(|| {
@@ -9993,6 +10150,11 @@ fn dock_step_of(timing: &DisplayTiming) -> Duration {
         Some(hz) => Duration::from_micros(1_000_000 / hz.clamp(30, 1000)),
         None => timing.frame_step(),
     }
+}
+
+#[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+fn dock_step_of(timing: &DisplayTiming) -> Duration {
+    timing.frame_step()
 }
 
 /// 启动日志去重：同一档刷新率只打一行（多屏不同档才各打一行）。
@@ -10029,6 +10191,7 @@ fn retime_dock(dw: &mut DockWin) {
 /// 只在动画连续绘制期间采样：静置那一拍之后的第一帧、或间隔 >500ms 的断档不计入；
 /// 攒够 60 帧打一次 p50/p95/max + 期望帧长（台架验证「200Hz → 5ms 档」用）。
 /// 阈值不能太高：300~420ms 的短动效在 200Hz 只有 64~84 帧，按 120 帧永远打不出来。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 struct FpsProbe {
     last: Option<Instant>,
     dts: Vec<f32>,
@@ -10036,6 +10199,7 @@ struct FpsProbe {
     skipped: u32,
 }
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 impl FpsProbe {
     fn enabled() -> bool {
         std::env::var_os("MC_FPS_LOG").is_some()
@@ -10086,6 +10250,7 @@ impl FpsProbe {
 }
 
 /// 台架钩子：`MC_CAL_DEMO_MS=800` → 日历卡每 800ms 自翻一页（默认关；只用于测短动效帧率）。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 fn cal_demo_period() -> Option<Duration> {
     static V: OnceLock<Option<Duration>> = OnceLock::new();
     *V.get_or_init(|| {
@@ -10099,7 +10264,7 @@ fn cal_demo_period() -> Option<Duration> {
 
 /// 供 `main` 调用的入口：读 config、装字体、跑循环
 pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Option<u64>) -> Result<()> {
-    // P0（docs/shell-plan-v1.md §3）：绘制进程是 cards/dock/runtime 的唯一写者。
+    // P0 约定：绘制进程是 cards/dock/runtime 的唯一写者。
     // 先声明角色再迁移/建段 —— 顺序反过来，迁移会按 Standalone 把 settings/window 也写了。
     minicard_core::config::set_role(minicard_core::config::Role::Render);
     if let Err(e) = Config::ensure_migrated() {
@@ -10130,9 +10295,9 @@ pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Optio
         }
     }
     let _ = font; // 2026-11-19 全栈换系统字体，font 路径参数保留兼容但不再使用
-    // 系统字体集（雅黑）：自带系统回退、无缺字豆腐块（本地台账 .engineering/font-swap-ms-default）
+    // 系统字体集（雅黑）：自带系统回退、无缺字豆腐块。
     let te = Arc::new(TextEngine::from_system("Microsoft YaHei")?);
-    // 强调色/压在强调色上的字色按 config（口径同 card.html:paintOnAccent）；
+    // 强调色/压在强调色上的字色按 config（口径同已删除的旧 WebView 版 `card.html:paintOnAccent`）；
     // 白墨不变，玻璃深浅按 settings.theme（Light=白纱浅玻璃 / Dark=黑纱深玻璃）
     let pal = Palette::new(cfg.settings.glass_alpha as f32, false)
         .with_dark_text(!cfg.settings.text_light)
@@ -10151,6 +10316,26 @@ pub fn start(font: &std::path::Path, blur: f32, topmost: bool, exit_after: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    #[test]
+    fn dock_rm_hook_fires_at_most_once() {
+        let done = AtomicBool::new(false);
+        assert_eq!(dock_rm_index(Some("0"), 1.99, &done, 2), None);
+        assert_eq!(dock_rm_index(None, 2.1, &done, 2), None);
+        assert_eq!(dock_rm_index(Some("x"), 2.1, &done, 2), None);
+        assert_eq!(dock_rm_index(Some("2"), 2.1, &done, 2), None);
+        assert!(!done.load(Ordering::Relaxed), "无效触发不应消耗这一次机会");
+
+        assert_eq!(dock_rm_index(Some("1"), 2.01, &done, 2), Some(1));
+        assert_eq!(
+            dock_rm_index(Some("0"), 2.02, &done, 1),
+            None,
+            "后续帧即使剩余条目仍可删，也不能再次触发"
+        );
+        assert_eq!(dock_rm_index(Some("0"), 3.0, &done, 2), None);
+        assert!(done.load(Ordering::Relaxed));
+    }
 
     /// 拖拽换序后：配置里的条目顺序必须与所有随条目下标走的界面状态一致。
     #[test]
@@ -10226,6 +10411,7 @@ mod tests {
     }
 
     /// 默认超采样 = 1×（2026-12-06 文字改 FreeType 1× + LUT；`MC_SS=2` 留给 A/B）。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     #[test]
     fn 默认超采样1倍且可环境变量覆盖() {
         // RAII：断言中途 panic 也能恢复 MC_SS，不污染同进程并行测试
@@ -10377,6 +10563,7 @@ mod tests {
     }
 
     /// MC_DOCK_HZ 覆盖只影响 Dock；默认跟显示器走（200Hz → 5ms）
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     #[test]
     fn dock_step_follows_display_unless_overridden() {
         let t200 = DisplayTiming::new(200, crate::display::TimingSource::Dwm);
@@ -10388,7 +10575,7 @@ mod tests {
         }
     }
 
-    /// 三态判据与浏览器同一条（card.html::computeState）：
+    /// 三态判据与已删除的旧 WebView 版浏览器同一条（`card.html::computeState`）：
     /// 没采到 → 空态；3.5s 没新值 → 异常；其余正常。
     #[test]
     fn data_health_matches_browser_thresholds() {
@@ -10460,7 +10647,7 @@ mod tests {
         );
     }
 
-    /// 空态/异常态那行字的盒子照 `card.html` 的 `.empty`：
+    /// 空态/异常态那行字的盒子沿用已删除的旧 WebView 版 `card.html` 的 `.empty`：
     /// 字号 0.78125rem、居中盒 = 各卡自己的 padding box（`.card-*` 原文）。
     #[test]
     fn status_tokens_match_browser_empty_box() {
@@ -10568,6 +10755,7 @@ mod gfx_tests {
             next_draw: Instant::now(),
             refresh: Duration::from_millis(5000),
             timing: DisplayTiming::new(60, crate::display::TimingSource::Fallback),
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
             fps: None,
             id: String::new(),
             cfg_idx: 0,
@@ -10579,17 +10767,8 @@ mod gfx_tests {
     }
 
     fn test_engine() -> Option<TextEngine> {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/fonts");
-        let files: Vec<std::path::PathBuf> = ["MiSans-Regular.ttf", "MiSans-Medium.ttf"]
-            .iter()
-            .map(|n| dir.join(n))
-            .filter(|p| p.exists())
-            .collect();
-        if files.is_empty() {
-            return None;
-        }
-        let refs: Vec<&std::path::Path> = files.iter().map(|p| p.as_path()).collect();
-        TextEngine::new_weights(&refs, "MiSans").ok()
+        // 产品文字走系统字体集（微软雅黑），图形用例与线上口径保持一致。
+        TextEngine::from_system("Microsoft YaHei").ok()
     }
 
     /// 一进程多窗（每窗一个 `Gfx`）：文字位图缓存不能跨窗口复用。
@@ -10704,6 +10883,7 @@ mod gfx_tests {
 
     /// 空态 / 异常态：整卡一行字，且**居中**（取字墨迹包围盒的中心）。
     /// dump 出来的 BGRA 留在 `MC_EVIDIR`（默认临时目录），便于人眼复核。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     #[test]
     fn 空态与异常态各画出一行居中的字() {
         let Some(hwnd) = hidden_window() else {
@@ -10872,7 +11052,7 @@ mod gfx_tests {
         assert!(!notify_wanted(&cfg), "总开关关掉时不应轮询");
     }
 
-    // ── Dock 通知交互动效（纯函数，见本地台账 `.engineering/dock-notify-motion/SPEC.md`） ──
+    // ── Dock 通知交互动效（纯函数；规格来自当时未入库的本地动效记录） ──
 
     /// 测试用：`from → to` 这一段（透明度从 `alpha_from` 起）在归一化 u 处的 (缩放, 透明度)
     fn seg(from: f32, to: f32, alpha_from: f32, u: f32) -> (f32, f32) {
@@ -11018,6 +11198,7 @@ mod gfx_tests {
     }
 
     /// 弹层层级映射纯函数 —— 智能避让收口后，旧 dock.z 三档一律恒置顶。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     #[test]
     fn 四个弹层层级忽略旧dock_z恒置顶() {
         use minicard_core::config::ZOrder;
@@ -11111,6 +11292,7 @@ mod gfx_tests {
     }
 
     /// 点下去第一帧就得看得见（用户：「点击后出现的时间可以早一点」）。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     #[test]
     fn 面板首帧就有淡影并逐帧加深() {
         // 首帧：透明度从 PANEL_OPEN_ALPHA0 起跳（预跑一帧 → 约 0.23），不是从 0 慢慢淡进来
@@ -11189,6 +11371,7 @@ mod gfx_tests {
     }
 
     /// 探针序列（60fps）与 live 共用同一套数学：首帧已有淡影、440ms 后到 1。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     #[test]
     fn 面板探针序列与动画同源() {
         // 首帧不是 (0.80, 0)：live 第一拍也预跑了一帧、且从 PANEL_OPEN_ALPHA0 起

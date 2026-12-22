@@ -1,3 +1,4 @@
+# workspace 默认输出在仓库根 target/；这里仍忽略各成员目录下可能残留的旧输出。
 target/
+# 唯一受版本控制的锁文件是仓库根 Cargo.lock；成员目录里的旧锁不再参与构建。
 **/Cargo.lock
-!minicard-bin/Cargo.lock

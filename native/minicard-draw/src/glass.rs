@@ -1,6 +1,6 @@
 //! 玻璃：截「窗口背后那块屏幕」→ 高斯近似模糊（三次盒模糊，与 Skia 的 blur() 同款近似）。
 //!
-//! 与现版 card.html 的 `.wall` 同构：都是「取壁纸对应区域、自己糊」，
+//! 与已删除的旧 WebView 版 `card.html` 的 `.wall` 同构：都是「取壁纸对应区域、自己糊」，
 //! 区别是现在由我们自己截（不用 DWM Acrylic，也不用 backdrop-filter）。
 
 use std::ffi::c_void;
@@ -309,7 +309,7 @@ fn sample_bilinear(wall: &Wall, u: f32, v: f32) -> [u8; 4] {
     out
 }
 
-/// 复刻 card.html 的 `.wall`：壁纸按「填充」cover 到本显示器 → 取卡片所在区域（含 pad）→ 模糊。
+/// 复刻已删除的旧 WebView 版 `card.html` 的 `.wall`：壁纸按「填充」cover 到本显示器 → 取卡片所在区域（含 pad）→ 模糊。
 /// 壁纸像素坐标 = (屏幕点 + offset) / k，与 CSS background-size/position 的解算等价。
 #[allow(clippy::too_many_arguments)]
 pub fn from_wallpaper(

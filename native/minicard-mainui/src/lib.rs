@@ -1,11 +1,8 @@
-//! 主界面视图层骨架（P0 的 S6）。
+//! Mini Card 主界面视图层：四页状态、布局、命中与 Direct2D 自绘。
 //!
-//! 约束：**这个 crate 不依赖 tauri**。命令由外壳通过 `Host` trait 注入：
-//! - 主界面在 Tauri 进程内时，`TauriHost` 直接调 `src-tauri` 里的 plain fn；
-//! - probe / 单测用 `MockHost`。
-//!
-//! 现在只有最小闭环：读 config 卡片数、取版本、异步搜城市（走 channel 回消息）。
-//! P1 再往里加 `MainState` / 页面视图。
+//! 不依赖窗口框架或 Tauri；生产入口由 `src-tauri/src/native_main.rs` 直接驱动
+//! `MainState` 与各页面模块。下面的 `Host` / `UiMsg` / `probe` 是迁移期遗留的旧命令桥，
+//! 目前仅自身单测仍在引用，待后续清理；新代码不要接入。
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
@@ -38,16 +35,16 @@ pub enum UiMsg {
     WeatherErr(String),
 }
 
-/// 外壳能力。**同步调用必须短**；慢活走 `request_weather` 这类异步方法。
+/// 迁移期遗留的命令桥；产品路径不经过这里，仅旧单测仍在引用。
+/// 同步调用必须短，慢活走 `request_weather` 这类异步方法。
 pub trait Host {
     fn config_card_count(&self) -> usize;
     fn app_version(&self) -> String;
-    /// 真实 config → 四页状态；外壳实现后，主界面不再用 `MainState::default()`。
-    /// 默认 `None`，方便旧 probe / 单测逐个补。
+    /// 真实 config → 四页状态；供迁移期旧 probe / 单测使用，默认 `None`。
     fn main_state(&self) -> Option<MainState> {
         None
     }
-    /// 页面改动写回 config。默认 no-op；TauriHost 会 `Config::load → apply → save`。
+    /// 页面改动写回 config；迁移期旧实现会走 `Config::load → apply → save`，默认 no-op。
     fn save_state(&self, _state: &MainState) -> Result<(), String> {
         Ok(())
     }
@@ -55,7 +52,7 @@ pub trait Host {
     fn request_weather(&self, q: &str, tx: Sender<UiMsg>);
 }
 
-/// S6 探针：一次同步 + 一次异步 + 一次 channel 回包。
+/// 迁移期遗留探针：一次同步 + 一次异步 + 一次 channel 回包。
 /// 返回一行可直接落日志的结论。
 pub fn probe(host: &dyn Host, timeout: Duration) -> String {
     let cards = host.config_card_count();

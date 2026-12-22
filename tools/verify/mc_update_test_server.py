@@ -18,17 +18,23 @@ import hashlib
 import json
 import os
 import sys
-import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(sys.argv[1])
 ZIP = sys.argv[2]
 MODE = sys.argv[3] if len(sys.argv) > 3 else "good"
 REQLOG = sys.argv[4] if len(sys.argv) > 4 else None
-VER = os.environ.get("MC_TEST_VER") or "0.1.1"
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mc_pack_release import load_key, pubkey_b64  # noqa: E402
+from mc_pack_release import cargo_version, load_key, pubkey_b64  # noqa: E402
+
+
+def _next_version(ver):
+    a, b, c = (int(x) for x in ver.split("."))
+    return "%d.%d.%d" % (a, b, c + 1)
+
+
+VER = os.environ.get("MC_TEST_VER") or _next_version(cargo_version())
 
 data = open(ZIP, "rb").read()
 sha = hashlib.sha256(data).hexdigest()
@@ -57,7 +63,7 @@ if MODE != "nosig":
                       "browser_download_url": BASE + "/latest.json"})
 RELEASE = {"tag_name": "v" + VER, "name": "Mini Card v" + VER, "draft": False,
            "html_url": BASE + "/release-page",
-           "body": "0.1.1 测试版本（本地假 API）", "assets": ASSETS}
+           "body": "%s 测试版本（本地假 API）" % VER, "assets": ASSETS}
 
 
 # badzip：清单里的 sha/签名都是对的，但服务出去的字节被改坏（测下载后的 sha256 校验）

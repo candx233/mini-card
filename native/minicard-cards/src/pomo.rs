@@ -1,4 +1,4 @@
-//! 番茄钟卡：`web/card.html` 的 `.card-pomo` / `.pm-*` 搬到 D2D（120×120）。
+//! 番茄钟卡：旧 WebView 版（已删除）的 `web/card.html` 的 `.card-pomo` / `.pm-*` 搬到 D2D（120×120）。
 //!
 //! 四态（`data-mode`）决定显示哪些块：
 //! - `set`    ：头（准备专注）+ hero（− 25 +）+ ▶ 开始按钮，`gap 0.5rem`
@@ -171,7 +171,7 @@ impl Pomo {
         }
     }
 
-    /// 有效模式：`run` 且没时间了就自动是 `done`（与 `pomoMode()` 同口径）。
+    /// 有效模式：`run` 且没时间了就自动是 `done`（与已删除的旧 WebView 版 `pomoMode()` 同口径）。
     pub fn eff_mode(&self, now: Instant) -> PomoMode {
         if self.mode == PomoMode::Run && self.end_at.map(|e| e <= now).unwrap_or(false) {
             PomoMode::Done

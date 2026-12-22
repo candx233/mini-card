@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Mini Card 仓库级构建编排：workspace 测试、有序 release 构建与内嵌自检"
+
+[dependencies]
+
+[lints]
+workspace = true

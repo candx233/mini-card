@@ -274,8 +274,8 @@ pub fn pm25_to_aqi(pm25: f64) -> f64 {
     500.0
 }
 
-/// 中国天气网中文天气现象 → WMO 码（卡片图标走 `wmoIcon(code)`，分组口径与
-/// web/card.html 一致）。顺序要紧：先雷/雹、再雪、再雨，「雷阵雨」不能被「雨」吃掉。
+/// 中国天气网中文天气现象 → WMO 码（卡片图标走 `wmoIcon(code)`，分组口径沿用已删除的
+/// 旧 WebView 版 `web/card.html`）。顺序要紧：先雷/雹、再雪、再雨，「雷阵雨」不能被「雨」吃掉。
 pub fn cn_to_wmo(t: &str) -> i32 {
     let s = t.trim();
     if s.contains('雹') {
@@ -834,7 +834,7 @@ pub fn merge_missing_days(new: &mut WeatherSnap, old: Option<&WeatherSnap>) -> b
 }
 
 /// 拉一轮：取配置 → 抓 → 写共享 → 落盘。**只管取数，不负责广播**
-/// （emit 是外壳的事：Tauri 版在 `src-tauri/src/weather.rs`，自绘版自己推）。
+/// （emit 是外壳的事：壳侧实现仍在 `src-tauri/src/weather.rs`，旧 Tauri 版已删除；自绘版自己推）。
 pub fn refresh_local(shared: &SharedWeather) -> Result<WeatherSnap, String> {
     let cfg = crate::config::Config::load();
     let mut s = fetch(&cfg)?;
@@ -943,8 +943,8 @@ mod tests {
         assert_eq!(s.air, "良");
     }
 
-    /// 2026-11-14 实测的镜像返回（sha256 396597F8…，完整文件见
-    /// `docs/verify/wx_forecast_fixture.json`）。钉死三日解析，防字段名漂移。
+    /// 2026-11-14 实测的镜像返回（sha256 396597F8…；完整原始响应未入库，
+    /// 此处只保留下方测试内嵌的三日字段）。钉死三日解析，防字段名漂移。
     #[test]
     fn parse_days_三日_fixture() {
         let daily = serde_json::from_str::<serde_json::Value>(

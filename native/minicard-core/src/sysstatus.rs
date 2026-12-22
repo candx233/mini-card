@@ -1,4 +1,4 @@
-//! Dock 系统状态区采样（0.1.7 E 段，`docs/goal-017.md` §4；台架结论见 `docs/bench-e0-report.md`）。
+//! Dock 系统状态区采样（0.1.7 E 段；结论来自当时的本地台架实测，原始记录未入库）。
 //!
 //! 归属与线程：**只有一个所有者——绘制进程 `minicard-bin`**（Dock 在那里画）。
 //! 本模块内起一条专用 MTA worker 线程独占全部 COM（`IMMDeviceEnumerator`、
@@ -6,7 +6,7 @@
 //! 其余线程只能通过 [`SysHandle`] 发命令、读不可变快照。WLAN / IP Helper /
 //! 电量是普通系统调用，同线程顺带跑（E0 实测不依赖 apartment）。
 //!
-//! 节拍（goal E1）：网络/电量 30s 轮询；音量靠滑条回调即时推送（注册失败才
+//! 节拍：网络/电量 30s 轮询；音量靠滑条回调即时推送（注册失败才
 //! 降级 500ms 轻量查询）；端点列表只在面板打开/设备事件/手动刷新时重建；
 //! 设备通知洪水（E0 实测 169 条/6s）按 FriendlyName 过滤并 ≥200ms 去抖。
 //!
@@ -412,7 +412,7 @@ pub struct SysSnapshot {
 
 // ------------------------------------------------------------------ 纯逻辑
 
-/// 电量原始字段 → [`PowerState`]（goal E1 口径，E0 §2.4 实测语义）。
+/// 电量原始字段 → [`PowerState`]（E0 台架实测确定的语义）。
 pub fn interpret_power(ac_line: u8, battery_flag: u8, percent_raw: u8) -> PowerState {
     if battery_flag == 255 || battery_flag & 128 != 0 {
         return PowerState {
@@ -475,7 +475,7 @@ pub fn is_virtual_adapter(desc: &str, friendly: &str) -> bool {
         .any(|k| hay.contains(k))
 }
 
-/// 气泡文案（goal E2 原文口径；音频需要名字，放在 cards 侧拼，这里只给网络/电量）。
+/// 气泡文案（既定文案口径；音频需要名字，放在 cards 侧拼，这里只给网络/电量）。
 pub fn net_bubble_text(net: &NetState) -> String {
     match net {
         NetState::Unknown => "网络状态未知".into(),
@@ -654,7 +654,7 @@ impl Drop for SysHandle {
 
 // ------------------------------------------------------------------ 小工具（照 E0 探针）
 
-/// windows 0.62.2 无此常量；GUID 在 SDK `um\mmdeviceapi.h` 核实（见 bench-e0-report #1）。
+/// windows 0.62.2 无此常量；GUID 在 SDK `um\mmdeviceapi.h` 核实（E0 台架记录第 1 项）。
 const CLSID_MMDEVICEENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
 /// IPolicyConfig（Win7+ 配对）：CLSID 与 IID 必须配对，枚举器 QI 整条路 E_NOINTERFACE（E0 #8/#9/#10）。
 const CLSID_POLICYCONFIGCLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
@@ -723,7 +723,7 @@ fn read_volume(ep: &IAudioEndpointVolume) -> (Option<f32>, Option<bool>) {
     (v, m)
 }
 
-// IPolicyConfig 手写 vtable（无 windows-rs 绑定，E0 §2.2 台架移植）
+// IPolicyConfig 手写 vtable（无 windows-rs 绑定，按 E0 台架验证过的方式移植）
 type GetMixFormatFn = unsafe extern "system" fn(*mut c_void, PCWSTR, *mut *mut c_void) -> HRESULT;
 type SetDefaultFn = unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT;
 
@@ -1011,7 +1011,7 @@ fn sample_nlm_connections() -> Vec<(String, Option<String>)> {
     out
 }
 
-/// 三路合成（E0 §4 口径）：IP Helper 定类型（过滤虚拟）→ NLM 定名 → WLAN 定 SSID。
+/// 三路合成（E0 台架验证的口径）：IP Helper 定类型（过滤虚拟）→ NLM 定名 → WLAN 定 SSID。
 /// 有物理以太网 Up 优先有线；否则 Wi-Fi（WLAN 已连接或 802.11 适配器 Up）；
 /// 都无但至少一路探测成功过 → Offline；全失败 → Unknown。
 fn sample_net() -> NetState {
@@ -1649,7 +1649,7 @@ impl Worker {
         let net = sample_net();
         self.snap_update(snap, |s| {
             if let Some(p) = power {
-                // 采样失败不清空已确认的电池存在状态（goal E2）；真无电池由 None 路径更新，
+                // 采样失败不清空已确认的电池存在状态；真无电池由 None 路径更新，
                 // 因为 sample_power 失败返回 None，这里不动旧值。
                 s.power = smooth_power(s.power, p);
             }
@@ -1718,7 +1718,7 @@ impl Worker {
         }
     }
 
-    /// 切换默认设备：三角色逐个写目标 id，部分失败回滚已设角色（E0 §2.2 语义）。
+    /// 切换默认设备：三角色逐个写目标 id，部分失败回滚已设角色（E0 台架实测语义）。
     fn set_default(&mut self, snap: &Arc<Mutex<SysSnapshot>>, cb_tx: &mpsc::Sender<CbMsg>, target: &str, is_input: bool) {
         let fail = |w: &Worker, snap: &Arc<Mutex<SysSnapshot>>, msg: &str, supported: Option<bool>| {
             w.snap_update(snap, |s| {

@@ -1,6 +1,6 @@
-//! 性能卡视图：把 `web/card.html` 的 CSS 数值逐条搬成 D2D 绘制（rem → 设计 px → k 缩放）。
+//! 性能卡视图：旧 WebView 版（已删除）的 `web/card.html` 的 CSS 数值逐条搬成 D2D 绘制（rem → 设计 px → k 缩放）。
 //!
-//! 映射关系（card.html 原文 → 这里）：
+//! 映射关系（已删除的旧 WebView 版 `card.html` 原文 → 这里）：
 //!   .card-perf { padding: .4375rem 1rem }        → pad_tb / pad_lr
 //!   .perf-rows { flex:1; justify-content:center } → rows_top / rows_h（等分 3 行，行内居中）
 //!   .perf-rows:not(.dim){ padding-bottom:.2rem } → rows_pb（光学补偿，旧值一律重标）
@@ -27,7 +27,7 @@ pub struct Row {
     pub pct: Option<f32>,
 }
 
-/// 卡片几何：全部由「窗口尺寸 + 该卡 BASE」推出来，与 card.html 的 applyScale 同源。
+/// 卡片几何：全部由「窗口尺寸 + 该卡 BASE」推出来，与已删除的旧 WebView 版 `card.html` 的 applyScale 同源。
 pub struct Tokens {
     pub w: f32,
     pub h: f32,
@@ -188,7 +188,7 @@ fn tree(t: &Tokens, rows: &[Row]) -> Node {
         let mut col = Node::new(Dir::Column)
             .style(|s| s.grow(1.0).basis(0.0).justify(Justify::Center).gap(t.gap))
             .child(line);
-        // GPU 不可用 / 未检测到：浏览器只输出一行文字，不带空进度条。
+        // GPU 不可用 / 未检测到：旧 WebView 版（已删除）的浏览器只输出一行文字，不带空进度条。
         if r.pct.is_some() {
             col = col.child(bar);
         }
@@ -288,7 +288,7 @@ mod tests {
         }
     }
 
-    /// GPU「未检测到」：浏览器只输出一行文字（card.html 的 `pct === null` 分支），
+    /// GPU「未检测到」：旧 WebView 版（已删除）的浏览器只输出一行文字（`card.html` 的 `pct === null` 分支），
     /// 不带空进度条。三行里只有 CPU / RAM 两根条；关掉 GPU 选项时两行两根条。
     #[test]
     fn gpu_missing_has_no_empty_bar() {

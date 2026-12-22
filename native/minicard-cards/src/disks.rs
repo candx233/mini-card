@@ -1,6 +1,6 @@
-//! 磁盘卡：`web/card.html` 的 `.card-disk` / `.disk-*` 搬到 D2D。
+//! 磁盘卡：旧 WebView 版（已删除）的 `web/card.html` 的 `.card-disk` / `.disk-*` 搬到 D2D（下文浏览器/CSS 对照均指这个已删除的旧版）。
 //!
-//! 缩放口径（与 `card.html::applyScale` 同源）：`FIXED_SCALE = 180` —— 磁盘卡高度随之变
+//! 缩放口径（沿用已删除的旧 WebView 版 `card.html::applyScale`）：`FIXED_SCALE = 180` —— 磁盘卡高度随之变
 //! （1 盘 60 / 2–3 盘 120 / 4–5 盘 180），但**字号钉在 180 档**（k = 180/192 = 0.9375，
 //! 根字号 15px）。高度差全部由行距档吸收，否则 60 高时整卡会缩成四成。
 //!
@@ -22,7 +22,7 @@ pub struct Disk {
     pub total: u64,
 }
 
-/// 行距档：与 `renderDisks` 的 `tier` 判定同源。
+/// 行距档：与已删除的旧 WebView 版 `card.html::renderDisks` 的 `tier` 判定同源（现行以本文件的 `Tier` 为准）。
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tier {
     Base,
@@ -316,7 +316,7 @@ pub fn tree_hook(t: &Tokens, disks: &[Disk]) -> Node {
     tree(t, disks, true, false)
 }
 
-/// 把排好版的树按行打出来（调几何时用：直接对照浏览器的 getBoundingClientRect）。
+/// 把排好版的树按行打出来（调几何时用：过去用于直接对照已删除的旧 WebView 版浏览器的 getBoundingClientRect）。
 pub fn dump_layout(p: &Placed, depth: usize) {
     let pad = " ".repeat(depth * 2);
     let role = if p.text().is_some() {
@@ -474,12 +474,12 @@ fn snap_text_y(te: &TextEngine, spec: &TextSpec, y: f32) -> f32 {
 mod tests {
     use super::*;
 
-    /// 量测引擎：旧期望值（数字串 111.234 / 28.226、基线相位）都是以 MiSans TTF 作
-    /// 浏览器参考量出来的；MiSans 已在 0.1.6 从仓库整体删除，系统雅黑量不出同值
-    /// （数字串 110.694、500 落回 Regular、ascent 小数相位也不同），故相关用例按
-    /// `text.rs` 的既有风格跳过，不 panic。
-    fn engine() -> Option<TextEngine> {
-        None
+    /// 量测引擎：旧期望值（数字串 111.234 / 28.226、基线相位）均以已移除的 MiSans TTF
+    /// 作参考；系统雅黑量不出同值（数字串 110.694、500 落回 Regular、ascent 相位也不同），
+    /// 故两条数值基线用例显式标 `#[ignore]`，等待按系统字体重标定。若强制 `--ignored`，
+    /// 这里直接失败，不再以“跳过”伪装成通过。
+    fn engine() -> TextEngine {
+        panic!("MiSans 参考字体已移除；旧数值基线等待按系统字体重标定")
     }
 
     fn run(te: &TextEngine, s: &str, size: f32, weight: u16) -> f32 {
@@ -500,11 +500,9 @@ mod tests {
     /// CSS 400 由 `TextEngine::css_weight` 落到 Regular（内部 OS/2 330）；若又落回
     /// Medium（380）会宽到 112.78（+1.55px），整行数字越往右漂得越多、字形边缘全错位。
     #[test]
+    #[ignore = "MiSans 参考字体已移除；等待按系统字体重定标后启用"]
     fn 磁盘数字串宽度与浏览器一致() {
-        let Some(te) = engine() else {
-            eprintln!("跳过：MiSans 参考字体已从仓库移除，浏览器期望值无法用系统雅黑复现");
-            return;
-        };
+        let te = engine();
         let w = run(&te, "279 GB / 466 GB", 14.0625, 400);
         assert!(
             (w - 111.234).abs() < 0.15,
@@ -546,11 +544,9 @@ mod tests {
 
     /// 基线落位：只有小数部分 ≥0.5 的那些行会被挪 1px（实测五行的 y 分数与最佳位移吻合）。
     #[test]
+    #[ignore = "MiSans 参考字体已移除；等待按系统字体重定标后启用"]
     fn 基线落位只挪半像素以上的相位() {
-        let Some(te) = engine() else {
-            eprintln!("跳过：MiSans 参考字体已从仓库移除（期望相位按 MiSans ascent 标定）");
-            return;
-        };
+        let te = engine();
         let spec = TextSpec {
             s: "279 GB / 466 GB".into(),
             size: 14.0625,
@@ -573,4 +569,3 @@ mod tests {
         }
     }
 }
-

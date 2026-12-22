@@ -1,6 +1,6 @@
-//! 农历换算：`card.html` 里那张 1900–2099 压缩年表的 Rust 版。
+//! 农历换算：旧 WebView 版（已删除）的 `card.html` 里那张 1900–2099 压缩年表的 Rust 版。
 //!
-//! 每一位的位义（与 `lunarFromOffset` 同源）：
+//! 每一位的位义（与旧 WebView 版（已删除）的 `lunarFromOffset` 同源）：
 //! - 低 4 位：闰月月份，0 表示无闰月；
 //! - 0x10000：闰月是大月（30 天）还是小月（29 天）；
 //! - 0x8000 >> (m-1)（即第 m 位）：第 m 个月是 30 天；
@@ -166,7 +166,7 @@ mod tests {
     use super::*;
 
     /// 向量来自 ICU（`Intl.DateTimeFormat('zh-CN-u-ca-chinese')`）的实测输出，
-    /// 与 `card.html::lunarOf` 走的是同一条路。
+    /// 与旧 WebView 版（已删除）的 `card.html::lunarOf` 走的是同一条路。
     #[test]
     fn 与_icu_一致() {
         let cases = [

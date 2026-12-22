@@ -1,11 +1,13 @@
-//! 自绘卡进程（0.1.2 只接性能卡；其余 8 张按 `docs/TODO-012-renderer.md` C–E 段逐张接）。
+//! Mini Card 原生绘制进程：常驻桌面卡片、Dock 与系统状态弹层。
 //!
-//! 与 M0 spike 的区别：不再自带采样与绘制实现 —— 数据来自 `minicard_core`（和 Tauri 主界面
-//! 共用同一份 config/采样），绘制来自 `minicard_draw` / `minicard_cards`，窗口与合成来自
-//! `minicard_shell`。这个 crate 只负责「参数 → 窗口 → 帧循环 → 收尾」。
+//! 不自带采样与绘制实现：数据来自 `minicard_core`（与 Win32 壳共用同一份配置/采样），
+//! 绘制来自 `minicard_draw` / `minicard_cards`，窗口与 WUC 合成来自 `minicard_shell`。
+//! 默认 release 只编译产品 `--live` 入口；probe/离屏取证仅在 debug/test 或有界面的
+//! `dev-hooks` release 台架构建中存在。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 mod anim;
 mod autohide;
 mod dock_overlay;
@@ -17,37 +19,105 @@ mod icon;
 mod menu;
 mod winevent;
 mod live;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 mod probe;
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use std::path::PathBuf;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use std::time::Instant;
 
-use windows::core::{w, Result};
+use windows::core::Result;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+use windows::core::w;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use windows::Win32::Graphics::Gdi::{HBRUSH, ValidateRect};
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use windows::Win32::Media::timeBeginPeriod;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use anim::Tween;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use minicard_cards::perf::{self, Row, Tokens};
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use minicard_core::data::{spawn_sampler, SharedSnap};
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use minicard_draw::color::Palette;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use minicard_draw::glass::{self, Wall};
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use minicard_draw::text::TextEngine;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use minicard_shell::desktop;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use minicard_shell::mem;
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use minicard_shell::{gfx, mlog};
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 const TIMER_TICK: usize = 1;
 
+/// 默认 release 的产品入口参数：只保留常驻绘制进程实际使用/兼容的开关。
+#[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+struct LiveArgs {
+    blur: f32,
+    exit_after: Option<u64>,
+    live: bool,
+    live_topmost: bool,
+}
+
+#[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+impl LiveArgs {
+    fn parse() -> Self {
+        let mut a = Self {
+            blur: 30.0,
+            exit_after: None,
+            live: false,
+            live_topmost: false,
+        };
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let mut i = 0;
+        while i < argv.len() {
+            let next = |i: &mut usize| -> String {
+                *i += 1;
+                argv.get(*i).cloned().unwrap_or_default()
+            };
+            match argv[i].as_str() {
+                "--blur" => a.blur = next(&mut i).parse().unwrap_or(a.blur),
+                "--exit-after" => a.exit_after = next(&mut i).parse().ok(),
+                "--live" => a.live = true,
+                "--live-topmost" => a.live_topmost = true,
+                // 历史参数兼容：字体固定为系统微软雅黑；已移除的描边实验静默忽略其值。
+                "--font" | "--embolden-off" | "--embolden-a" => {
+                    let _ = next(&mut i);
+                }
+                other => minicard_shell::mlog!("未知参数 {other}"),
+            }
+            i += 1;
+        }
+        a
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 struct Args {
     x: i32,
     y: i32,
@@ -106,6 +176,7 @@ struct Args {
     text_dy: f32,
 }
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 impl Args {
     fn parse() -> Self {
         let mut a = Self {
@@ -262,6 +333,7 @@ impl Args {
     }
 }
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 struct App {
     gfx: gfx::Gfx,
     te: TextEngine,
@@ -289,6 +361,7 @@ struct App {
     pomo_remain: u64,
 }
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 impl App {
     fn rows(&self) -> Vec<Row> {
         if self.animate {
@@ -572,13 +645,14 @@ impl App {
     }
 }
 
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 fn main() -> Result<()> {
     // Dock 点图标走 ShellExecuteW 起子进程，子进程**原样继承**本进程的环境变量
     // （ShellExecuteW 没有「带自定义 env」的入口）。从终端 / IDE 里启动 mini-card 时，
     // 壳里可能带着 `ELECTRON_RUN_AS_NODE=1`（VS Code、DSH 这类宿主用它把 Electron 当 node 跑），
     // 于是 Dock 点开的 Hermes / DeepSeek Harness 全退化成 node 模式：秒退、无窗口、日志零行，
     // 用户看到的就是「点了没反应」。启动器不该把宿主内部开关传给被启动的应用。
-    // 取证脚本：docs/verify/verify_hermes_start.ps1
+    // 取证来自当时未入库的本地检查脚本。
     std::env::remove_var("ELECTRON_RUN_AS_NODE");
 
     let t0 = Instant::now();
@@ -611,7 +685,7 @@ fn main() -> Result<()> {
     // 验收钩子：跑一次 Dock 点击的**同一个**动作（`appwin::click`），不建窗口、不画卡。
     // 用来复现「点开的应用秒退」这类**环境变量继承**问题：探针进程的环境 =
     // 被点开应用继承到的环境，所以这里是唯一能在不点鼠标的情况下复刻现场的地方。
-    // 取证脚本：docs/verify/verify_hermes_start.ps1
+    // 取证来自当时未入库的本地检查脚本。
     if args.probe.as_deref() == Some("click-app") {
         let app = args.app.clone().unwrap_or_default();
         let r = appwin::click(&app, "");
@@ -990,6 +1064,37 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// 默认 release 的唯一产品入口：只接受常驻绘制进程参数，probe/取证代码不参与编译。
+#[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+fn main() -> Result<()> {
+    // Dock 启动的应用继承本进程环境；壳也可能带着宿主的 ELECTRON_RUN_AS_NODE。
+    std::env::remove_var("ELECTRON_RUN_AS_NODE");
+    minicard_shell::log::init(&std::env::temp_dir().join("minicard-native.log"));
+    let args = LiveArgs::parse();
+    if !args.live {
+        minicard_shell::mlog!("minicard-bin 需要 --live 启动（此发布构建不包含 dev-hooks）");
+        std::process::exit(2);
+    }
+    let _ = unsafe {
+        windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        )
+    };
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+    }
+    return live::start(
+        std::path::Path::new(""),
+        args.blur,
+        args.live_topmost,
+        args.exit_after,
+    );
+}
+
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let app_ptr = || GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
     match msg {
