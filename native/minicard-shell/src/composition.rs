@@ -1018,6 +1018,11 @@ impl WucRoot {
         self.mode.get()
     }
 
+    /// 当前背板高斯 σ（DIP）。只读诊断/回归用：与 `set_sigma_dip` 写回的 `sigma_px` 同源。
+    pub fn sigma_dip(&self) -> f32 {
+        (*self.sigma_px.borrow() / self.scale()).max(0.0)
+    }
+
     /// 玻璃深浅切换（外观页选了浅/深玻璃时）：当前 σ 不变，换一支新模式的
     /// effect brush。工厂按 (σ,模式) 缓存，切换成本与改 σ 同级（≈0.02ms）。
     pub fn set_mode(&self, mode: BackdropMode) -> Result<()> {

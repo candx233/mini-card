@@ -9,7 +9,7 @@ use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable, Rect};
 use windows::core::Result;
 
-use crate::desk::{
+use crate::widgets::{
     fill, mix, segmented, stroke, switch, text, text_aligned, text_aligned_ellipsis, SegItem,
     SLIDER_TRACK_H, SWITCH_H, SWITCH_W,
 };

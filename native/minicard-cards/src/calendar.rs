@@ -5,11 +5,12 @@
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
+use minicard_draw::card_chrome::paint_card_chrome;
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, TextSpec};
-use minicard_draw::paint::{fill_round, set_color, stroke_path, stroke_round};
+use minicard_draw::paint::{fill_round, set_color, stroke_path};
 use minicard_draw::path::Path;
 use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
@@ -329,7 +330,6 @@ pub struct Tokens {
     pub holiday_dy: f32,
     pub nav_btn: f32,
     pub nav_gap: f32,
-    pub nav_r: f32,
     pub chev: f32,
     pub page_gap: f32,
     pub wd_fs: f32,
@@ -371,7 +371,6 @@ impl Tokens {
             holiday_dy: 0.0,
             nav_btn: 1.25 * r,
             nav_gap: 0.125 * r,
-            nav_r: 0.375 * r,
             chev: 0.75 * r,
             page_gap: 0.25 * r,
             wd_fs: 0.75 * r,
@@ -425,43 +424,7 @@ pub fn paint_body(
 
     unsafe {
         g.push_clip()?;
-        if let Some((bmp, rect)) = glass {
-            g.d2d.DrawBitmap(
-                bmp,
-                Some(&rect),
-                1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
-        }
-        let full = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: t.w,
-            bottom: t.h,
-        };
-        set_color(g, pal.veil)?;
-        fill_round(g, full, t.radius)?;
-        set_color(
-            g,
-            if g.hover.is_some() {
-                pal.fg30
-            } else {
-                pal.border
-            },
-        )?;
-        stroke_round(
-            g,
-            D2D_RECT_F {
-                left: 0.5,
-                top: 0.5,
-                right: t.w - 0.5,
-                bottom: t.h - 0.5,
-            },
-            (t.radius - 0.5).max(0.0),
-            1.0,
-        )?;
+        paint_card_chrome(g, glass, pal, (t.w, t.h), t.radius, g.hover.is_some())?;
         // 翻月：页（星期行 + 网格）从 dir·64px 滑到位、0.35 → 1 淡入（320ms）；
         // 头部：标题/节日走「上下滚动」（旧字滚出、新字滚入，200ms）；
         // 两者共用同一 t0（点击时同时起跑），但各自动各自的层，互不叠加变换。

@@ -1,8 +1,9 @@
 //! 桌面窗口/进程的一点点 Win32 胶水（Dock 的「运行中」与点击行为用）。
 //!
-//! 「运行中」的口径与 `src-tauri/src/dock.rs` 的 `running_set / same_app` **保持一致**：
-//! 只看**可见顶层窗口**（比枚举进程准：有 UI 才算「在跑」），exe 路径小写比较，
-//! 同一安装树也算同一应用（Steam 这类 launcher：条目是 Steam.exe，
+//! 「运行中」的纯规则（路径/URL 规范化、`.lnk` 解析缓存、`same_app` 别名/安装树、`match_key`、
+//! `item_running`）统一由 `minicard_core::dock_backend` 提供，与外壳共用同一实现；这里只保留
+//! 窗口枚举/激活/启动等 Win32 胶水。口径：只看**可见顶层窗口**（比枚举进程准：有 UI 才算「在跑」），
+//! exe 路径小写比较，同一安装树也算同一应用（Steam 这类 launcher：条目是 Steam.exe，
 //! 真正开窗的是 bin\cef\…\steamwebhelper.exe）。
 //!
 //! ⚠️ **点击**不走可见口径：QQ 关到托盘后所有顶层窗都是 `IsWindowVisible=false`，
@@ -45,91 +46,8 @@ fn base(p: &str) -> &str {
     p.rsplit('\\').next().unwrap_or(p)
 }
 
-/// 同一应用判定（与外壳 `same_app` 同规则）
-pub fn same_app(item_key: &str, exe: &str) -> bool {
-    if item_key == exe {
-        return true;
-    }
-    let sys_like = |p: &str| p.starts_with("c:\\windows\\system32\\") || p.contains("\\windowsapps\\");
-    if sys_like(item_key) && base(item_key) == base(exe) {
-        return true;
-    }
-    if !sys_like(item_key) {
-        if let Some((dir, _)) = item_key.rsplit_once('\\') {
-            if dir.len() > 6
-                && exe.len() > dir.len() + 1
-                && exe.starts_with(dir)
-                && exe.as_bytes().get(dir.len()) == Some(&b'\\')
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-
-/// `.lnk` → 目标路径（IShellLinkW；拿不到 = None）。带进程内缓存。
-/// Dock 里 14/16 个条目是桌面快捷方式，不解析就等于「明明开着却永远不亮运行点」。
-pub fn lnk_target(path: &str) -> Option<String> {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use windows::core::{Interface, HSTRING};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-        IPersistFile, STGM_READ,
-    };
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
-
-    static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
-    let key = path.to_lowercase();
-    {
-        let mut c = CACHE.lock().unwrap();
-        let map = c.get_or_insert_with(HashMap::new);
-        if let Some(v) = map.get(&key) {
-            return v.clone();
-        }
-    }
-    if !key.ends_with(".lnk") {
-        return None;
-    }
-    let out = (|| -> Option<String> {
-        unsafe {
-            // 已有别的套间模型就继续用（RPC_E_CHANGED_MODE 不影响读 lnk）
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let link: IShellLinkW =
-                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-            let pf: IPersistFile = link.cast().ok()?;
-            pf.Load(&HSTRING::from(path), STGM_READ).ok()?;
-            let mut buf = [0u16; 1024];
-            link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).ok()?;
-            let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
-            if n == 0 {
-                return None;
-            }
-            Some(String::from_utf16_lossy(&buf[..n]))
-        }
-    })();
-    CACHE.lock().unwrap().get_or_insert_with(Default::default).insert(key, out.clone());
-    out
-}
-
-/// 运行态比对用的键：`.lnk` 先解析到目标 exe，再统一成反斜杠 + 小写（与外壳 `match_key` 同口径）
-pub fn match_key(path: &str) -> String {
-    let p = path.trim();
-    if p.is_empty() {
-        return String::new();
-    }
-    if p.starts_with("http") || p.contains("://") {
-        return p.to_lowercase();
-    }
-    let target = lnk_target(p).unwrap_or_else(|| p.to_string());
-    target.replace('/', "\\").trim_end_matches('\\').to_lowercase()
-}
-
-pub fn item_running(item_key: &str, running: &HashSet<String>) -> bool {
-    !item_key.is_empty() && running.iter().any(|exe| exe == item_key || same_app(item_key, exe))
-}
+// Dock 后端纯规则统一来自共享内核（与 `src-tauri/src/dock.rs` 同一实现）。
+pub use minicard_core::dock_backend::{item_running, lnk_target, match_key, same_app};
 
 fn exe_of(pid: u32) -> Option<String> {
     unsafe {
@@ -179,12 +97,6 @@ pub fn visible_windows() -> Vec<(isize, String)> {
 /// 「运行中」集合（Dock 的运行点用；2 秒一轮足够）
 pub fn running_set() -> HashSet<String> {
     visible_windows().into_iter().map(|(_, e)| e).collect()
-}
-
-/// 条目当前是否在跑（单条便利版；批量请用 `running_set` + `item_running`）
-#[allow(dead_code)]
-pub fn is_running(item_path: &str) -> bool {
-    item_running(&match_key(item_path), &running_set())
 }
 
 /// 一个顶层窗口的快照（**含隐藏窗**）。QQ 关到托盘时主窗 `IsWindowVisible=false`，

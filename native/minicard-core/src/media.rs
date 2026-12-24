@@ -6,7 +6,7 @@
 //!     位置按本地时钟累计（暂停冻结、恢复续走），时长从网易云客户端自己的队列文件里按歌名+歌手取。
 //!   - 封面 = Rust 侧缓存 dataURL（key = app|title|artist，换曲才重读缩略图；与 Spike 结论一致）；
 //!   - 命令：music_state（卡片首帧拉取 / 预览轮询）、music_action（上一首 / 播放暂停 / 下一首）。
-//! API 写法照 examples/smtc_probe.rs（windows 0.62 实机验证过）：
+//! API 写法来自已移除的历史 SMTC 调研探针（windows 0.62 实机验证过）：
 //!   异步用 .join()（不是 .get()）；GetCurrentSession()/Thumbnail() 缺失返回 Err。
 //! 注意：命令是 async + spawn_blocking —— 同步命令跑主线程，COM 等锁会把整个 App 冻住。
 
@@ -801,4 +801,3 @@ mod cover_watch_tests {
         assert!(st.watch_until.is_none());
     }
 }
-

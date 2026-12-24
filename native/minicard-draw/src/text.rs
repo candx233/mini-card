@@ -7,20 +7,19 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
 
-use windows::core::{Interface, Result, HSTRING, PCWSTR};
+use windows::core::{Interface, Result, HSTRING};
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, DWRITE_FONT_WEIGHT, IDWriteTextLayout1, IDWriteFactory, IDWriteFactory3, IDWriteFactory5, IDWriteFontCollection,
-    IDWriteFontCollection1, IDWriteFontFamily, IDWriteFontSetBuilder, IDWriteFontSetBuilder1, IDWriteFontSetBuilder2,
-    IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_METRICS,
-    DWRITE_TEXT_RANGE,
+    DWriteCreateFactory, DWRITE_FONT_WEIGHT, IDWriteTextLayout1, IDWriteFactory,
+    IDWriteFontCollection, IDWriteFontFamily, IDWriteTextFormat, IDWriteTextLayout,
+    IDWriteTypography, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_METRICS, DWRITE_TEXT_RANGE,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_WRAP,
-    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 
 /// 排版模式：对应 CSS 的 `white-space` / `text-overflow` 组合。
@@ -133,8 +132,8 @@ impl TextEngine {
     }
 
     /// 用**系统字体集**加载 family（2026-11-19 全栈换微软默认字体，切换过程只留在
-    /// 未入库的本地记录里）。与 [`Self::new_weights`] 的私有字集
-    /// （AddFontFile 自建、无系统回退）不同，系统字体集自带 DWrite 的字体回退链：
+    /// 未入库的本地记录里）。与单测专用的私有字集加载夹具不同，
+    /// 系统字体集自带 DWrite 的字体回退链：
     /// 字形缺失时由系统 fallback 映射，不再出豆腐块（历史文档多次建议、换系统字体后天然获得）。
     ///
     /// 字重：系统雅黑字面为标准 OS/2 值（Light 200 / Regular 400 / Bold 700），
@@ -194,12 +193,14 @@ impl TextEngine {
         }
     }
 
-    /// 注册**多个字重**的字体文件（Regular / Medium / Semibold …）到同一个私有字集。
-    ///
-    /// 时钟的 4.5rem 时间用 600（Semibold）、歌名/日历标题也是 600；只装 Regular 时
-    /// DWrite 会「合成加粗」（smear），字形与浏览器差一截，所以按字重装真字面。
-    /// 2026-11-19 起产品不再走这条（改用 [`Self::from_system`]）；保留供历史稿与单测夹具。
-    pub fn new_weights(files: &[&Path], family: &str) -> Result<Self> {
+    /// 注册**多个字重**的字体文件到私有字集：仅供 `#[cfg(test)]` 的参考字体夹具使用，
+    /// release 不编译任何 AddFontFile 私有字体加载路径；产品统一走 [`Self::from_system`]。
+    #[cfg(test)]
+    pub fn new_weights(files: &[&std::path::Path], family: &str) -> Result<Self> {
+        use windows::Win32::Graphics::DirectWrite::{
+            IDWriteFactory3, IDWriteFactory5, IDWriteFontCollection1, IDWriteFontSetBuilder,
+            IDWriteFontSetBuilder1, IDWriteFontSetBuilder2,
+        };
         unsafe {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let f5: IDWriteFactory5 = factory.cast()?;
@@ -215,71 +216,6 @@ impl TextEngine {
             let collection: IDWriteFontCollection = coll1.cast()?;
             Self::from_collection(factory, collection, family)
         }
-    }
-
-    pub fn new(font_path: &Path, family: &str) -> Result<Self> {
-        unsafe {
-            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let f5: IDWriteFactory5 = factory.cast()?;
-            let b1: IDWriteFontSetBuilder1 = f5.CreateFontSetBuilder()?;
-            let b2: IDWriteFontSetBuilder2 = b1.cast()?;
-            b2.AddFontFile(&HSTRING::from(font_path.to_string_lossy().as_ref()))?;
-            let b0: IDWriteFontSetBuilder = b2.cast()?;
-            let set = b0.CreateFontSet()?;
-            let f3: IDWriteFactory3 = factory.cast()?;
-            let coll1: IDWriteFontCollection1 = f3.CreateFontCollectionFromFontSet(&set)?;
-            let collection: IDWriteFontCollection = coll1.cast()?;
-
-            let fam = HSTRING::from(family);
-            let mut idx = 0u32;
-            let mut exists = windows::core::BOOL(0);
-            let _ = collection.FindFamilyName(&fam, &mut idx, &mut exists);
-            if !exists.as_bool() {
-                return Err(windows::core::Error::new(
-                    windows::Win32::Foundation::E_FAIL,
-                    format!("字体集里没有 family «{family}»"),
-                ));
-            }
-            let family_obj = collection.GetFontFamily(idx)?;
-            let font = family_obj.GetFirstMatchingFont(
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-            )?;
-            let mut m = DWRITE_FONT_METRICS::default();
-            font.GetMetrics(&mut m);
-            let typo = factory.CreateTypography().ok();
-            if let Some(tp) = &typo {
-                let _ = tp.AddFontFeature(DWRITE_FONT_FEATURE {
-                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                    parameter: 1,
-                });
-            }
-            let upem = m.designUnitsPerEm.max(1);
-            let faces = collect_faces(&family_obj);
-            Ok(Self {
-                factory,
-                collection,
-                family: fam,
-                faces,
-                typo,
-                fmt_cache: RefCell::new(HashMap::new()),
-                lay_cache: RefCell::new(HashMap::new()),
-                ascent: m.ascent as f32 / upem as f32,
-                descent: m.descent as f32 / upem as f32,
-                upem,
-            })
-        }
-    }
-
-    /// 建一个「行盒高度 / baseline 已钉死」的文本格式（CSS 复刻的关键）。
-    pub fn format(
-        &self,
-        size: f32,
-        line_box: f32,
-        align: DWRITE_TEXT_ALIGNMENT,
-    ) -> Result<IDWriteTextFormat> {
-        self.format_w(size, line_box, align, 400)
     }
 
     /// 按 CSS Fonts 4 的口径把「想要的字重」映射到**实际可用的字面**，返回的是
@@ -322,22 +258,6 @@ impl TextEngine {
             fmt.SetTextAlignment(align)?;
             Ok(fmt)
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn leading(&self, size: f32, line_box: f32) -> Result<IDWriteTextFormat> {
-        self.format(size, line_box, DWRITE_TEXT_ALIGNMENT_LEADING)
-    }
-
-    #[allow(dead_code)]
-    pub fn layout(
-        &self,
-        fmt: &IDWriteTextFormat,
-        text: &str,
-        width: f32,
-        height: f32,
-    ) -> Result<IDWriteTextLayout> {
-        self.layout_num(fmt, text, width, height, false)
     }
 
     /// tabular = 数字等宽（对应 CSS 的 font-variant-numeric: tabular-nums）
@@ -547,9 +467,6 @@ impl TextEngine {
         Ok(l)
     }
 
-    pub fn family_pcwstr(&self) -> PCWSTR {
-        PCWSTR(self.family.as_ptr())
-    }
 }
 
 impl TextEngine {
@@ -1023,6 +940,45 @@ pub fn draw_text(
         );
     }
     Ok(())
+}
+
+/// 单行文案绘制（带显式 [`Mode`]）：统一经由 [`TextSpec::single_line`] 构造，
+/// 供状态面板的不同裁剪/省略模式复用，避免每块面板各写一份 `text_mode`。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_single_line(
+    g: &minicard_shell::gfx::Gfx,
+    te: &TextEngine,
+    s: &str,
+    size: f32,
+    lh: f32,
+    weight: u16,
+    x: f32,
+    y: f32,
+    w: f32,
+    align: u8,
+    color: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    mode: Mode,
+) -> Result<()> {
+    let spec = crate::layout::TextSpec::single_line(s, size, lh, weight, align);
+    draw_text(g, &spec, x, y, w, lh, mode, color, te)
+}
+
+/// 单行不换行、直接按盒宽裁剪的常用入口（`Mode::Clip`）。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_single_line_clipped(
+    g: &minicard_shell::gfx::Gfx,
+    te: &TextEngine,
+    s: &str,
+    size: f32,
+    lh: f32,
+    weight: u16,
+    x: f32,
+    y: f32,
+    w: f32,
+    align: u8,
+    color: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+) -> Result<()> {
+    draw_single_line(g, te, s, size, lh, weight, x, y, w, align, color, Mode::Clip)
 }
 
 // ─────────────────────────── 文字栅格化参数（出图默认值） ───────────────────────────

@@ -33,6 +33,21 @@ pub fn set_color(g: &Gfx, c: D2D1_COLOR_F) -> Result<()> {
     Ok(())
 }
 
+/// 由左上角与宽高构造 `D2D_RECT_F`（状态面板/命中框共用）。
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+/// 点是否落在矩形内（四边都算命中）；面板命中测试与绘制几何同源。
+pub fn contains(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
 pub fn fill_round(g: &Gfx, rect: D2D_RECT_F, radius: f32) -> Result<()> {
     unsafe {
         g.d2d
@@ -387,4 +402,34 @@ fn shadow_key(spec: &crate::shadow::Spec, color: D2D1_COLOR_F) -> u64 {
         mix(v);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_uses_top_left_and_size() {
+        let r = rect(10.0, 20.0, 30.0, 40.0);
+        assert_eq!(
+            r,
+            D2D_RECT_F {
+                left: 10.0,
+                top: 20.0,
+                right: 40.0,
+                bottom: 60.0
+            }
+        );
+    }
+
+    #[test]
+    fn contains_includes_all_four_edges_and_rejects_outside() {
+        let r = rect(10.0, 20.0, 30.0, 40.0);
+        for p in [(10.0, 20.0), (40.0, 20.0), (10.0, 60.0), (40.0, 60.0), (25.0, 40.0)] {
+            assert!(contains(&r, p.0, p.1), "{p:?}");
+        }
+        for p in [(9.99, 40.0), (40.01, 40.0), (25.0, 19.99), (25.0, 60.01)] {
+            assert!(!contains(&r, p.0, p.1), "{p:?}");
+        }
+    }
 }

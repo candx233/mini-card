@@ -4,7 +4,6 @@
 //! → 16 → 两张等宽控制卡(348..836)。所有面板/行盒/控件矩形只在这里算一次，绘制、命中、
 //! 滚动上限/渐隐和壳层拖动共用。
 
-use minicard_draw::color::Palette;
 use minicard_draw::image::Image;
 use minicard_draw::layout::TextSpec;
 use minicard_draw::text::{draw_text, Mode, TextEngine};
@@ -14,10 +13,6 @@ use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
-use crate::desk::{
-    d, fill, mix, slider_thumb_top, stroke, switch, text, text_aligned, text_aligned_ellipsis,
-    SLIDER_TRACK_H, SWITCH_H, SWITCH_W, THUMB_MAX_R,
-};
 use crate::icons::{self, Icon};
 use crate::imgcache;
 use crate::layout::{Layout, PageHeader};
@@ -25,6 +20,10 @@ use crate::rows::{self, Separator};
 use crate::scroll::ScrollSpec;
 use crate::state::MainState;
 use crate::theme::{self, TextRole};
+use crate::widgets::{
+    card_palette, d, fill, mix, slider_thumb, slider_thumb_top, slider_track, stroke, switch, text,
+    text_aligned, text_aligned_ellipsis, SLIDER_TRACK_H, SWITCH_H, SWITCH_W, THUMB_MAX_R,
+};
 
 pub const ID_DOCK_ADD: u32 = 300;
 pub const ID_ENABLE: u32 = 301;
@@ -586,10 +585,7 @@ pub fn paint_content(
     g.pop_clip_round();
     stroke(g, stage.x, stage.y, stage.w, stage.h, theme::R_PANEL, theme::LINE, 1.0)?;
 
-    let pal = Palette::new(st.glass_thickness as f32, false)
-        .with_dark_text(!st.text_light)
-        .with_accent([accent_rgb.0, accent_rgb.1, accent_rgb.2])
-        .with_glass_dark(st.theme_dark);
+    let pal = card_palette(st.glass_thickness as f32, st.theme_dark, !st.text_light, accent_rgb);
     let bitmaps: Vec<Option<ID2D1Bitmap1>> = data
         .dock_icons
         .iter()
@@ -708,10 +704,7 @@ pub fn paint_content(
 
     let track = rr.size_slider.track;
     let size_frac = ((st.dock_size.saturating_sub(32)) as f32 / 24.0).clamp(0.0, 1.0);
-    fill(g, track.x, track.y, track.w, track.h, 2.0, theme::TRACK)?;
-    if size_frac > 0.0 {
-        fill(g, track.x, track.y, (track.w * size_frac).max(4.0), track.h, 2.0, accent_rgb)?;
-    }
+    slider_track(g, track, size_frac, accent_rgb)?;
     let size_hot = st.hover == Some(ID_SIZE) || st.pressed == Some(ID_SIZE);
     for (i, v) in [32u32, 40, 48, 56].iter().enumerate() {
         let fx = track.x + track.w * i as f32 / 3.0;
@@ -745,25 +738,11 @@ pub fn paint_content(
     text(g, te, "0 为关闭，50 时中心图标约 1.5 倍", TextRole::Hint, rr.mag_hint.x, rr.mag_hint.y, rr.mag_hint.w, theme::MUTED2)?;
     let mt = rr.mag_slider.track;
     let mag_frac = (st.dock_mag as f32 / 100.0).clamp(0.0, 1.0);
-    fill(g, mt.x, mt.y, mt.w, mt.h, 2.0, theme::TRACK)?;
-    if mag_frac > 0.0 {
-        fill(g, mt.x, mt.y, (mt.w * mag_frac).max(4.0), mt.h, 2.0, accent_rgb)?;
-    }
+    let fill_w = slider_track(g, mt, mag_frac, accent_rgb)?;
     let mag_hot = st.hover == Some(ID_MAG) || st.pressed == Some(ID_MAG);
     let dia = if mag_hot { 17.0 } else { 15.0 };
-    let cx = mt.x + mt.w * mag_frac;
-    let ty = slider_thumb_top(mt.y, dia);
-    fill(g, cx - dia * 0.5, ty, dia, dia, dia * 0.5, theme::PANEL)?;
-    stroke(
-        g,
-        cx - dia * 0.5,
-        ty,
-        dia,
-        dia,
-        dia * 0.5,
-        if mag_hot { accent_rgb } else { theme::THUMB_LINE },
-        1.0,
-    )?;
+    let border = if mag_hot { accent_rgb } else { theme::THUMB_LINE };
+    slider_thumb(g, mt, mt.x + fill_w, dia, border)?;
     hits.push(Hit { id: ID_MAG, rect: rr.mag_slider.hit, clip: None, z: 95 });
 
     text(g, te, "尺寸预览", TextRole::SectionTitle, rr.preview_title.x, rr.preview_title.y, rr.preview_title.w, theme::FG)?;

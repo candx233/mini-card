@@ -181,14 +181,6 @@ pub fn draw_cover(g: &Gfx, img: &Image, dst: D2D_RECT_F, radius: f32) -> Result<
     }
 }
 
-/// 文件版：`load_file` + `draw_cover`；文件不存在 / 解码失败 / 绘制失败返回 `false`（不画）。
-pub fn draw_file_cover(g: &Gfx, path: &Path, dst: D2D_RECT_F, radius: f32) -> bool {
-    let Some(img) = load_file(path) else {
-        return false;
-    };
-    draw_cover(g, &img, dst, radius).is_ok()
-}
-
 // 说明：可选的 `bitmap()` 直通没有实现。调用方真要「一张图只建一次位图」时，
 // 直接调 `minicard_draw::image::bitmap` 即可（签名完全一样），这里不再多包一层没有语义的函数。
 

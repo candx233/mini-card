@@ -27,8 +27,6 @@ pub struct ClockView {
     pub year: i32,
     pub month: u32,
     pub day: u32,
-    /// 0=周日
-    pub weekday0: u32,
     pub hour: u8,
     pub minute: u8,
     pub date_text: String,
@@ -45,7 +43,6 @@ impl ClockView {
             year: y,
             month: m,
             day: d,
-            weekday0: wd,
             hour: st.wHour as u8,
             minute: st.wMinute as u8,
             date_text: format!("{}年{}月{}日 {}", y, m, d, names[wd as usize % 7]),
@@ -88,7 +85,6 @@ pub struct CardView {
     pub refresh_ms: u64,
     pub show_gpu: bool,
     pub warn90: bool,
-    pub todo: Vec<Item>,
 }
 
 impl CardView {
@@ -104,11 +100,6 @@ impl CardView {
             refresh_ms: c.refresh_ms,
             show_gpu: c.show_gpu,
             warn90: c.warn90,
-            todo: c
-                .todo
-                .iter()
-                .map(|t| Item::new(t.text.clone(), t.done))
-                .collect(),
         }
     }
 }
@@ -160,7 +151,6 @@ fn template_card(kind: &CardKind) -> DeskCardView {
             refresh_ms: default_refresh_ms(kind),
             show_gpu: true,
             warn90: true,
-            todo: Vec::new(),
         },
     }
 }
@@ -256,7 +246,6 @@ pub struct PreviewData {
     pub clock: ClockView,
     pub perf: [Metric; 3],
     pub mem_pct: f32,
-    pub gpu_name: String,
     pub disks: Vec<Disk>,
     pub net: (f64, f64),
     pub weather: Weather,
@@ -298,7 +287,6 @@ impl Default for PreviewData {
                 },
             ],
             mem_pct: 0.0,
-            gpu_name: String::new(),
             disks: Vec::new(),
             net: (0.0, 0.0),
             weather: Weather {
@@ -381,44 +369,9 @@ impl PreviewData {
             .position(|c| c.view.enabled)
             .unwrap_or(0);
 
-        let mem_pct = if snap.mem_total > 0 {
-            (snap.mem_used as f32 / snap.mem_total as f32 * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        let gpu = snap.gpus.iter().max_by(|a, b| a.usage.total_cmp(&b.usage));
-        let gpu_name = gpu.map(|g| g.name.clone()).unwrap_or_default();
-        let perf = [
-            Metric {
-                label: "CPU".into(),
-                text: format!("{:.0}%", snap.cpu),
-                pct: Some(snap.cpu),
-            },
-            Metric {
-                label: "RAM".into(),
-                text: format!("{:.0}%", mem_pct),
-                pct: Some(mem_pct),
-            },
-            Metric {
-                label: "GPU".into(),
-                text: gpu
-                    .map(|g| format!("{:.0}%", g.usage))
-                    .unwrap_or_else(|| "—".into()),
-                pct: gpu.map(|g| g.usage),
-            },
-        ];
-
-        let disks = snap
-            .disks
-            .iter()
-            .map(|d| Disk {
-                name: d.name.trim_end_matches('\\').to_string(),
-                used: d.used,
-                total: d.total,
-            })
-            .collect();
-
-        let weather = map_weather(weather, now);
+        let (perf, mem_pct) = map_perf(snap);
+        let disks = map_disks(snap);
+        let weather = map_weather(weather);
         let music = map_music(music);
 
         let todo = cfg
@@ -448,7 +401,6 @@ impl PreviewData {
             clock: clock.clone(),
             perf,
             mem_pct,
-            gpu_name,
             disks,
             net: (snap.net.rx, snap.net.tx),
             weather,
@@ -463,27 +415,21 @@ impl PreviewData {
     }
 
     /// 只换动态数据，保留已解析的 icon/cover 引用（1s tick 走这条）。
+    ///
+    /// 直接重算动态字段：不再为了 7 个动态字段构造临时 `Config::default()` 并跑整遍
+    /// `build()`。卡片堆、Dock、图标/封面引用、待办、番茄钟、版本号保持不变；
+    /// 时钟/日历只读一次系统时间。
     pub fn tick(&mut self, snap: &DataSnapshot, weather: Option<&WeatherSnap>, music: Option<&MusicSnap>) {
         let now = Instant::now();
-        let fresh = Self::build(
-            // 这里只需要动态字段；用一个临时空 Config 会丢卡片，改为就地更新。
-            &Config::default(),
-            snap,
-            weather,
-            music,
-            self.cover.clone(),
-            &self.version,
-            now,
-        );
+        let (perf, mem_pct) = map_perf(snap);
         self.clock = ClockView::now();
         self.calendar = self.clock.calendar();
-        self.perf = fresh.perf;
-        self.mem_pct = fresh.mem_pct;
-        self.gpu_name = fresh.gpu_name;
-        self.disks = fresh.disks;
-        self.net = fresh.net;
-        self.weather = fresh.weather;
-        self.music = fresh.music;
+        self.perf = perf;
+        self.mem_pct = mem_pct;
+        self.disks = map_disks(snap);
+        self.net = (snap.net.rx, snap.net.tx);
+        self.weather = map_weather(weather);
+        self.music = map_music(music);
         self.now = now;
     }
 
@@ -523,161 +469,6 @@ impl PreviewData {
         } else {
             self.selected = idx.min(self.desk_cards.len() - 1);
         }
-    }
-
-    /// 仅用于视觉回归台架：九种卡 + 一组可信的示例快照。
-    /// 正式主界面永远走 `build()` 的真实数据，不读这个。
-    pub fn demo() -> Self {
-        use minicard_core::data::{DiskInfo, GpuInfo, NetInfo};
-        let mut cfg = Config::default();
-        for kind in [
-            CardKind::Clock,
-            CardKind::Weather,
-            CardKind::NetRate,
-            CardKind::Pomodoro,
-            CardKind::Music,
-            CardKind::Calendar,
-            CardKind::Todo,
-        ] {
-            if !cfg.cards.iter().any(|c| c.kind == kind) {
-                let n = cfg.cards.len() as f32;
-                cfg.cards.push(CardInstance {
-                    id: format!("demo-{kind:?}"),
-                    kind: kind.clone(),
-                    enabled: true,
-                    size: kind.default_size(),
-                    pos: [80.0 + n * 26.0, 80.0 + n * 26.0],
-                    refresh_ms: 1000,
-                    pinned: false,
-                    show_gpu: true,
-                    warn90: true,
-                    todo: Vec::new(),
-                });
-            }
-        }
-        if let Some(todo) = cfg.cards.iter_mut().find(|c| c.kind == CardKind::Todo) {
-            todo.todo = vec![
-                minicard_core::config::TodoItem {
-                    text: "写周报".into(),
-                    done: false,
-                },
-                minicard_core::config::TodoItem {
-                    text: "整理下载目录".into(),
-                    done: false,
-                },
-                minicard_core::config::TodoItem {
-                    text: "跑步 30 分钟".into(),
-                    done: true,
-                },
-            ];
-        }
-        let snap = DataSnapshot {
-            cpu: 32.0,
-            mem_used: 10_000_000_000,
-            mem_total: 16_000_000_000,
-            disks: vec![
-                DiskInfo {
-                    name: "C:\\".into(),
-                    used: 183 * 1024 * 1024 * 1024,
-                    total: 227 * 1024 * 1024 * 1024,
-                },
-                DiskInfo {
-                    name: "D:\\".into(),
-                    used: 71 * 1024 * 1024 * 1024,
-                    total: 100 * 1024 * 1024 * 1024,
-                },
-                DiskInfo {
-                    name: "E:\\".into(),
-                    used: 230 * 1024 * 1024 * 1024,
-                    total: 500 * 1024 * 1024 * 1024,
-                },
-                DiskInfo {
-                    name: "F:\\".into(),
-                    used: 50 * 1024 * 1024 * 1024,
-                    total: 120 * 1024 * 1024 * 1024,
-                },
-            ],
-            gpus: vec![GpuInfo {
-                name: "Radeon 780M".into(),
-                usage: 18.0,
-            }],
-            net: NetInfo {
-                rx: 1_500_000.0,
-                tx: 240_000.0,
-            },
-            at: 0,
-        };
-        let weather = WeatherSnap {
-            city: "绍兴市".into(),
-            temp: 14.0,
-            code: 1,
-            pm25: 22.0,
-            air: "良".into(),
-            aqi: 42.0,
-            text: "晴".into(),
-            humidity: 62,
-            days: vec![
-                minicard_core::weather::DayOut {
-                    label: "今天".into(),
-                    hi: 24.0,
-                    lo: 3.0,
-                    code: 1,
-                },
-                minicard_core::weather::DayOut {
-                    label: "明天".into(),
-                    hi: 22.0,
-                    lo: 7.0,
-                    code: 2,
-                },
-                minicard_core::weather::DayOut {
-                    label: "后天".into(),
-                    hi: 19.0,
-                    lo: 7.0,
-                    code: 3,
-                },
-            ],
-            at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0),
-            src: "manual".into(),
-            provider: "demo".into(),
-            wx_id: None,
-            lat: 0.0,
-            lon: 0.0,
-        };
-        let music = MusicSnap {
-            present: true,
-            app: "网易云音乐".into(),
-            title: "晚风".into(),
-            artist: "陈婧霏".into(),
-            status: "playing".into(),
-            position_ms: 72_000.0,
-            duration_ms: 210_000.0,
-            cover: String::new(),
-        };
-        let mut p = Self::build(
-            &cfg,
-            &snap,
-            Some(&weather),
-            Some(&music),
-            None,
-            "0.1.6",
-            Instant::now(),
-        );
-        p.dock.items = ["网易云", "微信", "Edge", "文件", "设置"]
-            .iter()
-            .enumerate()
-            .map(|(i, name)| minicard_core::config::DockItem {
-                id: format!("demo-dock-{i}"),
-                name: (*name).into(),
-                path: format!("C:\\Apps\\{name}.exe"),
-                ..Default::default()
-            })
-            .collect();
-        p.dock_icons = vec![None; p.dock.items.len()];
-        p.dock_running = vec![false; p.dock.items.len()];
-        p
     }
 
     /// 动态字段指纹：1s tick 只有变了才重绘，静止时不产生帧。
@@ -722,7 +513,47 @@ impl PreviewData {
     }
 }
 
-fn map_weather(w: Option<&WeatherSnap>, _now: Instant) -> Weather {
+fn map_perf(snap: &DataSnapshot) -> ([Metric; 3], f32) {
+    let mem_pct = if snap.mem_total > 0 {
+        (snap.mem_used as f32 / snap.mem_total as f32 * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let gpu = snap.gpus.iter().max_by(|a, b| a.usage.total_cmp(&b.usage));
+    let perf = [
+        Metric {
+            label: "CPU".into(),
+            text: format!("{:.0}%", snap.cpu),
+            pct: Some(snap.cpu),
+        },
+        Metric {
+            label: "RAM".into(),
+            text: format!("{:.0}%", mem_pct),
+            pct: Some(mem_pct),
+        },
+        Metric {
+            label: "GPU".into(),
+            text: gpu
+                .map(|g| format!("{:.0}%", g.usage))
+                .unwrap_or_else(|| "—".into()),
+            pct: gpu.map(|g| g.usage),
+        },
+    ];
+    (perf, mem_pct)
+}
+
+fn map_disks(snap: &DataSnapshot) -> Vec<Disk> {
+    snap.disks
+        .iter()
+        .map(|d| Disk {
+            name: d.name.trim_end_matches('\\').to_string(),
+            used: d.used,
+            total: d.total,
+        })
+        .collect()
+}
+
+fn map_weather(w: Option<&WeatherSnap>) -> Weather {
     let Some(w) = w else {
         return Weather {
             city: "等待数据…".into(),
@@ -846,6 +677,9 @@ fn map_pomo(cfg: &Config) -> Pomo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minicard_core::data::{DiskInfo, GpuInfo, NetInfo};
+    use minicard_core::media::MusicSnap;
+    use minicard_core::weather::{DayOut, WeatherSnap};
 
     #[test]
     fn clock_view_formats_date_and_lunar() {
@@ -870,6 +704,170 @@ mod tests {
         );
         assert!(p.weather.empty);
         assert_eq!(p.music.title, "未在播放");
+    }
+
+    fn sample_snap() -> DataSnapshot {
+        DataSnapshot {
+            cpu: 87.4,
+            mem_used: 6_000_000_000,
+            mem_total: 8_000_000_000,
+            disks: vec![
+                DiskInfo { name: "C:\\".into(), used: 10, total: 20 },
+                DiskInfo { name: "D:\\".into(), used: 5, total: 10 },
+            ],
+            gpus: vec![
+                GpuInfo { name: "iGPU".into(), usage: 12.0 },
+                GpuInfo { name: "dGPU".into(), usage: 42.0 },
+            ],
+            net: NetInfo { rx: 123.5, tx: 67.25 },
+            at: 0,
+        }
+    }
+
+    fn sample_weather() -> WeatherSnap {
+        WeatherSnap {
+            city: "杭州".into(),
+            temp: 25.0,
+            code: 2,
+            air: "优".into(),
+            aqi: 30.0,
+            humidity: 50,
+            days: vec![DayOut { label: "今天".into(), hi: 29.0, lo: 18.0, code: 2 }],
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            ..Default::default()
+        }
+    }
+
+    fn sample_music() -> MusicSnap {
+        MusicSnap {
+            present: true,
+            app: "播放器".into(),
+            title: "新歌".into(),
+            artist: "歌手".into(),
+            status: "playing".into(),
+            position_ms: 1200.0,
+            duration_ms: 3000.0,
+            ..Default::default()
+        }
+    }
+
+    /// tick 只就地更新动态字段；卡片堆/Dock/图标/待办/番茄钟/版本号不变，不再重建 Config。
+    #[test]
+    fn tick_updates_dynamic_fields_and_preserves_static_preview() {
+        let mut cfg = Config::default();
+        let mut todo = instance("todo-1", CardKind::Todo, true);
+        todo.todo = vec![
+            minicard_core::config::TodoItem { text: "保留待办".into(), done: false },
+            minicard_core::config::TodoItem { text: "已完成".into(), done: true },
+        ];
+        cfg.cards = vec![todo];
+        let mut p = PreviewData::build(
+            &cfg,
+            &DataSnapshot::default(),
+            None,
+            None,
+            None,
+            "9.9.9-tick",
+            Instant::now(),
+        );
+        let before_cards: Vec<(String, String, bool)> = p
+            .desk_cards()
+            .iter()
+            .map(|c| (c.view.id.clone(), c.view.title.clone(), c.view.enabled))
+            .collect();
+        let before_selected = p.selected;
+        let before_enabled = p.enabled_count();
+        let before_todo: Vec<(String, bool)> = p.todo.iter().map(|t| (t.text.clone(), t.done)).collect();
+        let before_now = p.now;
+        assert_eq!(before_enabled, 1);
+        assert_eq!(before_todo.len(), 2);
+        assert_eq!(p.selected_card().unwrap().kind(), &CardKind::Todo);
+        // 模拟外壳在 build 后填入的异步/派生字段，tick 必须原样保留。
+        p.dock_icons = vec![None, None];
+        p.dock_running = vec![true, false];
+        p.pomo.remain_ms = 12345.0;
+
+        p.tick(&sample_snap(), Some(&sample_weather()), Some(&sample_music()));
+
+        // 动态字段全部更新（与旧 build 映射同口径）。
+        assert_eq!(p.perf[0].label, "CPU");
+        assert_eq!(p.perf[0].text, "87%");
+        assert_eq!(p.perf[0].pct, Some(87.4));
+        assert_eq!(p.perf[1].label, "RAM");
+        assert_eq!(p.perf[1].text, "75%");
+        assert_eq!(p.perf[1].pct, Some(75.0));
+        assert!((p.mem_pct - 75.0).abs() < 1e-4);
+        assert_eq!(p.perf[2].label, "GPU");
+        assert_eq!(p.perf[2].text, "42%");
+        assert_eq!(p.perf[2].pct, Some(42.0), "GPU 取利用率最高的一块");
+        assert_eq!(p.disks.len(), 2);
+        assert_eq!(p.disks[0].name, "C:");
+        assert_eq!(p.disks[1].name, "D:");
+        assert_eq!((p.disks[0].used, p.disks[0].total), (10, 20));
+        assert_eq!(p.net, (123.5, 67.25));
+        assert_eq!(p.weather.city, "杭州");
+        assert_eq!(p.weather.temp, Some(25.0));
+        assert_eq!(p.weather.code, 2);
+        assert_eq!(p.weather.air.as_deref(), Some("优"));
+        assert_eq!(p.weather.aqi, Some(30.0));
+        assert_eq!(p.weather.humidity, Some(50));
+        assert!(!p.weather.empty);
+        assert!(!p.weather.error, "刚更新的天气不应标记过期");
+        assert_eq!(p.weather.days.len(), 1);
+        assert_eq!(p.music.title, "新歌");
+        assert_eq!(p.music.artist, "歌手");
+        assert!(p.music.playing);
+        assert_eq!((p.music.position_ms, p.music.duration_ms), (1200, 3000));
+        assert!(p.now >= before_now);
+        assert_eq!(p.clock.year, p.calendar.year);
+        assert_eq!(p.clock.month, p.calendar.month);
+        assert!(!p.calendar.cells.is_empty());
+
+        // 静态/异步字段与配置派生数据不变。
+        assert_eq!(p.version, "9.9.9-tick");
+        assert_eq!(p.dock_running, vec![true, false]);
+        assert_eq!(p.dock_icons.len(), 2);
+        assert_eq!(p.pomo.remain_ms, 12345.0);
+        assert_eq!(p.enabled_count(), before_enabled);
+        assert_eq!(p.selected, before_selected);
+        let after_cards: Vec<(String, String, bool)> = p
+            .desk_cards()
+            .iter()
+            .map(|c| (c.view.id.clone(), c.view.title.clone(), c.view.enabled))
+            .collect();
+        assert_eq!(after_cards, before_cards);
+        let after_todo: Vec<(String, bool)> = p.todo.iter().map(|t| (t.text.clone(), t.done)).collect();
+        assert_eq!(after_todo, before_todo);
+    }
+
+    /// 空快照/None 天气媒体：tick 清空旧动态值并回退占位显示，不残留上一拍数据。
+    #[test]
+    fn tick_clears_stale_dynamic_data_on_empty_snapshot() {
+        let mut p = preview(vec![instance("clock-1", CardKind::Clock, true)]);
+        p.tick(&sample_snap(), Some(&sample_weather()), Some(&sample_music()));
+        assert!(!p.weather.empty);
+        assert!(p.music.playing);
+        assert_eq!(p.disks.len(), 2);
+
+        p.tick(&DataSnapshot::default(), None, None);
+        assert!(p.weather.empty);
+        assert_eq!(p.weather.city, "等待数据…");
+        assert_eq!(p.weather.temp, None);
+        assert_eq!(p.music.title, "未在播放");
+        assert!(!p.music.playing);
+        assert!(p.disks.is_empty());
+        assert_eq!(p.net, (0.0, 0.0));
+        assert_eq!(p.mem_pct, 0.0);
+        assert_eq!(p.perf[0].text, "0%");
+        assert_eq!(p.perf[1].text, "0%");
+        assert_eq!(p.perf[2].text, "—");
+        assert_eq!(p.perf[2].pct, None);
+        assert_eq!(p.desk_cards().len(), 9);
+        assert_eq!(p.enabled_count(), 1);
+        assert_eq!(p.selected_card().unwrap().view.id, "clock-1");
     }
 
     fn instance(id: &str, kind: CardKind, enabled: bool) -> CardInstance {
@@ -943,6 +941,7 @@ mod tests {
         }];
         let mut p = preview(vec![w]);
         assert_eq!(p.enabled_count(), 0);
+        assert!(p.todo.is_empty(), "禁用天气记录里遗留的 todo 不会进入待办预览数据");
         p.select(managed(&CardKind::Weather));
         let c = p.selected_card().unwrap();
         assert_eq!(c.config_index, Some(0));
@@ -952,13 +951,12 @@ mod tests {
         assert_eq!(c.view.pos, [321.0, 456.0]);
         assert_eq!(c.view.refresh_ms, 5000);
         assert!(c.view.pinned);
-        assert_eq!(c.view.todo.len(), 1);
-        assert_eq!(c.view.todo[0].text, "自己的待办");
     }
 
     #[test]
     fn template_uses_kind_default_size_and_refresh() {
         let mut p = preview(Vec::new());
+        assert!(p.todo.is_empty());
         for (i, kind) in MANAGED_CARD_KINDS.iter().enumerate() {
             p.select(i);
             let c = p.selected_card().unwrap();
@@ -966,7 +964,6 @@ mod tests {
             assert_eq!(c.view.kind, *kind);
             assert_eq!(c.view.size, kind.default_size());
             assert_eq!(c.view.refresh_ms, default_refresh_ms(kind));
-            assert!(c.view.todo.is_empty());
         }
     }
 

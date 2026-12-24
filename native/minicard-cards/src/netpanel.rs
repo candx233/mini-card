@@ -16,14 +16,18 @@
 use minicard_core::sysstatus::{
     wifi_connect_kind, wifi_password_supported, NetState, WifiConnectKind, WifiNetwork, WifiState,
 };
-use minicard_draw::color::Palette;
+use minicard_draw::color::{with_alpha, Palette};
 use minicard_draw::layout::TextSpec;
-use minicard_draw::paint::{fill_round, set_color, stroke_path, stroke_round};
+use minicard_draw::paint::{
+    contains as in_rect, fill_round, rect, set_color, stroke_path, stroke_round,
+};
 use minicard_draw::path::Path;
-use minicard_draw::text::{draw_text, Mode, TextEngine};
+use minicard_draw::text::{
+    draw_single_line as text_mode, draw_single_line_clipped as text, Mode, TextEngine,
+};
 use minicard_shell::gfx::Gfx;
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 /// 面板固定宽（逻辑 px，与音频面板一致）。
 pub const PANEL_W: f32 = 340.0;
@@ -69,14 +73,6 @@ const BACK_CY: f32 = 26.0;
 pub const PAGE_MS: f32 = 240.0;
 /// 列表数据自身变化（扫描到新网络 / 错误出现消失 / 清空等）时的原地高度补间。
 pub const DATA_HEIGHT_MS: f32 = 160.0;
-
-fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
-    D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
-}
-
-fn in_rect(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
-    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
-}
 
 /// 行内右侧小按钮 rect（「连接」和「断开」同位置同尺寸）。
 fn row_button_rect(row: D2D_RECT_F) -> D2D_RECT_F {
@@ -140,8 +136,6 @@ pub struct Ui {
     pub pending_ssid: Option<String>,
     /// 已发「断开」，等快照落定
     pub disconnecting: bool,
-    /// Some = 正在密码视图（密码流程进行中，活动输入态）
-    pub editing: Option<PasswordEdit>,
     /// 密码输入光标这一拍是否亮（live 按 530ms 闪烁）
     pub caret_on: bool,
     /// 已发刷新扫描，短暂显示「刷新中…」
@@ -422,55 +416,6 @@ pub fn wifi_notice(wifi: &WifiState) -> String {
     } else {
         "正在扫描 Wi-Fi…".into()
     }
-}
-
-fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { a: c.a * a, ..c }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn text_mode(
-    g: &Gfx,
-    te: &TextEngine,
-    s: &str,
-    size: f32,
-    lh: f32,
-    weight: u16,
-    x: f32,
-    y: f32,
-    w: f32,
-    align: u8,
-    color: D2D1_COLOR_F,
-    mode: Mode,
-) -> Result<()> {
-    let spec = TextSpec {
-        s: s.to_string(),
-        size,
-        line_h: lh,
-        weight,
-        wrap: false,
-        align,
-        tabular: false,
-        spacing_em: 0.0,
-    };
-    draw_text(g, &spec, x, y, w, lh, mode, color, te)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn text(
-    g: &Gfx,
-    te: &TextEngine,
-    s: &str,
-    size: f32,
-    lh: f32,
-    weight: u16,
-    x: f32,
-    y: f32,
-    w: f32,
-    align: u8,
-    color: D2D1_COLOR_F,
-) -> Result<()> {
-    text_mode(g, te, s, size, lh, weight, x, y, w, align, color, Mode::Clip)
 }
 
 /// 四格信号条：信号质量 0..100 → 亮几格（至少一格）。
@@ -1348,8 +1293,7 @@ mod tests {
         let list = wifi(vec![net("Home", 80, true, false, false)]);
         let lay = Layout::compute(&list, 12.0, true);
         let form = lay.form.unwrap();
-        let mut u = ui(None);
-        u.editing = Some(PasswordEdit { ssid: "Home".into(), password: String::new(), reveal: false, error: None });
+        let u = ui(None);
         let (x, y) = center(form.reveal);
         assert_eq!(lay.hover_at(x, y, &list, &u), Hover::PasswordReveal);
         // 头部返回按钮：中心与四角内缩命中
@@ -1641,7 +1585,7 @@ mod tests {
         let row_pt = center(list_lay.rows[1].1);
         let back_pt = center(form.back);
         let submit_pt = center(form.submit);
-        let mut u = ui(None);
+        let u = ui(None);
         let mut p = Pager::new();
         // 列表态
         assert_eq!(p.target(), Page::List);
@@ -1652,7 +1596,6 @@ mod tests {
         p.advance(60.0);
         assert!(p.is_animating());
         assert_eq!(p.target(), Page::Password);
-        u.editing = Some(PasswordEdit { ssid: "Office".into(), password: String::new(), reveal: false, error: None });
         let target_lay = match p.target() { Page::List => &list_lay, Page::Password => &form_lay };
         assert_eq!(target_lay.hover_at(back_pt.0, back_pt.1, &list, &u), Hover::PasswordBack);
         assert_eq!(target_lay.hover_at(submit_pt.0, submit_pt.1, &list, &u), Hover::PasswordSubmit);

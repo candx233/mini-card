@@ -3,6 +3,7 @@
 //! B 段在这里补场景树与布局（`layout`），M0 验证过的三件（text/glass/color）先搬成 crate。
 
 pub mod blend;
+pub mod card_chrome;
 pub mod color;
 pub mod coverage;
 pub mod dw;

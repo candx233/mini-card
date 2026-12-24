@@ -31,31 +31,13 @@ use minicard_cards::todo::Tokens as TodoTokens;
 use minicard_cards::weather::paint_body as weather_paint;
 use minicard_cards::weather::Tokens as WeatherTokens;
 use minicard_core::config::CardKind;
-use minicard_draw::color::Palette;
 use minicard_draw::image;
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::core::Result;
 
 use crate::data::PreviewData;
-
-fn d(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    }
-}
-
-/// 与桌面卡同源的调色板：玻璃厚度 + 文字深浅 + 强调色 + 玻璃深浅（D2/D3）。
-fn palette(glass: f32, dark_glass: bool, dark_text: bool, accent: (u8, u8, u8)) -> Palette {
-    Palette::new(glass, false)
-        .with_dark_text(dark_text)
-        .with_accent([accent.0, accent.1, accent.2])
-        .with_glass_dark(dark_glass)
-}
+use crate::widgets::{card_palette, d};
 
 /// 卡片圆角：与桌面卡 `paint_body` 的 16 同源，按预览缩放。
 pub(crate) fn card_radius(scale: f32) -> f32 {
@@ -106,7 +88,7 @@ pub fn paint_card(
     // 和桌面卡的材质（背板 + `Palette.veil`）对不上（用户 2026-12-05 反馈）。
     g.push_clip_round(d(x, y, w, h), radius)?;
     g.set_anim_transform((0.0, 0.0), scale, 0.0, (x, y));
-    let pal = palette(glass, dark_glass, dark_text, accent);
+    let pal = card_palette(glass, dark_glass, dark_text, accent);
     let now = data.now;
     match kind {
         CardKind::Performance => {

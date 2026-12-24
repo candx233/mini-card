@@ -32,8 +32,8 @@ windows = { workspace = true, features = ["Media_Control", "Foundation", "Founda
   "Win32_UI_Input_Ime",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem"] }
-# dock 图标缓存（HICON → PNG）
-image = { workspace = true, features = ["png", "ico", "jpeg", "bmp"] }
+# 壳侧只解码/编码 PNG：托盘 HICON 自解析 ICO、窗口/托盘图标均走 PNG 资源和 WIC 缩放
+image = { workspace = true, features = ["png"] }
 
 [build-dependencies]
 winres = { workspace = true }

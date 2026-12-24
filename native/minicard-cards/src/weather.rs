@@ -6,11 +6,12 @@
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
+use minicard_draw::card_chrome::paint_card_chrome;
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, TextSpec};
-use minicard_draw::paint::{fill_rect, fill_round, set_color, stroke_path, stroke_round};
+use minicard_draw::paint::{fill_rect, set_color, stroke_path};
 use minicard_draw::path::Path;
 use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
@@ -225,49 +226,11 @@ pub fn paint_body(
     let mut m: &TextEngine = te;
     let placed = layout(&tree, (t.w, t.h), &mut m);
 
-    unsafe {
-        g.push_clip()?;
-        if let Some((bmp, rect)) = glass {
-            g.d2d.DrawBitmap(
-                bmp,
-                Some(&rect),
-                1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
-        }
-        let full = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: t.w,
-            bottom: t.h,
-        };
-        set_color(g, pal.veil)?;
-        fill_round(g, full, t.radius)?;
-        set_color(
-            g,
-            if g.hover.is_some() {
-                pal.fg30
-            } else {
-                pal.border
-            },
-        )?;
-        stroke_round(
-            g,
-            D2D_RECT_F {
-                left: 0.5,
-                top: 0.5,
-                right: t.w - 0.5,
-                bottom: t.h - 0.5,
-            },
-            (t.radius - 0.5).max(0.0),
-            1.0,
-        )?;
-        paint_tree(g, te, pal, t, w, &placed)?;
-        g.pop_clip();
-        Ok(())
-    }
+    g.push_clip()?;
+    paint_card_chrome(g, glass, pal, (t.w, t.h), t.radius, g.hover.is_some())?;
+    paint_tree(g, te, pal, t, w, &placed)?;
+    g.pop_clip();
+    Ok(())
 }
 
 fn text_node(s: &str, size: f32, lh: f32, weight: u16) -> Node {

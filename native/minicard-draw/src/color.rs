@@ -67,6 +67,16 @@ pub fn color_luminance(c: D2D1_COLOR_F) -> f32 {
     relative_luminance([c.r, c.g, c.b])
 }
 
+/// 在原颜色的现有 alpha 上再乘一层不透明度系数，并夹到 `[0,1]`；RGB 通道不动。
+///
+/// 半透明态（hover/禁用/轨道等）一律走这里，避免各面板各自决定是否 clamp。
+pub fn with_alpha(c: D2D1_COLOR_F, alpha: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        a: c.a * alpha.clamp(0.0, 1.0),
+        ..c
+    }
+}
+
 pub struct Palette {
     pub debug_alpha: bool,
     pub fg: D2D1_COLOR_F,
@@ -445,5 +455,27 @@ mod tests {
         // 浅玻璃最暗底上的深字对比度（修订八口径）：正文 ≥7.0:1、次级 ≥5.0:1。
         assert!(vs(color_luminance(p.fg)) >= 7.0, "fg on Light {}", vs(color_luminance(p.fg)));
         assert!(vs(color_luminance(p.muted)) >= 5.0, "muted on Light {}", vs(color_luminance(p.muted)));
+    }
+
+    #[test]
+    fn with_alpha_multiplies_existing_alpha_and_preserves_rgb() {
+        let c = D2D1_COLOR_F { r: 0.2, g: 0.4, b: 0.6, a: 0.5 };
+        let half = with_alpha(c, 0.5);
+        assert_eq!((half.r, half.g, half.b), (0.2, 0.4, 0.6));
+        assert!((half.a - 0.25).abs() < 1e-7);
+        let full = with_alpha(c, 1.0);
+        assert_eq!(full.a, 0.5);
+    }
+
+    #[test]
+    fn with_alpha_clamps_factor_to_unit_interval() {
+        let c = D2D1_COLOR_F { r: 0.2, g: 0.4, b: 0.6, a: 0.8 };
+        assert_eq!(with_alpha(c, -0.5).a, 0.0);
+        assert_eq!(with_alpha(c, 0.0).a, 0.0);
+        assert_eq!(with_alpha(c, 2.0).a, 0.8);
+        assert!((with_alpha(c, 0.25).a - 0.2).abs() < 1e-7);
+        // 原色本身的 alpha 不另行缩放，只乘传入的系数。
+        let translucent = D2D1_COLOR_F { r: 0.1, g: 0.2, b: 0.3, a: 0.4 };
+        assert!((with_alpha(translucent, 0.5).a - 0.2).abs() < 1e-7);
     }
 }

@@ -14,9 +14,10 @@ use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 
+use minicard_draw::card_chrome::paint_card_chrome;
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Dim, Dir, Justify, Node, Placed, Rect, TextSpec};
-use minicard_draw::paint::{fill_progress_pill, fill_round, set_color, stroke_round};
+use minicard_draw::paint::{fill_progress_pill, fill_round, set_color};
 use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
@@ -31,10 +32,6 @@ pub struct Row {
 pub struct Tokens {
     pub w: f32,
     pub h: f32,
-    #[allow(dead_code)]
-    pub k: f32, // 缩放比
-    #[allow(dead_code)]
-    pub r: f32, // 根字号 = 16k（CSS 里 1rem）
     pub radius: f32, // border-radius: 1rem
     pub pad_lr: f32,
     pub pad_tb: f32,
@@ -53,8 +50,6 @@ impl Tokens {
         Self {
             w,
             h,
-            k,
-            r,
             radius: 1.0 * r,
             pad_lr: 1.0 * r,
             pad_tb: 0.4375 * r,
@@ -66,18 +61,6 @@ impl Tokens {
         }
     }
 
-    pub fn bar_w(&self) -> f32 {
-        self.w - 2.0 * self.pad_lr
-    }
-
-    /// 第 i 行（共 n 行）的几何 → (行盒顶 y, 条顶 y)
-    pub fn row_geom(&self, n: usize, i: usize) -> (f32, f32) {
-        let rows_h = self.h - 2.0 * self.pad_tb - self.rows_pb;
-        let row_h = rows_h / n as f32;
-        let content_h = self.line_h + self.gap + self.bar_h;
-        let y0 = self.pad_tb + row_h * i as f32 + (row_h - content_h) / 2.0;
-        (y0, y0 + self.line_h + self.gap)
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,72 +89,35 @@ pub fn paint_body(
     glass: Option<(&ID2D1Bitmap1, D2D_RECT_F)>,
     snap_text: bool,
 ) -> Result<()> {
-    // ① 场景树 → 布局（几何由 B1 算，不再手写 row_geom 那套公式）
+    // ① 场景树 → 布局（几何统一由 layout 从树计算）
     let tree = tree(t, rows);
     let mut m: &TextEngine = te; // `impl Measurer for &TextEngine`：本地绑定要可变
     let placed = layout(&tree, (t.w, t.h), &mut m);
 
-    unsafe {
-        g.push_clip()?;
+    g.push_clip()?;
 
-        // ② 背景：磨砂层 / 白纱 / 描边（是「卡的皮」，不是内容，不进树）
-        if let Some((bmp, rect)) = glass {
-            g.d2d.DrawBitmap(
-                bmp,
-                Some(&rect),
-                1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
-        }
-        let full = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: t.w,
-            bottom: t.h,
-        };
-        set_color(g, pal.veil)?;
-        fill_round(g, full, t.radius)?;
+    // ② 背景：磨砂层 / 白纱 / 描边（是「卡的皮」，不是内容，不进树）
+    paint_card_chrome(g, glass, pal, (t.w, t.h), t.radius, g.hover.is_some())?;
+
+    // ③ 内容：照树画
+    paint_tree(g, te, pal, rows, &placed, placed.rect, snap_text)?;
+
+    if pal.debug_alpha {
+        let full = minicard_draw::card_chrome::CardChromeGeometry::for_card((t.w, t.h), t.radius).full;
         set_color(
             g,
-            if g.hover.is_some() {
-                pal.fg30
-            } else {
-                pal.border
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.5,
             },
         )?;
-        stroke_round(
-            g,
-            D2D_RECT_F {
-                left: 0.5,
-                top: 0.5,
-                right: t.w - 0.5,
-                bottom: t.h - 0.5,
-            },
-            (t.radius - 0.5).max(0.0),
-            1.0,
-        )?;
-
-        // ③ 内容：照树画
-        paint_tree(g, te, pal, rows, &placed, placed.rect, snap_text)?;
-
-        if pal.debug_alpha {
-            set_color(
-                g,
-                D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.5,
-                },
-            )?;
-            fill_round(g, full, t.radius)?;
-        }
-
-        g.pop_clip();
-        Ok(())
+        fill_round(g, full, t.radius)?;
     }
+
+    g.pop_clip();
+    Ok(())
 }
 
 /// 按卡尺寸建场景树。id 约定：进度条 = 1000 + 行号。

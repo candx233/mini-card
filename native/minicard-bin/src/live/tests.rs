@@ -1,0 +1,514 @@
+use super::*;
+
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+#[test]
+fn dock_rm_hook_fires_at_most_once() {
+    let done = AtomicBool::new(false);
+    assert_eq!(dock_rm_index(Some("0"), 1.99, &done, 2), None);
+    assert_eq!(dock_rm_index(None, 2.1, &done, 2), None);
+    assert_eq!(dock_rm_index(Some("x"), 2.1, &done, 2), None);
+    assert_eq!(dock_rm_index(Some("2"), 2.1, &done, 2), None);
+    assert!(!done.load(Ordering::Relaxed), "无效触发不应消耗这一次机会");
+
+    assert_eq!(dock_rm_index(Some("1"), 2.01, &done, 2), Some(1));
+    assert_eq!(
+        dock_rm_index(Some("0"), 2.02, &done, 1),
+        None,
+        "后续帧即使剩余条目仍可删，也不能再次触发"
+    );
+    assert_eq!(dock_rm_index(Some("0"), 3.0, &done, 2), None);
+    assert!(done.load(Ordering::Relaxed));
+}
+
+/// 拖拽换序后：配置里的条目顺序必须与所有随条目下标走的界面状态一致。
+#[test]
+fn 拖拽换序同步所有逐条状态() {
+    let mut items: Vec<char> = "abcdefgh".chars().collect();
+    let mut icons: Vec<i32> = (0..8).collect();
+    let mut running: Vec<bool> = (0..8).map(|i| i == 5 || i == 7).collect();
+    let mut badges: Vec<usize> = (0..8).collect();
+    let mut badge_k: Vec<f32> = (0..8).map(|i| i as f32).collect();
+    let mut badge_kind: Vec<u8> = (0..8).map(|i| i as u8).collect();
+
+    let (from, to) = (5, 2);
+    let item = items.remove(from);
+    items.insert(to, item);
+    move_vec_item(&mut icons, from, to);
+    move_vec_item(&mut running, from, to);
+    move_vec_item(&mut badges, from, to);
+    move_vec_item(&mut badge_k, from, to);
+    move_vec_item(&mut badge_kind, from, to);
+
+    assert_eq!(items, vec!['a', 'b', 'f', 'c', 'd', 'e', 'g', 'h']);
+    assert_eq!(icons, vec![0, 1, 5, 2, 3, 4, 6, 7]);
+    // 运行点、角标跟着各自的应用走，不是留在原槽位
+    assert_eq!(
+        running,
+        vec![false, false, true, false, false, false, false, true]
+    );
+    assert_eq!(badges, vec![0, 1, 5, 2, 3, 4, 6, 7]);
+    assert_eq!(badge_k, vec![0.0, 1.0, 5.0, 2.0, 3.0, 4.0, 6.0, 7.0]);
+    assert_eq!(badge_kind, vec![0, 1, 5, 2, 3, 4, 6, 7]);
+
+    // 向右挪（含插到末尾）同样成立
+    let mut right: Vec<i32> = (0..6).collect();
+    assert!(move_vec_item(&mut right, 1, 5));
+    assert_eq!(right, vec![0, 2, 3, 4, 5, 1]);
+    // 越界源是 no-op，不 panic、不改数据
+    assert!(!move_vec_item(&mut right, 99, 0));
+    assert_eq!(right, vec![0, 2, 3, 4, 5, 1]);
+}
+
+#[test]
+fn 换序后逐条附属状态的下标映射() {
+    // 左移 5 → 2：原 2/3/4 顺次右移；5 到 2
+    let old = [0, 1, 2, 3, 4, 5, 6, 7];
+    let moved: Vec<usize> = old.iter().map(|&i| index_after_move(i, 5, 2)).collect();
+    assert_eq!(moved, vec![0, 1, 3, 4, 5, 2, 6, 7]);
+    // 逆映射是置换：每个旧下标仍恰好出现一次
+    let mut sorted = moved.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, old);
+
+    // 右移 1 → 5：原 2..=5 左移；1 到 5
+    let moved: Vec<usize> = old.iter().map(|&i| index_after_move(i, 1, 5)).collect();
+    assert_eq!(moved, vec![0, 5, 1, 2, 3, 4, 6, 7]);
+    // 原位不动
+    for i in 0..8 {
+        assert_eq!(index_after_move(i, 3, 3), i);
+    }
+}
+
+#[test]
+fn 玻璃补间一帧只走一小步不会跳变() {
+    let first = approach(30.0, 60.0, 0.02, 0.07);
+    assert!(first > 30.0 && first < 40.0, "首帧 {first} 不该跳半程");
+    assert!(first - 30.0 < (60.0 - 30.0) * 0.3, "首帧步长要小于 3/10");
+}
+
+#[test]
+fn 玻璃补间多帧后收敛到目标并停住() {
+    let mut v = 30.0f32;
+    for _ in 0..25 {
+        v = approach(v, 60.0, 0.02, 0.07);
+    }
+    assert_eq!(v, 60.0, "约 0.5s 后应精确吸附到目标");
+    assert_eq!(approach(v, 60.0, 0.02, 0.07), v, "到位后不再变化");
+}
+
+/// 默认超采样 = 1×（2026-12-06 文字改 FreeType 1× + LUT；`MC_SS=2` 留给 A/B）。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+#[test]
+fn 默认超采样1倍且可环境变量覆盖() {
+    // RAII：断言中途 panic 也能恢复 MC_SS，不污染同进程并行测试
+    struct EnvGuard(Option<std::ffi::OsString>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("MC_SS", v),
+                None => std::env::remove_var("MC_SS"),
+            }
+        }
+    }
+    let _guard = EnvGuard(std::env::var_os("MC_SS"));
+
+    std::env::remove_var("MC_SS");
+    assert_eq!(
+        ss_factor(),
+        1,
+        "无 MC_SS 时必须默认 1×（FT 栅格已接管清晰度）"
+    );
+    std::env::set_var("MC_SS", "2");
+    assert_eq!(ss_factor(), 2, "MC_SS=2 必须可回到 2× 做 A/B");
+    std::env::set_var("MC_SS", "1");
+    assert_eq!(ss_factor(), 1, "MC_SS=1 必须可退回原生 1×");
+    std::env::set_var("MC_SS", "9");
+    assert_eq!(ss_factor(), 4, "MC_SS 必须 clamp 到 4");
+    std::env::set_var("MC_SS", "0");
+    assert_eq!(ss_factor(), 1, "MC_SS 必须 clamp 到 1");
+}
+
+/// 0.1.3：显示器增删 / DPI 变化后，窗口位置必须夹回可见工作区（不跑丢）
+#[test]
+fn 显示器变化后窗口夹回工作区() {
+    use crate::guide::R4;
+    let work: R4 = (0, 0, 1920, 1040);
+    // 完全在右侧屏外 → 贴右缘
+    assert_eq!(clamp_pos((2500, 300), (240, 120), work), (1680, 300));
+    // 负坐标（副屏被拔掉）→ 贴左/上缘
+    assert_eq!(clamp_pos((-500, -200), (240, 120), work), (0, 0));
+    // 正常位置不动
+    assert_eq!(clamp_pos((100, 100), (240, 120), work), (100, 100));
+    // 比工作区还大的窗口：对齐左上（不产生小于 min 的值）
+    assert_eq!(clamp_pos((500, 500), (3000, 2000), work), (0, 0));
+}
+
+/// 0.1.3 番茄钟持久化：run 态按绝对结束时刻补偿；paused 保剩余；end 已过 = 完成
+#[test]
+fn pomo_restore_from_config() {
+    let now = Instant::now();
+    let running = config::PomoState {
+        mode: "run".into(),
+        dur: 25,
+        remain_ms: 25.0 * 60000.0,
+        end_unix_ms: Some(unix_now_ms() + 120_000),
+    };
+    let p = pomo_from_state(Some(&running), now);
+    assert_eq!(p.mode, pomo::PomoMode::Run);
+    assert!(
+        (p.remain(now) - 120_000.0).abs() < 1_500.0,
+        "remain = {}",
+        p.remain(now)
+    );
+    assert_eq!(
+        p.mmss(now),
+        [0, 2, 0, 0],
+        "恢复后应立刻是 02:00 那一档，不是默认 25:00"
+    );
+
+    let paused = config::PomoState {
+        mode: "paused".into(),
+        dur: 30,
+        remain_ms: 42_000.0,
+        end_unix_ms: None,
+    };
+    let p2 = pomo_from_state(Some(&paused), now);
+    assert_eq!(p2.mode, pomo::PomoMode::Paused);
+    assert_eq!(p2.total_ms(), 30.0 * 60000.0);
+    assert!((p2.remain(now) - 42_000.0).abs() < 1.0);
+
+    // end 已过：仍记 run，但有效模式是「本轮完成」
+    let expired = config::PomoState {
+        mode: "run".into(),
+        dur: 25,
+        remain_ms: 0.0,
+        end_unix_ms: Some(unix_now_ms() - 1_000),
+    };
+    let p3 = pomo_from_state(Some(&expired), now);
+    assert_eq!(p3.eff_mode(now), pomo::PomoMode::Done);
+
+    // 没有持久化字段 = 全新状态
+    let fresh = pomo_from_state(None, now);
+    assert_eq!(fresh.mode, pomo::PomoMode::Set);
+    assert_eq!(fresh.dur, 25);
+}
+
+#[test]
+fn short_animations_run_every_display_frame_continuous_ones_are_decimated() {
+    let idle = Duration::from_millis(1000);
+    let t200 = DisplayTiming::new(200, crate::display::TimingSource::Dwm);
+    let t60 = DisplayTiming::new(60, crate::display::TimingSource::Dwm);
+    // 200Hz 屏：短动效每显示帧 5ms
+    assert_eq!(
+        anim_step(CardKind::Todo, true, idle, &t200),
+        Duration::from_micros(5_000)
+    );
+    // 时钟是周期性翻位：200Hz 屏也收到 60fps 上限（别每秒白画 40 帧）
+    assert_eq!(
+        anim_step(CardKind::Clock, true, idle, &t200),
+        Duration::from_nanos(16_666_666)
+    );
+    assert_eq!(
+        anim_step(CardKind::Calendar, true, idle, &t200),
+        Duration::from_micros(5_000)
+    );
+    // 通知卡短交互（到达/删除/hover/滚动/清除/状态）也走每显示帧（B 案 2026-11-09）
+    assert_eq!(
+        anim_step(CardKind::Notify, true, idle, &t200),
+        Duration::from_micros(5_000)
+    );
+    // 连续补间 3 帧抽 1 → 15ms
+    assert_eq!(
+        anim_step(CardKind::Performance, true, idle, &t200),
+        Duration::from_micros(15_000)
+    );
+    assert_eq!(
+        anim_step(CardKind::Music, true, idle, &t200),
+        Duration::from_micros(15_000)
+    );
+    // 60Hz 屏：短动效 16.6667ms；补间不抽帧也是 16.6667ms
+    assert_eq!(
+        anim_step(CardKind::Todo, true, idle, &t60),
+        Duration::from_nanos(16_666_666)
+    );
+    // 时钟在 60Hz 屏上本来就只有 60fps，不再额外降档
+    assert_eq!(
+        anim_step(CardKind::Clock, true, idle, &t60),
+        Duration::from_nanos(16_666_666)
+    );
+    assert_eq!(
+        anim_step(CardKind::Performance, true, idle, &t60),
+        Duration::from_nanos(16_666_666)
+    );
+    // 144Hz 屏：短动效 6.9444ms；补间 2 帧抽 1 → 13.8889ms
+    let t144 = DisplayTiming::new(144, crate::display::TimingSource::Dwm);
+    assert_eq!(
+        anim_step(CardKind::Calendar, true, idle, &t144),
+        Duration::from_nanos(6_944_444)
+    );
+    assert_eq!(
+        anim_step(CardKind::NetRate, true, idle, &t144),
+        Duration::from_nanos(13_888_888)
+    );
+}
+
+#[test]
+fn idle_cards_use_their_refresh_interval() {
+    let refresh = Duration::from_millis(1000);
+    let t200 = DisplayTiming::new(200, crate::display::TimingSource::Dwm);
+    assert_eq!(anim_step(CardKind::Todo, false, refresh, &t200), refresh);
+    assert_eq!(
+        anim_step(CardKind::Performance, false, refresh, &t200),
+        refresh
+    );
+}
+
+/// MC_DOCK_HZ 覆盖只影响 Dock；默认跟显示器走（200Hz → 5ms）
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+#[test]
+fn dock_step_follows_display_unless_overridden() {
+    let t200 = DisplayTiming::new(200, crate::display::TimingSource::Dwm);
+    // 测试进程里没设 MC_DOCK_HZ → 走显示帧
+    if std::env::var("MC_DOCK_HZ").is_err() {
+        assert_eq!(dock_step_of(&t200), Duration::from_micros(5_000));
+        let t60 = DisplayTiming::new(60, crate::display::TimingSource::Fallback);
+        assert_eq!(dock_step_of(&t60), Duration::from_nanos(16_666_666));
+    }
+}
+
+/// 三态判据与已删除的旧 WebView 版浏览器同一条（`card.html::computeState`）：
+/// 没采到 → 空态；3.5s 没新值 → 异常；其余正常。
+#[test]
+fn data_health_matches_browser_thresholds() {
+    assert_eq!(
+        DataHealth::of(0, 1_000_000),
+        DataHealth::Empty,
+        "at=0 = 还没采到"
+    );
+    assert_eq!(DataHealth::of(1_000, 1_000), DataHealth::Fresh);
+    assert_eq!(
+        DataHealth::of(1_000, 1_000 + 3_500),
+        DataHealth::Fresh,
+        "整 3500ms 还算新鲜"
+    );
+    assert_eq!(DataHealth::of(1_000, 1_001 + 3_500), DataHealth::Stale);
+    // 系统时钟回拨（at 在未来）：不能误报异常
+    assert_eq!(DataHealth::of(2_000, 1_000), DataHealth::Fresh);
+    // 文案就是浏览器那两句
+    assert_eq!(DataHealth::Empty.text(), Some("等待数据…"));
+    assert_eq!(DataHealth::Stale.text(), Some("数据异常"));
+    assert_eq!(DataHealth::Fresh.text(), None);
+}
+
+/// 磁盘卡高度按盘数派生（浏览器/外壳同口径），且只在「数据新鲜 + 不是拖动中 + 真的变了」时动手。
+#[test]
+fn disk_card_height_follows_disk_count() {
+    // 1 盘 60 / 2–3 盘 120 / 4–5 盘 180
+    // 起点故意用「另一个档」，否则目标 == 当前高度时会按幂等规则返回 None
+    for (n, cur, want) in [
+        (1usize, 180.0f32, 60.0f32),
+        (2, 60.0, 120.0),
+        (3, 180.0, 120.0),
+        (4, 120.0, 180.0),
+        (5, 60.0, 180.0),
+    ] {
+        assert_eq!(
+            disk_height_for(CardKind::Disks, cur, n, DataHealth::Fresh, false),
+            Some(want),
+            "{n} 块盘应给 {want}px"
+        );
+        assert_eq!(
+            config::disk_height_px(n),
+            want,
+            "{n} 块盘的高度必须与 config::disk_height_px 同源"
+        );
+    }
+    // 采样还没到（0 块盘只是「未知」）：保持默认档 180，别先缩成空态
+    assert_eq!(config::disk_height_px(0), 180.0);
+    assert_eq!(
+        disk_height_for(CardKind::Disks, 180.0, 0, DataHealth::Fresh, false),
+        None,
+        "默认档本身就是 180，不该动"
+    );
+    // 已经是目标高度：不动（否则每秒 SetWindowPos 会让窗口抖）
+    assert_eq!(
+        disk_height_for(CardKind::Disks, 120.0, 3, DataHealth::Fresh, false),
+        None
+    );
+    // 拖动中：不动（改尺寸会跟磁吸打架）
+    assert_eq!(
+        disk_height_for(CardKind::Disks, 180.0, 1, DataHealth::Fresh, true),
+        None
+    );
+    // 采样没到 / 断了：保持当前高度
+    assert_eq!(
+        disk_height_for(CardKind::Disks, 180.0, 1, DataHealth::Empty, false),
+        None
+    );
+    assert_eq!(
+        disk_height_for(CardKind::Disks, 180.0, 1, DataHealth::Stale, false),
+        None
+    );
+    // 其它卡尺寸由 config 定死，绝不跟着盘数变
+    assert_eq!(
+        disk_height_for(CardKind::Performance, 120.0, 5, DataHealth::Fresh, false),
+        None
+    );
+}
+
+/// 空态/异常态那行字的盒子沿用已删除的旧 WebView 版 `card.html` 的 `.empty`：
+/// 字号 0.78125rem、居中盒 = 各卡自己的 padding box（`.card-*` 原文）。
+#[test]
+fn status_tokens_match_browser_empty_box() {
+    let cases = [
+        // (卡, 宽, 高, 圆角, 字号, 左右内边距, 上下内边距)
+        (
+            CardKind::Performance,
+            240.0,
+            120.0,
+            10.0,
+            7.8125,
+            10.0,
+            4.375,
+        ),
+        (CardKind::Disks, 240.0, 60.0, 15.0, 11.71875, 11.25, 7.5),
+        (CardKind::NetRate, 120.0, 120.0, 16.0, 12.5, 8.0, 0.0),
+    ];
+    for (kind, w, h, radius, fs, pad_lr, pad_tb) in cases {
+        let t = status_tokens(kind, w, h);
+        assert!(
+            (t.radius - radius).abs() < 1e-4,
+            "{kind:?} 圆角 {:.4}",
+            t.radius
+        );
+        assert!((t.fs - fs).abs() < 1e-4, "{kind:?} 字号 {:.4}", t.fs);
+        assert!(
+            (t.pad_lr - pad_lr).abs() < 1e-4,
+            "{kind:?} 左右 {:.4}",
+            t.pad_lr
+        );
+        assert!(
+            (t.pad_tb - pad_tb).abs() < 1e-4,
+            "{kind:?} 上下 {:.4}",
+            t.pad_tb
+        );
+        // body { line-height:1.55 }
+        assert!((t.line_h - fs * 1.55).abs() < 1e-4);
+        // 圆角必须与正常态那张卡自己的一致，否则空态会露出硬边
+        assert!((t.radius - radius_of(kind, w, h)).abs() < 1e-4);
+    }
+}
+
+/// 弹层标题编码：非 ASCII 也要按 UTF-16 编码且恰好一个结尾 NUL（建窗传 PCWSTR 的契约）。
+#[test]
+fn overlay_window_title_is_nul_terminated_utf16() {
+    let title = "MiniCardLive · DockAudioPanel";
+    let units = window_title_utf16(title);
+    assert_eq!(*units.last().unwrap(), 0);
+    assert_eq!(
+        units[..units.len() - 1].iter().filter(|&&u| u == 0).count(),
+        0
+    );
+    assert_eq!(
+        String::from_utf16(&units[..units.len() - 1]).unwrap(),
+        title
+    );
+}
+
+/// 打开起点姿态：隐藏从 0/0.18 起播；收起途中反向接当前进度/透明度；静止打开是 (1, 1)。
+#[test]
+fn overlay_open_pose_covers_hidden_reversing_and_open_states() {
+    let now = Instant::now();
+    assert_eq!(panel_open_pose(false, None, now), (0.0, PANEL_OPEN_ALPHA0));
+    assert_eq!(panel_open_pose(true, None, now), (1.0, 1.0));
+
+    let closing = PanelAnim {
+        t0: now,
+        from: 1.0,
+        to: 0.0,
+        secs: PANEL_CLOSE_S,
+        alpha_from: 1.0,
+        anchored: true,
+    };
+    let later = now + Duration::from_millis(80);
+    let (cur, alpha) = panel_open_pose(true, Some(&closing), later);
+    assert!(cur > 0.0 && cur < 1.0, "反向开应从当前进度接上，cur={cur}");
+    assert!(alpha > 0.0 && alpha < 1.0, "透明度也应接上，alpha={alpha}");
+    assert_eq!(cur, panel_anim_progress(&closing, later));
+    assert_eq!(alpha, panel_alpha_now(&closing, later));
+}
+
+/// 开合动画公共步骤：开、收到点判定与雾度/弹入两端值；首拍预跑一帧后 anchored=true。
+#[test]
+fn overlay_anim_step_endpoints_are_exact() {
+    let now = Instant::now();
+    let mut none: Option<PanelAnim> = None;
+    assert!(step_panel_anim(&mut none, now).is_none());
+
+    let mut opening = Some(PanelAnim {
+        t0: now,
+        from: 0.0,
+        to: 1.0,
+        secs: PANEL_OPEN_S,
+        alpha_from: PANEL_OPEN_ALPHA0,
+        anchored: false,
+    });
+    let first = step_panel_anim(&mut opening, now).expect("opening tick");
+    assert!(opening.as_ref().unwrap().anchored);
+    assert!(first.opening && !first.done);
+    assert!(
+        first.fog > panel_fog_k(0.0) && first.fog < 1.0,
+        "首拍应已有起雾进度"
+    );
+    assert!(first.scale > PANEL_POP_FROM && first.scale < 1.0);
+    assert!(first.alpha > PANEL_OPEN_ALPHA0 && first.alpha < 1.0);
+    let end = step_panel_anim(&mut opening, now + Duration::from_secs(1)).expect("open end");
+    assert!(end.opening && end.done);
+    assert_eq!(end.fog, 1.0);
+    assert_eq!((end.scale, end.alpha), (1.0, 1.0));
+
+    let mut closing = Some(PanelAnim {
+        t0: now,
+        from: 1.0,
+        to: 0.0,
+        secs: PANEL_CLOSE_S,
+        alpha_from: 1.0,
+        anchored: true,
+    });
+    let mid = step_panel_anim(&mut closing, now).expect("closing mid tick");
+    assert!(!mid.opening && !mid.done);
+    assert_eq!(mid.fog, 1.0);
+    let down = step_panel_anim(&mut closing, now + Duration::from_secs(1)).expect("close end");
+    assert!(!down.opening && down.done);
+    assert_eq!(down.fog, panel_fog_k(0.0));
+    assert_eq!((down.scale, down.alpha), (PANEL_POP_FROM, 0.0));
+}
+
+/// 雾度写入阈值：小于 0.002 的抖动不重复打合成器；跨过阈值就更新缓存。
+/// 无 Gfx（重建间隙）时仍更新缓存（下一帧有 Gfx 后按缓存差补写），但不碰合成器。
+#[test]
+fn overlay_fog_write_respects_tolerance_and_cache() {
+    let no_gfx: Option<Gfx> = None;
+    let mut fog_k = 1.0f32;
+    let mut last_sigma = 7.0f32;
+    apply_panel_fog(&no_gfx, &mut fog_k, &mut last_sigma, 10.0, 1.001);
+    assert_eq!(fog_k, 1.0);
+    assert_eq!(last_sigma, 7.0);
+    apply_panel_fog(&no_gfx, &mut fog_k, &mut last_sigma, 10.0, 0.5);
+    assert_eq!(fog_k, 0.5);
+    assert_eq!(last_sigma, 5.0, "缓存按 blur × fog 更新，不变量是 0.5×10");
+}
+
+/// 弹入变换写合成器：没有 Gfx 时不推进 pop_last（重建完下一帧再补写），
+/// 终态 (1,1) 与中间帧都走同一判定。
+#[test]
+fn overlay_pop_sync_waits_for_gfx_before_advancing_cache() {
+    let no_gfx: Option<Gfx> = None;
+    let mut pop_last = (1.0f32, 1.0f32);
+    sync_overlay_pop(&no_gfx, (12.0, 34.0), &mut pop_last, 0.9, 0.5);
+    assert_eq!(pop_last, (1.0, 1.0));
+    assert!(
+        panel_pop_should_apply(pop_last, (0.9, 0.5)),
+        "缓存未推进，下一帧有 Gfx 时必须仍会写入"
+    );
+}

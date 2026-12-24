@@ -517,10 +517,6 @@ impl Dock {
 
     /// 铃铛槽中心相对**条左缘**的 x（静止态；不含侧向预留）。
     /// 条右缘 − PAD − 半个图标，和 `bar_width()` 那把尺子同一口径。
-    pub fn bell_center_x(&self) -> f32 {
-        self.bar_width() + Self::GAP + Self::DIVIDER_EXTRA + self.size as f32 / 2.0 - Self::PAD
-    }
-
     /// 窗口尺寸：高 = 玻璃条 + 28px 放大余量（48 档 → 92）
     pub fn window_size(&self) -> [f32; 2] {
         [self.bar_width(), self.bar_height() + 28.0]

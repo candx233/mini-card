@@ -54,12 +54,16 @@ fn get_or_create(key: i64, make: impl FnOnce() -> Option<HICON>) -> Option<HICON
 }
 
 /// 单帧 ICO 文件 = 6 字节 ICONDIR + 16 字节 ICONDIRENTRY + RT_ICON 裸数据。
-/// `CreateIconFromResourceEx` 只吃最后一段，喂整个 .ico 会返回 NULL。
-fn icon_from_ico_frame(bytes: &'static [u8]) -> Option<HICON> {
+/// 取最后一段；`CreateIconFromResourceEx` 只吃这段裸数据，喂整个 .ico 会返回 NULL。
+fn ico_frame_payload(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() <= 22 || &bytes[..4] != b"\x00\x00\x01\x00" {
         return None;
     }
-    let data = &bytes[22..];
+    Some(&bytes[22..])
+}
+
+fn icon_from_ico_frame(bytes: &'static [u8]) -> Option<HICON> {
+    let data = ico_frame_payload(bytes)?;
     let h = unsafe {
         CreateIconFromResourceEx(
             data.as_ptr(),
@@ -74,6 +78,32 @@ fn icon_from_ico_frame(bytes: &'static [u8]) -> Option<HICON> {
     (!h.is_null()).then_some(h)
 }
 
+/// RGBA（直通 alpha）单像素 → 32bpp 自上而下 DIB 的 BGRA（预乘 alpha，四舍五入 +127）。
+fn premultiplied_bgra([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    let a16 = a as u16;
+    [
+        ((b as u16 * a16 + 127) / 255) as u8,
+        ((g as u16 * a16 + 127) / 255) as u8,
+        ((r as u16 * a16 + 127) / 255) as u8,
+        a,
+    ]
+}
+
+/// 1bpp AND 掩码的每一行按 WORD 对齐；alpha 近乎 0（<8）的像素置 1 兼容旧式合成路径。
+fn and_mask_bitmap(img: &image::RgbaImage) -> Vec<u8> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let stride = ((w + 15) / 16) * 2;
+    let mut mask = vec![0u8; stride * h];
+    for (y, row) in img.rows().enumerate() {
+        for (x, px) in row.enumerate() {
+            if px.0[3] < 8 {
+                mask[y * stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    mask
+}
+
 /// PNG → 32bpp 自上而下 DIB（BGRA、预乘 alpha）+ AND 掩码 → HICON。
 fn hicon_from_rgba(img: &image::RgbaImage) -> Option<HICON> {
     let (w, h) = (img.width() as i32, img.height() as i32);
@@ -82,12 +112,7 @@ fn hicon_from_rgba(img: &image::RgbaImage) -> Option<HICON> {
     }
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     for (dst, px) in pixels.chunks_exact_mut(4).zip(img.pixels()) {
-        let [r, g, b, a] = px.0;
-        let a16 = a as u16;
-        dst[0] = ((b as u16 * a16 + 127) / 255) as u8;
-        dst[1] = ((g as u16 * a16 + 127) / 255) as u8;
-        dst[2] = ((r as u16 * a16 + 127) / 255) as u8;
-        dst[3] = a;
+        dst.copy_from_slice(&premultiplied_bgra(px.0));
     }
     unsafe {
         let hdc = GetDC(std::ptr::null_mut());
@@ -116,16 +141,7 @@ fn hicon_from_rgba(img: &image::RgbaImage) -> Option<HICON> {
         }
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
 
-        // 1bpp AND 掩码的每行按 WORD 对齐；alpha 近乎 0 的像素置 1 兼容旧式合成路径。
-        let stride = (((w as usize) + 15) / 16) * 2;
-        let mut mask = vec![0u8; stride * h as usize];
-        for (y, row) in img.rows().enumerate() {
-            for (x, px) in row.enumerate() {
-                if px.0[3] < 8 {
-                    mask[y * stride + x / 8] |= 0x80 >> (x % 8);
-                }
-            }
-        }
+        let mask = and_mask_bitmap(img);
         let hbm_mask = CreateBitmap(w, h, 1, 1, mask.as_ptr() as *const c_void);
         let mut hicon: HICON = std::ptr::null_mut();
         if !hbm_mask.is_null() {
@@ -253,5 +269,134 @@ pub fn destroy_all() {
                 DestroyIcon(h as HICON);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    const SINGLE_FRAME_ICOS: [&[u8]; 4] = [
+        include_bytes!("../icons/icon16.ico"),
+        include_bytes!("../icons/icon20.ico"),
+        include_bytes!("../icons/icon24.ico"),
+        include_bytes!("../icons/icon32.ico"),
+    ];
+
+    #[test]
+    fn tray_size_class_maps_only_exact_icon_sizes() {
+        assert_eq!(tray_size_class(16), Some("tray"));
+        assert_eq!(tray_size_class(20), Some("ico20"));
+        assert_eq!(tray_size_class(24), Some("ico24"));
+        assert_eq!(tray_size_class(32), Some("ico32"));
+        for size in [-64, -1, 0, 1, 15, 17, 18, 19, 21, 23, 25, 31, 33, 40, 48, 64, 256] {
+            assert_eq!(tray_size_class(size), None, "size {size} 不应命中精确帧");
+        }
+    }
+
+    #[test]
+    fn ico_frame_payload_requires_single_frame_header_and_skips_22_bytes() {
+        assert_eq!(ico_frame_payload(&[]), None);
+        assert_eq!(ico_frame_payload(b"\x00\x00\x01\x00"), None);
+
+        let mut header_only = vec![0u8; 22];
+        header_only[..4].copy_from_slice(b"\x00\x00\x01\x00");
+        assert_eq!(ico_frame_payload(&header_only), None, "恰好 22 字节没有帧数据");
+
+        let mut one_byte_payload = vec![0u8; 23];
+        one_byte_payload[..4].copy_from_slice(b"\x00\x00\x01\x00");
+        one_byte_payload[22] = 0xab;
+        assert_eq!(ico_frame_payload(&one_byte_payload), Some(&[0xab][..]));
+
+        let mut wrong_resource_type = vec![0u8; 64];
+        wrong_resource_type[..4].copy_from_slice(b"\x00\x00\x02\x00");
+        assert_eq!(ico_frame_payload(&wrong_resource_type), None);
+
+        let mut png = vec![0u8; 64];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        assert_eq!(ico_frame_payload(&png), None);
+    }
+
+    #[test]
+    fn embedded_ico_assets_are_single_frame_with_icon_payload() {
+        for bytes in SINGLE_FRAME_ICOS {
+            assert_eq!(&bytes[..4], b"\x00\x00\x01\x00");
+            assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 1, "必须是单帧 ICO");
+            let payload = ico_frame_payload(bytes).expect("单帧 ICO 应有 RT_ICON 数据");
+            assert!(!payload.is_empty());
+        }
+        // 应用资源图标是多帧 ICO，只交给 winres；运行时精确帧走上面四个单帧文件。
+        let multi = include_bytes!("../icons/icon.ico");
+        assert_eq!(&multi[..4], b"\x00\x00\x01\x00");
+        assert!(u16::from_le_bytes([multi[4], multi[5]]) > 1);
+    }
+
+    #[test]
+    fn premultiplied_bgra_rounds_half_up_and_keeps_alpha() {
+        // 不透明 / 全透明边界。
+        assert_eq!(premultiplied_bgra([255, 255, 255, 255]), [255, 255, 255, 255]);
+        assert_eq!(premultiplied_bgra([255, 255, 255, 0]), [0, 0, 0, 0]);
+        assert_eq!(premultiplied_bgra([12, 34, 56, 0]), [0, 0, 0, 0]);
+        // 输出顺序是 BGRA：(b*a+127)/255, (g*a+127)/255, (r*a+127)/255, a。
+        assert_eq!(premultiplied_bgra([200, 100, 50, 128]), [25, 50, 100, 128]);
+        // 低 alpha 的舍入边界：b=32,a=1 → (32+127)/255 = 0；r=128,a=1 → 255/255 = 1。
+        assert_eq!(premultiplied_bgra([128, 64, 32, 1]), [0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn and_mask_bitmap_is_msb_first_word_aligned_and_thresholds_alpha_at_8() {
+        // 宽 10：每行 2 字节（ceil(10/8)=2 已经 WORD 对齐）。row0: x=0(a=0) bit0、x=1(a=7) bit1、
+        // x=9(a=7) → 第二字节 bit1；x=2(a=8) 与 x=3(a=255) 不置位。row1: 只有 x=7(a=0) → 0x01。
+        let mut img = image::RgbaImage::from_pixel(10, 2, image::Rgba([10, 20, 30, 255]));
+        for &(x, y, a) in &[
+            (0usize, 0usize, 0u8),
+            (1, 0, 7),
+            (2, 0, 8),
+            (9, 0, 7),
+            (7, 1, 0),
+            (2, 1, 8),
+        ] {
+            img.put_pixel(x as u32, y as u32, image::Rgba([10, 20, 30, a]));
+        }
+        assert_eq!(and_mask_bitmap(&img), vec![0xC0, 0x40, 0x01, 0x00]);
+
+        // 宽 16：stride=2；最右像素 x=15 落在第二字节最高位。
+        let mut w16 = image::RgbaImage::from_pixel(16, 1, image::Rgba([0, 0, 0, 255]));
+        w16.put_pixel(15, 0, image::Rgba([0, 0, 0, 0]));
+        assert_eq!(and_mask_bitmap(&w16), vec![0x00, 0x01]);
+
+        // 宽 17：行尾补到 4 字节；x=16 落在第三字节 bit0。
+        let mut w17 = image::RgbaImage::from_pixel(17, 1, image::Rgba([0, 0, 0, 255]));
+        w17.put_pixel(16, 0, image::Rgba([0, 0, 0, 0]));
+        assert_eq!(and_mask_bitmap(&w17), vec![0x00, 0x00, 0x80, 0x00]);
+    }
+
+    #[test]
+    fn embedded_png_assets_decode_to_documented_sizes() {
+        let tray = decoded_png(include_bytes!("../icons/tray.png")).expect("tray.png 应可解码");
+        assert_eq!((tray.width(), tray.height()), (16, 16));
+        let icon = decoded_png(include_bytes!("../icons/icon.png")).expect("icon.png 应可解码");
+        assert_eq!((icon.width(), icon.height()), (256, 256));
+        assert!(decoded_png(b"not a png").is_none());
+    }
+
+    #[test]
+    fn get_or_create_does_not_cache_failed_icon_creation() {
+        let key = 9_000_001;
+        let calls = AtomicUsize::new(0);
+        assert!(get_or_create(key, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .is_none());
+        assert!(get_or_create(key, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "失败结果不得写入缓存");
+        assert!(!cache().lock().unwrap().contains_key(&key));
     }
 }

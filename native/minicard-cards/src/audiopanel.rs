@@ -11,14 +11,18 @@
 //! V1 不做滚轮调音量：滚轮只滚列表。
 
 use minicard_core::sysstatus::AudioState;
-use minicard_draw::color::Palette;
+use minicard_draw::color::{with_alpha, Palette};
 use minicard_draw::layout::{TextSpec};
-use minicard_draw::paint::{fill_path, fill_round, set_color, stroke_path, stroke_round};
+use minicard_draw::paint::{
+    contains as in_rect, fill_path, fill_round, rect, set_color, stroke_path, stroke_round,
+};
 use minicard_draw::path::Path;
-use minicard_draw::text::{draw_text, Mode, TextEngine};
+use minicard_draw::text::{
+    draw_single_line as text_mode, draw_single_line_clipped as text, Mode, TextEngine,
+};
 use minicard_shell::gfx::Gfx;
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 /// 面板固定宽（逻辑 px）。
 pub const PANEL_W: f32 = 340.0;
@@ -157,14 +161,6 @@ pub struct Layout {
     pub scroll: f32,
     /// 滚动条手柄 rect（仅溢出时有；绘制与拖拽命中同源）
     pub scroll_thumb: Option<D2D_RECT_F>,
-}
-
-fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
-    D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
-}
-
-fn in_rect(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
-    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
 impl Layout {
@@ -338,10 +334,6 @@ impl Layout {
     }
 }
 
-fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { a: c.a * a, ..c }
-}
-
 /// 头部右侧的大号百分比文案。静音只由喇叭叉号表达，**不改写音量值**：
 /// 点静音后仍然显示原来的数字（例如 60%），不再变成「已静音」。
 pub fn volume_label(volume: Option<f32>, muted: bool) -> String {
@@ -350,51 +342,6 @@ pub fn volume_label(volume: Option<f32>, muted: bool) -> String {
         Some(v) => format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32),
         None => "—".to_string(),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn text_mode(
-    g: &Gfx,
-    te: &TextEngine,
-    s: &str,
-    size: f32,
-    lh: f32,
-    weight: u16,
-    x: f32,
-    y: f32,
-    w: f32,
-    align: u8,
-    color: D2D1_COLOR_F,
-    mode: Mode,
-) -> Result<()> {
-    let spec = TextSpec {
-        s: s.to_string(),
-        size,
-        line_h: lh,
-        weight,
-        wrap: false,
-        align,
-        tabular: false,
-        spacing_em: 0.0,
-    };
-    draw_text(g, &spec, x, y, w, lh, mode, color, te)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn text(
-    g: &Gfx,
-    te: &TextEngine,
-    s: &str,
-    size: f32,
-    lh: f32,
-    weight: u16,
-    x: f32,
-    y: f32,
-    w: f32,
-    align: u8,
-    color: D2D1_COLOR_F,
-) -> Result<()> {
-    text_mode(g, te, s, size, lh, weight, x, y, w, align, color, Mode::Clip)
 }
 
 /// 设备名在指定字号下的行盒（与绘制同源，便于量宽与算基线）。

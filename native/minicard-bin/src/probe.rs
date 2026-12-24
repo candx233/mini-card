@@ -687,8 +687,8 @@ pub fn net_sheet(
         let placed = minicard_draw::layout::layout(&tree, (t.w, t.h), &mut m);
         net::dump_layout(&placed, 0);
         minicard_shell::mlog!(
-            "tokens: r={:.3} pad_lr={:.3} arrow_w={:.3} arrow_fs={:.3} arrow_lh={:.3} arrow_shift={:.3} val_fs={:.3} unit_fs={:.3}",
-            t.r, t.pad_lr, t.arrow_w, t.arrow_fs, t.arrow_lh, t.arrow_shift, t.val_fs, t.unit_fs
+            "tokens: r={:.3} pad_lr={:.3} arrow_w={:.3} arrow_fs={:.3} arrow_lh={:.3} val_fs={:.3} unit_fs={:.3}",
+            t.r, t.pad_lr, t.arrow_w, t.arrow_fs, t.arrow_lh, t.val_fs, t.unit_fs
         );
     }
     net::paint(g, te, pal, &t, &st, now, None)

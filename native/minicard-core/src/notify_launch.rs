@@ -402,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn 没有_activationType_默认前台() {
+    fn 没有_activation_type_默认前台() {
         let xml = r#"<toast launch="x"><visual/></toast>"#;
         let a = parse_activation(xml).unwrap();
         assert_eq!(a.kind, ActivationKind::Foreground);

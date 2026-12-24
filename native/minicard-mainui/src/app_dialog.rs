@@ -12,11 +12,11 @@ use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable, Rect};
 use windows::core::Result;
 
-use crate::desk::{fill, mix, stroke, text, text_aligned};
 use crate::icons::{self, Icon};
 use crate::layout::Layout;
 use crate::state::MainState;
 use crate::theme::{self, Rgb, TextRole};
+use crate::widgets::{d, fill, mix, stroke, text, text_aligned, text_aligned_ellipsis};
 
 pub const ID_APP_BACKDROP: u32 = 0x7000;
 pub const ID_APP_DIALOG: u32 = 0x7001;
@@ -178,10 +178,6 @@ pub fn geometry(l: &Layout) -> AppDialogGeometry {
     AppDialogGeometry { scrim: Rect::new(0.0, 0.0, l.w, l.h), dialog, title, subtitle, close, list, scrollbar }
 }
 
-pub fn row_pitch() -> f32 {
-    ROW_H
-}
-
 /// 列表的最大像素滚动：到 max 时最后一个按钮完整位于列表视口内。
 pub fn scroll_max(count: usize, l: &Layout) -> f32 {
     let g = geometry(l);
@@ -262,21 +258,6 @@ impl AppRowSlot {
     }
 }
 
-fn ellipsis_text(
-    g: &Gfx,
-    te: &TextEngine,
-    s: &str,
-    role: TextRole,
-    x: f32,
-    y: f32,
-    w: f32,
-    col: Rgb,
-) -> Result<()> {
-    let spec = role.spec(s);
-    draw_text(g, &spec, x, y, w, role.line_h(), Mode::Ellipsis, theme::color(col), te)?;
-    Ok(())
-}
-
 fn button_bg_pressed(accent: Rgb, hover: f32, pressed: bool) -> Rgb {
     let bg = mix(theme::primary_bg(accent), (255, 255, 255), 0.10 * hover);
     if pressed { mix(bg, (20, 26, 34), 0.18) } else { bg }
@@ -297,9 +278,9 @@ pub fn paint_overlay(
     let l = Layout::new(g.w, g.h);
     let geo = geometry(&l);
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
-    theme::fill_a(g, crate::desk::d(0.0, 0.0, g.w, g.h), 0.0, (18, 24, 34), 0.30)?;
+    theme::fill_a(g, d(0.0, 0.0, g.w, g.h), 0.0, (18, 24, 34), 0.30)?;
     hits.push(Hit { id: ID_APP_BACKDROP, rect: geo.scrim, clip: None, z: 1000 });
-    theme::shadow(g, crate::desk::d(geo.dialog.x, geo.dialog.y, geo.dialog.w, geo.dialog.h), theme::R_PANEL, 8.0, 10.0, 0.18)?;
+    theme::shadow(g, d(geo.dialog.x, geo.dialog.y, geo.dialog.w, geo.dialog.h), theme::R_PANEL, 8.0, 10.0, 0.18)?;
     fill(g, geo.dialog.x, geo.dialog.y, geo.dialog.w, geo.dialog.h, theme::R_PANEL, theme::PANEL)?;
     stroke(g, geo.dialog.x, geo.dialog.y, geo.dialog.w, geo.dialog.h, theme::R_PANEL, theme::LINE, 1.0)?;
     hits.push(Hit { id: ID_APP_DIALOG, rect: geo.dialog, clip: None, z: 1001 });
@@ -315,7 +296,7 @@ pub fn paint_overlay(
         AppDialogPhase::Error => "读取开始菜单失败，可重试".to_string(),
     };
     let sub = geo.subtitle;
-    ellipsis_text(g, te, &subtitle, TextRole::Hint, sub.x, sub.y, sub.w, theme::MUTED2)?;
+    text_aligned_ellipsis(g, te, &subtitle, TextRole::Hint, 0, sub.x, sub.y, sub.w, theme::MUTED2)?;
     let close_hover = st.hover == Some(ID_APP_CLOSE);
     if close_hover {
         fill(g, geo.close.x, geo.close.y, geo.close.w, geo.close.h, theme::R_BTN, theme::accent_soft(accent))?;
@@ -406,7 +387,7 @@ pub fn paint_overlay(
         }
         AppDialogPhase::Ready => {
             let slots = visible_slots(&l, view);
-            let list_d2d = crate::desk::d(geo.list.x, geo.list.y, geo.list.w, geo.list.h);
+            let list_d2d = d(geo.list.x, geo.list.y, geo.list.w, geo.list.h);
             g.push_clip_round(list_d2d, 0.0)?;
             for (idx, slot) in slots {
                 let item = &view.items[idx];
@@ -414,7 +395,7 @@ pub fn paint_overlay(
                 if hovered {
                     theme::fill_a(
                         g,
-                        crate::desk::d(slot.row.x, slot.row.y, slot.row.w, slot.row.h),
+                        d(slot.row.x, slot.row.y, slot.row.w, slot.row.h),
                         0.0,
                         (245, 248, 252),
                         0.9,
@@ -425,19 +406,20 @@ pub fn paint_overlay(
                 let nw = slot.name.w;
                 if let Some(err) = view.row_errors.get(&item.key) {
                     // 行内错误：名称在内容槽顶，说明 = 名称顶 + 24；两行都居中于同一 44px 槽。
-                    ellipsis_text(g, te, &item.name, TextRole::Body, nx, slot.content_top, nw, theme::FG)?;
-                    ellipsis_text(
+                    text_aligned_ellipsis(g, te, &item.name, TextRole::Body, 0, nx, slot.content_top, nw, theme::FG)?;
+                    text_aligned_ellipsis(
                         g,
                         te,
                         err,
                         TextRole::Hint,
+                        0,
                         nx,
                         slot.content_top + theme::LH_BODY + theme::GAP_XS,
                         nw,
                         theme::DANGER,
                     )?;
                 } else {
-                    ellipsis_text(g, te, &item.name, TextRole::Body, nx, slot.name.y, nw, theme::FG)?;
+                    text_aligned_ellipsis(g, te, &item.name, TextRole::Body, 0, nx, slot.name.y, nw, theme::FG)?;
                 }
                 let b = slot.button;
                 let state = view.button_state(&item.key);
@@ -500,7 +482,7 @@ pub fn paint_overlay(
                 let t = (clamp_scroll(view.scroll, view.items.len(), &l) / mx).clamp(0.0, 1.0);
                 theme::fill_a(
                     g,
-                    crate::desk::d(geo.scrollbar.x, geo.list.y + travel * t, SCROLLBAR_W, thumb_h),
+                    d(geo.scrollbar.x, geo.list.y + travel * t, SCROLLBAR_W, thumb_h),
                     2.0,
                     (48, 56, 68),
                     0.24,

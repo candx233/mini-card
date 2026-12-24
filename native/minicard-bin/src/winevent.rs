@@ -55,16 +55,14 @@ pub fn pump(ms: u64) -> bool {
         DispatchMessageW, PeekMessageW, MSG, PM_REMOVE,
     };
     let t0 = std::time::Instant::now();
-    let mut got = false;
     unsafe {
         let mut msg = MSG::default();
         while t0.elapsed() < std::time::Duration::from_millis(ms) {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = DispatchMessageW(&msg);
-                got = true;
             }
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
     }
-    got && DIRTY.swap(false, Ordering::Relaxed) || DIRTY.swap(false, Ordering::Relaxed)
+    DIRTY.swap(false, Ordering::Relaxed)
 }

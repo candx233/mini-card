@@ -475,6 +475,11 @@ impl Gfx {
         self.comp.mode()
     }
 
+    /// 当前背板高斯 σ（DIP）；供重建/材质回归核对新建的 Gfx 是否带上传入的 σ。
+    pub fn backdrop_sigma(&self) -> f32 {
+        self.comp.sigma_dip()
+    }
+
     /// 切换背板模式（外观页切玻璃深浅时）：当前 σ 不变，换一支新模式 effect brush。
     pub fn set_backdrop_mode(&self, mode: BackdropMode) {
         if let Err(e) = self.comp.set_mode(mode) {

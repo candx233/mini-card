@@ -5,7 +5,7 @@
 //! - 分隔线不挂在行上，画在 rows 盒的 50%（y = 60），走 padding box 所以恒在正中；
 //! - 箭头是 22px 白字装进 12px **固定列**（x 恒为左 padding）；2026-11-19 换系统字体后
 //!   不再做相对左移（MiSans 时代需要 `left:-0.4375rem`，新字体「↑」左侧留白只有 ~1.5px，
-//!   再左移会把墨迹推到贴左边框）：arrow_shift=0，箭头墨迹自然落在列内 x≈[9.5,17.25]，
+//!   再左移会把墨迹推到贴左边框）：不再做任何左移，箭头墨迹自然落在列内 x≈[9.5,17.25]，
 //!   与数值墨迹（"8.4" 左缘≈22）间隙 ≈4.75px，与换字体前的设计意图一致。
 //!
 //! 数值补间在字节空间做（`barEase` 梯形速度、320ms），每帧再格式化；换单位（KB/s↔MB/s）时
@@ -15,11 +15,12 @@ use std::time::Instant;
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
+use minicard_draw::card_chrome::paint_card_chrome;
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, TextSpec};
-use minicard_draw::paint::{fill_rect, fill_round, set_color, stroke_round};
+use minicard_draw::paint::{fill_rect, set_color};
 use minicard_draw::text::{draw_text, Mode as TextMode, TextEngine};
 use minicard_shell::gfx::Gfx;
 
@@ -36,7 +37,6 @@ pub struct Tokens {
     pub arrow_w: f32,
     pub arrow_fs: f32,
     pub arrow_lh: f32,
-    pub arrow_shift: f32,
     pub val_fs: f32,
     pub val_lh: f32,
     pub unit_fs: f32,
@@ -59,9 +59,6 @@ impl Tokens {
             arrow_w: 0.75 * r,
             arrow_fs: 1.25 * r,
             arrow_lh: 1.25 * r * 1.3,
-            // 2026-11-19 换系统字体（Segoe UI/YaHei）：字形左侧留白 ~1.5px，无需 MiSans 时代的 -7px 左移。
-            // 归零后墨迹右缘≈17、与数值间隙≈4.75px，与换字体前设计一致（见文件头注释）。
-            arrow_shift: 0.0,
             val_fs: 2.625 * r,
             val_lh: 2.625 * r,
             unit_fs: 0.75 * r,
@@ -199,74 +196,36 @@ pub fn paint_body(
     let mut m: &TextEngine = te;
     let placed = layout(&tree, (t.w, t.h), &mut m);
 
-    unsafe {
-        g.push_clip()?;
-        if let Some((bmp, rect)) = glass {
-            g.d2d.DrawBitmap(
-                bmp,
-                Some(&rect),
-                1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
-        }
-        let full = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: t.w,
-            bottom: t.h,
-        };
-        set_color(g, pal.veil)?;
-        fill_round(g, full, t.radius)?;
-        set_color(
-            g,
-            if g.hover.is_some() {
-                pal.fg30
-            } else {
-                pal.border
-            },
-        )?;
-        stroke_round(
-            g,
-            D2D_RECT_F {
-                left: 0.5,
-                top: 0.5,
-                right: t.w - 0.5,
-                bottom: t.h - 0.5,
-            },
-            (t.radius - 0.5).max(0.0),
-            1.0,
-        )?;
+    g.push_clip()?;
+    paint_card_chrome(g, glass, pal, (t.w, t.h), t.radius, g.hover.is_some())?;
 
-        paint_tree(g, te, pal, t, &placed)?;
+    paint_tree(g, te, pal, t, &placed)?;
 
-        // 分隔线：rows 盒的 50%，走 padding box（1px）
-        set_color(
-            g,
-            if g.hover.is_some() {
-                pal.fg30
-            } else {
-                pal.border
-            },
-        )?;
-        let y = t.h / 2.0;
-        fill_rect(
-            g,
-            D2D_RECT_F {
-                left: t.pad_lr,
-                top: y,
-                right: t.w - t.pad_lr,
-                bottom: y + 1.0,
-            },
-        )?;
+    // 分隔线：rows 盒的 50%，走 padding box（1px）
+    set_color(
+        g,
+        if g.hover.is_some() {
+            pal.fg30
+        } else {
+            pal.border
+        },
+    )?;
+    let y = t.h / 2.0;
+    fill_rect(
+        g,
+        D2D_RECT_F {
+            left: t.pad_lr,
+            top: y,
+            right: t.w - t.pad_lr,
+            bottom: y + 1.0,
+        },
+    )?;
 
-        g.pop_clip();
-        Ok(())
-    }
+    g.pop_clip();
+    Ok(())
 }
 
-/// id：5000+i = 第 i 行的箭头（2026-11-19 起绘制时不左移，arrow_shift=0），其余普通文字。
+/// id：5000+i = 第 i 行的箭头（与数值/单位共用同一文字栅格，不再做历史左移），其余普通文字。
 fn tree(t: &Tokens, up_n: &str, up_u: &str, dn_n: &str, dn_u: &str, pal: &Palette) -> Node {
     let _ = pal;
     let row = |arrow: &str, idx: u32, num: &str, unit: &str| {
@@ -338,18 +297,12 @@ fn tree(t: &Tokens, up_n: &str, up_u: &str, dn_n: &str, dn_u: &str, pal: &Palett
 
 fn paint_tree(g: &Gfx, te: &TextEngine, pal: &Palette, t: &Tokens, p: &Placed) -> Result<()> {
     if let Some(spec) = p.text() {
-        // 箭头：CSS 的相对定位只挪墨迹、不占布局 → 这里画的时候左移
-        let dx = if (5000..5100).contains(&p.id) {
-            -t.arrow_shift
-        } else {
-            0.0
-        };
         let muted = (5000..5100).contains(&p.id) == false && spec.size == t.unit_fs;
         // 箭头/数值/单位都只画一遍正文（无阴影）；统一文字入口 = v4 五段式栅格
         draw_text(
             g,
             spec,
-            p.rect.x + dx,
+            p.rect.x,
             p.rect.y,
             p.rect.w,
             spec.line_h + 8.0,

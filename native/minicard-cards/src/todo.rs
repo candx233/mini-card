@@ -10,8 +10,9 @@ use std::time::Instant;
 
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_LINEAR};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 
+use minicard_draw::card_chrome::paint_card_chrome;
 use minicard_draw::color::Palette;
 use minicard_draw::layout::{layout, Align, Dim, Dir, Justify, Node, Placed, TextSpec};
 use minicard_draw::paint::{fill_round, set_color, stroke_path, stroke_round};
@@ -107,10 +108,8 @@ pub struct Tokens {
     pub pad_h: f32,
     pub row_h: f32,
     pub row_gap: f32,
-    pub row_radius: f32,
     pub gap_ck_text: f32,
     pub ck_d: f32,
-    pub ck_stroke: f32,
     pub text_fs: f32,
     pub text_lh: f32,
     pub more_fs: f32,
@@ -131,10 +130,8 @@ impl Tokens {
             pad_h: 0.75 * r,
             row_h: 1.3125 * r,
             row_gap: 0.25 * r,
-            row_radius: 0.375 * r,
             gap_ck_text: 0.5 * r,
             ck_d: 1.125 * r,
-            ck_stroke: 2.8 / 24.0 * 0.875 * r,
             text_fs: 1.0 * r,
             text_lh: 1.0 * r * 1.3,
             more_fs: 0.75 * r,
@@ -202,49 +199,11 @@ pub fn paint_body(
     let mut m: &TextEngine = te;
     let placed = layout(&tree, (t.w, t.h), &mut m);
 
-    unsafe {
-        g.push_clip()?;
-        if let Some((bmp, rect)) = glass {
-            g.d2d.DrawBitmap(
-                bmp,
-                Some(&rect),
-                1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
-        }
-        let full = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: t.w,
-            bottom: t.h,
-        };
-        set_color(g, pal.veil)?;
-        fill_round(g, full, t.radius)?;
-        set_color(
-            g,
-            if g.hover.is_some() {
-                pal.fg30
-            } else {
-                pal.border
-            },
-        )?;
-        stroke_round(
-            g,
-            D2D_RECT_F {
-                left: 0.5,
-                top: 0.5,
-                right: t.w - 0.5,
-                bottom: t.h - 0.5,
-            },
-            (t.radius - 0.5).max(0.0),
-            1.0,
-        )?;
-        paint_tree(g, te, pal, t, items, &placed, now, 0.0)?;
-        g.pop_clip();
-        Ok(())
-    }
+    g.push_clip()?;
+    paint_card_chrome(g, glass, pal, (t.w, t.h), t.radius, g.hover.is_some())?;
+    paint_tree(g, te, pal, t, items, &placed, now, 0.0)?;
+    g.pop_clip();
+    Ok(())
 }
 
 fn text_node(s: &str, size: f32, lh: f32, weight: u16) -> Node {

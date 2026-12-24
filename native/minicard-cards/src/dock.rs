@@ -11,7 +11,7 @@
 //! 圆角由窗口区域负责（`Gfx::new(.., radius)`），绘图侧不做路径裁剪。
 
 use minicard_core::config::{Dock, DockItem};
-use minicard_draw::color::{oklch, Palette};
+use minicard_draw::color::{oklch, with_alpha, Palette};
 use minicard_draw::layout::{Rect, TextSpec};
 use minicard_draw::paint::{fill_path, fill_round, set_color, stroke_path, stroke_round};
 use minicard_draw::path::Path;
@@ -145,8 +145,6 @@ pub struct Geo {
     pub cx: Vec<f32>,
     /// 玻璃条
     pub bar: D2D_RECT_F,
-    /// 进场进度（0..1）
-    pub ease: f32,
     /// 铃铛槽中心 x（`bell == false` 时无意义）
     pub bell_cx: f32,
     /// 铃铛槽（图标视觉框，与图标同高同底边）
@@ -248,8 +246,7 @@ impl Tokens {
                 right: bx + bw,
                 bottom: self.h,
             },
-            ease,
-            bell_cx,
+        bell_cx,
             bell_rect,
             audio_rect,
             net_rect,
@@ -658,10 +655,6 @@ unsafe fn fallback_tile(
     )
 }
 
-fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { a: c.a * a.clamp(0.0, 1.0), ..c }
-}
-
 /// 单行文字（裁切，不换行）。Dock 里的角标/ticker 都用它，字号行高由调用方定。
 #[allow(clippy::too_many_arguments)]
 fn text_line(
@@ -876,20 +869,6 @@ fn paint_sys_face(
     set_color(g, style.ring)?;
     stroke_round(g, face_r, 12.0, 1.0)?;
     Ok(style)
-}
-
-/// 音频字形（24 网格）：与音频面板静音钮共用 `glyphs::paint_audio_glyph`。
-/// Dock 状态格传 20 DIP、面板静音钮传 19 DIP；分档/静音/占位与配色口径由 glyphs 统一。
-pub fn paint_audio_glyph(
-    g: &Gfx,
-    pal: &Palette,
-    cx: f32,
-    cy: f32,
-    glyph_px: f32,
-    volume: Option<f32>,
-    muted: bool,
-) -> Result<()> {
-    crate::glyphs::paint_audio_glyph(g, pal, cx, cy, glyph_px, volume, muted)
 }
 
 /// 网络字形（wifi/wifi-off/有线/未知），Dock 网络格与网络面板第一行共用。

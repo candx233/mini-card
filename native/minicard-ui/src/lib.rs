@@ -1,6 +1,7 @@
 //! 主界面 UI 原语：矩形与命中表（不依赖绘制或窗口框架，便于纯单测）。
 //!
-//! 迁移期还留有尚未接入生产路径的滚动/焦点草案，后续统一取舍。
+//! 只保留生产实际使用的最小接口；滚动状态由各页面自己的模型持有（如
+//! `minicard_cards` / `minicard_mainui::scroll`），不在这里保留未接入的草案。
 //!
 //! 命中的口径：同一坐标可能命中多层（卡片行 + 行内按钮 + 滚动条），
 //! 取 `z` 最大者；`clip` 先判，保证滚出视口的行不误命中。
@@ -30,14 +31,6 @@ impl Rect {
     }
     pub fn is_empty(self) -> bool {
         self.w <= 0.0 || self.h <= 0.0
-    }
-    pub fn inset(self, d: f32) -> Self {
-        Self::new(
-            self.x + d,
-            self.y + d,
-            (self.w - 2.0 * d).max(0.0),
-            (self.h - 2.0 * d).max(0.0),
-        )
     }
     /// 交集；无交集返回空矩形。
     pub fn intersect(self, o: Rect) -> Self {
@@ -114,112 +107,6 @@ impl HitTable {
             .max_by_key(|h| h.z)
             .map(|h| h.id)
     }
-    pub fn hits(&self) -> &[Hit] {
-        &self.hits
-    }
-}
-
-/// 单轴滚动。`offset` 是内容已滚过的距离（0..=max）。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Scroll {
-    pub offset: f32,
-    pub viewport: f32,
-    pub content: f32,
-}
-
-impl Scroll {
-    pub fn new(viewport: f32, content: f32) -> Self {
-        Self {
-            offset: 0.0,
-            viewport,
-            content,
-        }
-    }
-    pub fn max(&self) -> f32 {
-        (self.content - self.viewport).max(0.0)
-    }
-    pub fn clamp(&mut self) {
-        self.offset = self.offset.clamp(0.0, self.max());
-    }
-    pub fn scroll_by(&mut self, dy: f32) {
-        self.offset += dy;
-        self.clamp();
-    }
-    /// 让第 `i` 行完整露出；返回是否本来就在视口内。
-    pub fn reveal(&mut self, i: usize, row_h: f32) -> bool {
-        let top = i as f32 * row_h;
-        let bot = top + row_h;
-        let was = top >= self.offset && bot <= self.offset + self.viewport;
-        if top < self.offset {
-            self.offset = top;
-        } else if bot > self.offset + self.viewport {
-            self.offset = bot - self.viewport;
-        }
-        self.clamp();
-        was
-    }
-    /// thumb 的 (y, h)，用于画滚动条。
-    pub fn thumb(&self, track_h: f32, min_h: f32) -> (f32, f32) {
-        if self.content <= 0.0 {
-            return (0.0, track_h);
-        }
-        let h = (track_h * self.viewport / self.content)
-            .max(min_h)
-            .min(track_h);
-        let max = self.max();
-        let y = if max <= 0.0 {
-            0.0
-        } else {
-            (track_h - h) * (self.offset / max)
-        };
-        (y, h)
-    }
-}
-
-/// Tab 焦点顺序：顺序由调用方给，循环前后移动。
-#[derive(Default, Debug)]
-pub struct Focus {
-    order: Vec<Id>,
-    current: Option<Id>,
-}
-
-impl Focus {
-    pub fn set_order(&mut self, order: Vec<Id>) {
-        self.order = order;
-        if self.current.map_or(true, |c| !self.order.contains(&c)) {
-            self.current = self.order.first().copied();
-        }
-    }
-    pub fn current(&self) -> Option<Id> {
-        self.current
-    }
-    pub fn focus(&mut self, id: Id) -> bool {
-        if self.order.contains(&id) {
-            self.current = Some(id);
-            true
-        } else {
-            false
-        }
-    }
-    pub fn next(&mut self) -> Option<Id> {
-        self.step(1)
-    }
-    pub fn prev(&mut self) -> Option<Id> {
-        self.step(-1)
-    }
-    fn step(&mut self, d: isize) -> Option<Id> {
-        if self.order.is_empty() {
-            return None;
-        }
-        let i = self
-            .current
-            .and_then(|c| self.order.iter().position(|&x| x == c))
-            .unwrap_or(0) as isize;
-        let n = self.order.len() as isize;
-        let j = (i + d).rem_euclid(n) as usize;
-        self.current = Some(self.order[j]);
-        self.current
-    }
 }
 
 #[cfg(test)]
@@ -291,41 +178,4 @@ mod tests {
         assert_eq!(t.hit_at(120.0, -10.0), None);
     }
 
-    #[test]
-    fn scroll_clamps_and_reveals() {
-        let mut s = Scroll::new(200.0, 500.0);
-        assert_eq!(s.max(), 300.0);
-        s.scroll_by(400.0);
-        assert_eq!(s.offset, 300.0);
-        s.scroll_by(-1000.0);
-        assert_eq!(s.offset, 0.0);
-        assert!(s.reveal(2, 34.0)); // 68..102 已在 0..200
-        assert!(!s.reveal(10, 34.0)); // 340..374 需要滚
-        assert!((s.offset - 174.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn thumb_stays_in_track() {
-        let s = Scroll {
-            offset: 150.0,
-            viewport: 200.0,
-            content: 500.0,
-        };
-        let (y, h) = s.thumb(200.0, 18.0);
-        assert!(h >= 18.0 && y >= 0.0 && y + h <= 200.0 + 1e-4);
-        assert!((y - 60.0).abs() < 1e-4); // (200-80)*150/300
-    }
-
-    #[test]
-    fn focus_wraps() {
-        let mut f = Focus::default();
-        f.set_order(vec![10, 20, 30]);
-        assert_eq!(f.current(), Some(10));
-        assert_eq!(f.next(), Some(20));
-        assert_eq!(f.next(), Some(30));
-        assert_eq!(f.next(), Some(10));
-        assert_eq!(f.prev(), Some(30));
-        assert!(!f.focus(99));
-        assert_eq!(f.current(), Some(30));
-    }
 }

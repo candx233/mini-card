@@ -6,13 +6,12 @@
 //! 本模块只做纯布局与绘制；窗口、开合动画、收起时机由 live 侧管。
 
 use minicard_core::sysstatus::{is_low_battery, PowerState};
-use minicard_draw::color::Palette;
-use minicard_draw::layout::TextSpec;
+use minicard_draw::color::{with_alpha, Palette};
 use minicard_draw::paint::{fill_progress_pill, fill_round, set_color, stroke_round};
-use minicard_draw::text::{draw_text, Mode, TextEngine};
+use minicard_draw::text::{draw_single_line_clipped as text, TextEngine};
 use minicard_shell::gfx::Gfx;
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 /// 面板固定宽（逻辑 px）——比音频/网络面板窄一点：内容只有一行数值和一根条。
 pub const PANEL_W: f32 = 300.0;
@@ -24,10 +23,6 @@ const PAD: f32 = 18.0;
 /// 电量条的几何：宽 264 × 高 12 的胶囊。
 pub const BAR_TOP: f32 = 70.0;
 pub const BAR_H: f32 = 12.0;
-
-fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { a: c.a * a, ..c }
-}
 
 /// 大号电量值文案：未知不是 0%，统一显示占位破折号。
 pub fn percent_label(power: &PowerState) -> String {
@@ -64,32 +59,6 @@ pub fn bar_percent(power: &PowerState) -> f32 {
         Some(v) if power.has_battery == Some(true) => v.min(100) as f32,
         _ => 0.0,
     }
-}
-
-fn text(
-    g: &Gfx,
-    te: &TextEngine,
-    s: &str,
-    size: f32,
-    lh: f32,
-    weight: u16,
-    x: f32,
-    y: f32,
-    w: f32,
-    align: u8,
-    color: D2D1_COLOR_F,
-) -> Result<()> {
-    let spec = TextSpec {
-        s: s.to_string(),
-        size,
-        line_h: lh,
-        weight,
-        wrap: false,
-        align,
-        tabular: false,
-        spacing_em: 0.0,
-    };
-    draw_text(g, &spec, x, y, w, lh, Mode::Clip, color, te)
 }
 
 /// 画整页（含 begin/end，与 `audiopanel::paint` / `dock::paint` 同一口径）。

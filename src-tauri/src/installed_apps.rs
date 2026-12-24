@@ -273,19 +273,7 @@ fn dock_item_key_with<F>(path: &str, mut resolve_link: F) -> String
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let p = path.trim();
-    if p.is_empty() || p.eq_ignore_ascii_case(crate::config::RECYCLE_BIN_PATH) {
-        return String::new();
-    }
-    if crate::dock::is_url(p) {
-        return p.to_lowercase();
-    }
-    let target = if p.to_ascii_lowercase().ends_with(".lnk") {
-        resolve_link(p).unwrap_or_else(|| p.to_string())
-    } else {
-        p.to_string()
-    };
-    crate::dock::normalize_path(&target)
+    crate::dock::match_key_with(path, |p| resolve_link(p))
 }
 
 /// 「已添加」按当前 Dock 真值计算：Dock 里存 exe 或指向同一 exe 的 lnk 都算已添加，

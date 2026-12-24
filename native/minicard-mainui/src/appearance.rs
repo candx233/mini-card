@@ -8,11 +8,14 @@ use minicard_shell::gfx::Gfx;
 use minicard_ui::{Hit, HitTable, Rect};
 use windows::core::Result;
 
-use crate::desk::{fill, mix, segmented, stroke, text, text_aligned, SegItem, SLIDER_TRACK_H, THUMB_MAX_R};
 use crate::layout::{Layout, PageHeader};
 use crate::rows::{self, Separator, TextStack};
 use crate::state::MainState;
 use crate::theme::{self, Rgb, TextRole};
+use crate::widgets::{
+    fill, mix, segmented, slider_thumb, slider_track, stroke, text, text_aligned, SegItem,
+    SLIDER_TRACK_H, THUMB_MAX_R,
+};
 
 pub const ID_RESET_GLASS: u32 = 400;
 pub const ID_THICKNESS: u32 = 401;
@@ -304,25 +307,10 @@ pub fn paint_content(
         text_aligned(g, te, value, TextRole::Meta, 1, v.x, v.y, v.w, theme::MUTED)?;
         let active = st.hover == Some(*id) || st.pressed == Some(*id);
         let track = geo.glass_tracks[i];
-        fill(g, track.x, track.y, track.w, track.h, 2.0, theme::TRACK)?;
-        let fill_w = (track.w * frac).clamp(0.0, track.w);
-        if fill_w > 0.0 {
-            fill(g, track.x, track.y, fill_w.max(4.0), track.h, 2.0, accent)?;
-        }
+        let fill_w = slider_track(g, track, *frac, accent)?;
         let d = if active { 17.0 } else { 15.0 };
-        let cx = track.x + fill_w;
-        let ty = crate::desk::slider_thumb_top(track.y, d);
-        fill(g, cx - d * 0.5, ty, d, d, d * 0.5, theme::PANEL)?;
-        stroke(
-            g,
-            cx - d * 0.5,
-            ty,
-            d,
-            d,
-            d * 0.5,
-            if active { theme::accent_line(accent) } else { theme::THUMB_LINE },
-            1.0,
-        )?;
+        let border = if active { theme::accent_line(accent) } else { theme::THUMB_LINE };
+        slider_thumb(g, track, track.x + fill_w, d, border)?;
         hits.push(Hit { id: *id, rect: geo.glass_hits[i], clip: None, z: 80 });
     }
 

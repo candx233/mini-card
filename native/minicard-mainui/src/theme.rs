@@ -167,7 +167,9 @@ pub fn contrast(a: Rgb, b: Rgb) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+/// 两个 sRGB 角色色按 `t` 线性混合（四舍五入并夹到 0..=255）。
+/// 主窗所有混色（页面控件、调色板派生）共用这一份实现。
+pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
     (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
 }
@@ -252,11 +254,6 @@ pub fn inner_highlight(g: &Gfx, rect: D2D_RECT_F, radius: f32) -> Result<()> {
 
 /// 主按钮底：accent_ink；文字用白。
 pub fn primary_bg(accent: Rgb) -> Rgb {
-    accent_ink(accent)
-}
-
-/// 次按钮/描边按钮的文字色。
-pub fn secondary_ink(accent: Rgb) -> Rgb {
     accent_ink(accent)
 }
 

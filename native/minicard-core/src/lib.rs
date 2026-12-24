@@ -12,10 +12,14 @@
 //!   · `notify`  —— 系统通知读取（0.1.3 通知卡）：500ms 轮询 + 启动快照去重 + 内存 ring buffer
 //!   · `notify_launch` —— 点通知时复刻 toast 自己的激活（protocol → ShellExecute(launch)）
 //!   · `recycle` —— Windows 回收站：只读查询 / 系统确认清空 / 打开 / 空满状态图标（Dock 常驻条目）
+//!   · `dock_backend` —— Dock 后端纯逻辑：路径/URL 规范化、`.lnk` 解析缓存、`same_app`/`item_running`/`match_key`
+//!   · `icon_cache` —— 图标缓存键、PNG 头校验、HICON → 预乘 BGRA、原子写与普通文件/`.lnk` 的唯一提取器
 //!   · `util`    —— base64 等小工具
 
 pub mod config;
 pub mod data;
+pub mod dock_backend;
+pub mod icon_cache;
 pub mod media;
 pub mod notify;
 pub mod notify_launch;

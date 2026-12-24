@@ -470,7 +470,7 @@ fn autostart_set(on: bool) -> Result<bool, String> {
 // ─── 软件更新：查 Release / 自更新（实现在 update.rs）───
 
 /// 把「有新版 / 没有」写回 config：自动检查可能发生在设置页打开之前，
-/// 落盘后等原生主窗下一拍 `refresh()` 或用户进设置页时还看得到。
+/// 落盘后由原生主窗在下次读取配置/进入设置页时显示。
 fn persist_pending_update(info: &serde_json::Value) {
     let has_new = info
         .get("has_new")
@@ -893,11 +893,6 @@ fn sync_cards(cfg: &Config) {
         ensure_native_cards(cfg);
     }
 }
-
-/// Dock 配置同步入口（native_main 直接调用）。
-/// 原生 Dock 没有本进程的窗口需要同步：保留这个入口是为了 native_main 的调用链，
-/// 0.1.7 纯 Win32 壳若需要重启绘制进程，在这里加。
-fn sync_dock(_cfg: &Config) {}
 
 /// 把主窗口叫回来。托盘左键单击、菜单「显示主窗口」共用这一条。
 /// 0.1.6 起主界面只有原生一条路：`native_main` 窗口常驻（关闭到托盘只是 hide），

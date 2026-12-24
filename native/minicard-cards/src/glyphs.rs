@@ -13,16 +13,12 @@
 //! 半个设备像素（取整盒边/对齐描边栅格所致）。
 
 use minicard_core::sysstatus::{is_low_battery, volume_tier, NetState, PowerState};
-use minicard_draw::color::Palette;
+use minicard_draw::color::{with_alpha, Palette};
 use minicard_draw::paint::{fill_path, fill_round, push_opacity, set_color, stroke_path};
 use minicard_draw::path::Path;
 use minicard_shell::gfx::Gfx;
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
-
-fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { a: c.a * a, ..c }
-}
 
 // ───────────────────────── 设备像素吸附辅助（纯几何） ─────────────────────────
 
@@ -63,10 +59,6 @@ impl PixelGrid {
         self.to_device(dip).round().max(0.0)
     }
 
-    /// 把一个坐标吸到最近的整设备像素边界，返回逻辑坐标。
-    pub fn snap_boundary(self, dip: f32) -> f32 {
-        self.to_dip(self.to_device(dip).round())
-    }
 }
 
 /// 屏幕空间里一个以整设备像素为边界的图标盒（`left/top/w/h` 都是设备像素）。
@@ -1215,7 +1207,7 @@ mod tests {
                     let dev = g.to_device(logical);
                     assert!(approx(dev, logical * dpi / 96.0 * scale));
                     assert!(approx(g.to_dip(dev), logical));
-                    let snapped = g.snap_boundary(logical);
+                    let snapped = g.to_dip(g.to_device(logical).round());
                     assert!(on_grid(snapped, g), "{logical} -> {snapped} 应落整设备像素");
                     assert!(
                         (g.to_device(snapped) - dev).abs() <= 0.5001,

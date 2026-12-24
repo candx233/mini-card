@@ -1,10 +1,11 @@
-//! Dock 后端（0.1.2）：图标提取缓存 / 启动 / 运行态。
+//! Dock 外壳后端：条目图标入口 / 启动 / 运行态窗口枚举胶水。
 //!
-//! 以下数据链路均在 0.1.2 的真机 spike 中验过（当时的记录与一键复跑脚本未入库）：
-//! · 图标：SHGetFileInfoW → SHGetImageList(JUMBO/EXTRALARGE/LARGE) → IImageList::GetIcon
-//!   → DrawIconEx 到 32bpp DIB（BI_BITFIELDS + alpha 掩码）→ 反预乘 → PNG。
-//!   ⚠️ 路径**必须反斜杠**（正斜杠一律返回 0）；DIB 是**预乘 alpha**；
-//!   个别应用的 256 帧是坏的（实测 FinalShell 只有左上角一小块）→ 覆盖 <8% 逐档退化。
+//! 纯规则（路径/URL 规范化、`.lnk` 目标+参数解析缓存、`same_app` 系统别名/安装树、
+//! `match_key`/`item_running`）统一由 `minicard_core::dock_backend` 提供。
+//! 普通文件/`.lnk` 图标与自绘进程共用 `minicard_core::icon_cache::ensure_file_icon` 的
+//! `PrivateExtractIconsW` 唯一提取器和同一套缓存新鲜度/最小尺寸（≥96px、>4096 字节）规则；
+//! 本模块只保留外壳专属分支（用户自定义 `item.icon`、回收站 stock icon、URL/空路径）以及
+//! 窗口枚举、FFI 守卫、激活/最小化、注册表桌面图标开关等 Win32 胶水。
 //! · 启动：ShellExecuteW（返回值 >32 = 成功）。
 //! · 运行态：EnumWindows 可见顶层窗口（过滤 tool window / DWM cloaked；最小化仍算 —— 与任务栏同口径）。
 
@@ -13,11 +14,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use crate::config::DockItem;
-use windows::Win32 as w;
+#[cfg(test)]
+pub use minicard_core::dock_backend::same_app;
+pub use minicard_core::dock_backend::{
+    is_url, item_running, lnk_target, match_key, match_key_with, normalize_path, resolve_lnk,
+    win_path,
+};
+use minicard_core::icon_cache::ensure_file_icon;
 use windows_sys::Win32 as ws;
-
-/// 逐档退化阈值：非透明像素占比 < 8% 视为「这档是坏的」
-const MIN_COVER: f32 = 8.0;
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -26,47 +30,12 @@ fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// `C:/a/b` → `C:\a\b`（外壳 API 只吃反斜杠）
-pub fn win_path(p: &str) -> String {
-    p.replace('/', "\\")
-}
-
-/// 比较用规范化路径：反斜杠 + 小写（.lnk 解析到目标 exe 的活留到运行态联调时补）
-pub fn normalize_path(p: &str) -> String {
-    win_path(p).trim_end_matches('\\').to_lowercase()
-}
-
-pub fn is_url(p: &str) -> bool {
-    let l = p.trim().to_lowercase();
-    l.starts_with("http://") || l.starts_with("https://")
-}
-
-/// 图标缓存目录：%APPDATA%\mini-card\icons\
-pub fn icons_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("mini-card").join("icons")
-}
-
-fn fnv1a_hex(s: &str) -> String {
-    fnv1a_hex_bytes(s.as_bytes())
-}
-
-/// 字节版 FNV-1a：自定义图标的指纹取**文件内容**（同一张图换个文件名也算同一张）
-fn fnv1a_hex_bytes(b: &[u8]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for x in b {
-        h ^= *x as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
-}
-
 /// 条目图标（PNG 路径）。
 /// · `item.icon` 非空且文件存在 → 直接用（用户自定义）
-/// · 缓存命中（缓存文件比源文件新）→ 直接用
-/// · 否则现提一次；URL / 不存在的路径 → None（原生端落首字母色块；旧 WebView 前端的同名回退已删除）
+/// · 内置回收站 → 系统 stock icon（空桶/满桶槽位，独立键空间）
+/// · URL / 空路径 → None（原生端落首字母色块）
+/// · 普通文件/`.lnk` → 共享 `ensure_file_icon`：缓存须新鲜且 ≥96px、>4096 字节，否则用
+///   `PrivateExtractIconsW` 唯一提取器重提（`PrivateExtractIconsW` 吃不了 `.lnk`，内部先解析到目标 exe）
 pub fn ensure_icon(item: &DockItem) -> Option<PathBuf> {
     if !item.icon.is_empty() {
         let p = PathBuf::from(&item.icon);
@@ -81,187 +50,7 @@ pub fn ensure_icon(item: &DockItem) -> Option<PathBuf> {
     if is_url(&item.path) || item.path.trim().is_empty() {
         return None;
     }
-    let src = PathBuf::from(win_path(&item.path));
-    let cache = icons_dir().join(format!("{}.png", fnv1a_hex(&normalize_path(&item.path))));
-    let fresh = match (std::fs::metadata(&src), std::fs::metadata(&cache)) {
-        (Ok(s), Ok(c)) => match (s.modified(), c.modified()) {
-            (Ok(sm), Ok(cm)) => cm >= sm,
-            _ => true,
-        },
-        (Ok(_), Err(_)) => false,
-        _ => cache.exists(),
-    };
-    if fresh && cache.exists() {
-        return Some(cache);
-    }
-    match extract_icon_png(&item.path, &cache) {
-        Ok(()) => Some(cache),
-        Err(_) => None,
-    }
-}
-
-/// 提取图标 → PNG（三档择优；见文件头注释）
-fn extract_icon_png(path: &str, out: &std::path::Path) -> Result<(), String> {
-    if let Some(dir) = out.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    unsafe {
-        // 外壳图像列表是 COM 对象；已初始化过（S_FALSE）或换过套间都无害
-        let _ = w::System::Com::CoInitializeEx(None, w::System::Com::COINIT_APARTMENTTHREADED);
-
-        let idx = sysicon_index(path)?;
-        let mut got: Vec<(PathBuf, f32, u32)> = Vec::new();
-        let tmp_dir = std::env::temp_dir();
-        for (tag, shil) in [
-            ("256", w::UI::Shell::SHIL_JUMBO),
-            ("48", w::UI::Shell::SHIL_EXTRALARGE),
-            ("32", w::UI::Shell::SHIL_LARGE),
-        ] {
-            let tmp = tmp_dir.join(format!("mc_icon_{}_{}.png", fnv1a_hex(path), tag));
-            match grab_one(idx, shil, &tmp) {
-                Ok((size, cov)) => got.push((tmp, cov, size)),
-                Err(_) => continue,
-            }
-        }
-        let pick = got
-            .iter()
-            .find(|(_, cov, _)| *cov >= MIN_COVER)
-            .or_else(|| got.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap()));
-        let Some((src, _, _)) = pick else {
-            return Err("三档图标全部提取失败".into());
-        };
-        std::fs::copy(src, out).map_err(|e| e.to_string())?;
-        // 清掉临时件
-        for (p, _, _) in &got {
-            let _ = std::fs::remove_file(p);
-        }
-        Ok(())
-    }
-}
-
-/// SHGetFileInfoW 取系统图像列表索引。⚠️ 路径必须反斜杠，正斜杠会返回 0。
-unsafe fn sysicon_index(path: &str) -> Result<i32, String> {
-    let mut sfi = w::UI::Shell::SHFILEINFOW::default();
-    let p = wide(&win_path(path));
-    let r = w::UI::Shell::SHGetFileInfoW(
-        windows::core::PCWSTR(p.as_ptr()),
-        w::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
-        Some(&mut sfi),
-        std::mem::size_of::<w::UI::Shell::SHFILEINFOW>() as u32,
-        w::UI::Shell::SHGFI_SYSICONINDEX,
-    );
-    if r == 0 {
-        return Err(format!(
-            "SHGetFileInfoW 返回 0（err={}）",
-            ws::Foundation::GetLastError()
-        ));
-    }
-    Ok(sfi.iIcon)
-}
-
-/// 取一档图标画到 DIB 并写 PNG，返回 (源边长, 非透明覆盖率%)
-unsafe fn grab_one(idx: i32, shil: u32, out: &std::path::Path) -> Result<(u32, f32), String> {
-    use w::Graphics::Gdi as gdi;
-    use w::UI::Controls as ctl;
-    use w::UI::WindowsAndMessaging as wam;
-
-    let il: ctl::IImageList =
-        w::UI::Shell::SHGetImageList(shil as i32).map_err(|e| e.to_string())?;
-    let hicon = il
-        .GetIcon(idx, ctl::ILD_TRANSPARENT.0)
-        .map_err(|e| e.to_string())?;
-
-    let mut ii = wam::ICONINFO::default();
-    wam::GetIconInfo(hicon, &mut ii).map_err(|e| e.to_string())?;
-    let mut bm = gdi::BITMAP::default();
-    gdi::GetObjectW(
-        ii.hbmColor.into(),
-        std::mem::size_of::<gdi::BITMAP>() as i32,
-        Some(&mut bm as *mut _ as *mut c_void),
-    );
-    let (src_w, src_h) = (bm.bmWidth.max(0) as u32, bm.bmHeight.max(0) as u32);
-    let size = src_w.max(src_h).clamp(16, 512);
-
-    let mut bmi = gdi::BITMAPV5HEADER::default();
-    bmi.bV5Size = std::mem::size_of::<gdi::BITMAPV5HEADER>() as u32;
-    bmi.bV5Width = size as i32;
-    bmi.bV5Height = -(size as i32); // top-down
-    bmi.bV5Planes = 1;
-    bmi.bV5BitCount = 32;
-    bmi.bV5Compression = gdi::BI_BITFIELDS;
-    bmi.bV5RedMask = 0x00FF_0000;
-    bmi.bV5GreenMask = 0x0000_FF00;
-    bmi.bV5BlueMask = 0x0000_00FF;
-    bmi.bV5AlphaMask = 0xFF00_0000;
-
-    let mut bits: *mut c_void = std::ptr::null_mut();
-    let hbmp = gdi::CreateDIBSection(
-        None,
-        &bmi as *const _ as *const gdi::BITMAPINFO,
-        gdi::DIB_RGB_COLORS,
-        &mut bits,
-        None,
-        0,
-    )
-    .map_err(|e| e.to_string())?;
-    let hdc = gdi::CreateCompatibleDC(None);
-    let old = gdi::SelectObject(hdc, hbmp.into());
-    let draw = wam::DrawIconEx(
-        hdc,
-        0,
-        0,
-        hicon,
-        size as i32,
-        size as i32,
-        0,
-        None,
-        wam::DI_NORMAL,
-    );
-    let n = (size * size * 4) as usize;
-    let buf = if draw.is_ok() {
-        std::slice::from_raw_parts(bits as *const u8, n).to_vec()
-    } else {
-        Vec::new()
-    };
-    gdi::SelectObject(hdc, old);
-    let _ = gdi::DeleteObject(hbmp.into());
-    let _ = gdi::DeleteDC(hdc);
-    if !ii.hbmColor.0.is_null() {
-        let _ = gdi::DeleteObject(ii.hbmColor.into());
-    }
-    if !ii.hbmMask.0.is_null() {
-        let _ = gdi::DeleteObject(ii.hbmMask.into());
-    }
-    let _ = wam::DestroyIcon(hicon);
-    draw.map_err(|e| e.to_string())?;
-
-    let cov = if buf.is_empty() {
-        0.0
-    } else {
-        let opaque = buf.chunks_exact(4).filter(|px| px[3] > 8).count();
-        opaque as f32 * 100.0 / (size * size) as f32
-    };
-    save_png(out, size, size, &buf)?;
-    Ok((size, cov))
-}
-
-/// BGRA(DIB，**预乘** alpha) → PNG（直通 alpha：按 a 反预乘）
-fn save_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
-    let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        let a = px[3] as u32;
-        let un = |c: u8| -> u8 {
-            if a > 0 && a < 255 {
-                (((c as u32) * 255 + a / 2) / a).min(255) as u8
-            } else {
-                c
-            }
-        };
-        rgba.extend_from_slice(&[un(px[2]), un(px[1]), un(px[0]), px[3]]);
-    }
-    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("图标缓冲尺寸不符")?;
-    img.save_with_format(path, image::ImageFormat::Png)
-        .map_err(|e| e.to_string())
+    ensure_file_icon(&item.path).ok()
 }
 
 /// ShellExecuteW 启动条目（exe / lnk / 文件夹 / URL）
@@ -499,142 +288,6 @@ unsafe extern "system" fn class_enum_cb(
 
 // ─── D 段：运行态（EnumWindows）+ 激活/最小化 ───
 
-/// 当前线程初始化过 COM 吗（ShellLink 是进程内组件，没初始化会 CO_E_NOTINITIALIZED；COM 是**按线程**的）
-fn ensure_com() {
-    use std::cell::Cell;
-    thread_local! { static DONE: Cell<bool> = const { Cell::new(false) }; }
-    DONE.with(|d| {
-        if !d.get() {
-            use w::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // 已经是别的模式就算了（不影响读 lnk）
-            }
-            d.set(true);
-        }
-    });
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LnkInfo {
-    pub target: String,
-    pub args: String,
-}
-
-/// `.lnk` → 启动目标 + 参数（IShellLinkW；同一次 COM 读取拿到两者，失败 = None）。
-/// 只读快捷方式，不启动、不访问文档内容。
-pub(crate) fn resolve_lnk(path: &str) -> Option<LnkInfo> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<LnkInfo>>>> = OnceLock::new();
-    let p = win_path(path.trim());
-    if !p.to_lowercase().ends_with(".lnk") {
-        return None;
-    }
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = p.to_lowercase();
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return v.clone();
-    }
-    ensure_com();
-    let resolved = unsafe {
-        use w::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
-        use w::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
-        use windows::core::{Interface, PCWSTR};
-        let link: Option<IShellLinkW> =
-            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok();
-        link.and_then(|l| {
-            let pf: Option<IPersistFile> = l.cast().ok();
-            pf.and_then(|pf| {
-                pf.Load(PCWSTR(wide(&p).as_ptr()), STGM_READ).ok()?;
-                let mut buf = [0u16; 1024];
-                l.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-                    .ok()?;
-                let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                if n == 0 {
-                    return None;
-                }
-                let target = String::from_utf16_lossy(&buf[..n]);
-                let mut abuf = [0u16; 2048];
-                let args = l
-                    .GetArguments(&mut abuf)
-                    .ok()
-                    .map(|_| {
-                        let an = abuf.iter().position(|&c| c == 0).unwrap_or(abuf.len());
-                        String::from_utf16_lossy(&abuf[..an])
-                    })
-                    .unwrap_or_default();
-                Some(LnkInfo { target, args })
-            })
-        })
-    };
-    cache.lock().unwrap().insert(key, resolved.clone());
-    resolved
-}
-
-/// `.lnk` → 目标路径（兼容旧调用）。失败/非 lnk = None。
-pub fn lnk_target(path: &str) -> Option<String> {
-    resolve_lnk(path).map(|x| x.target)
-}
-
-/// 运行态比对用的键：`.lnk` 先解析到目标 exe，再统一成反斜杠 + 小写。
-/// （`normalize_path` 是纯路径归一，不动 lnk —— 图标缓存名依赖它的稳定性）
-pub fn match_key(path: &str) -> String {
-    let p = path.trim();
-    if p.is_empty() || p.eq_ignore_ascii_case(minicard_core::config::RECYCLE_BIN_PATH) {
-        return String::new();
-    }
-    if is_url(p) {
-        return p.to_lowercase();
-    }
-    let target = lnk_target(p).unwrap_or_else(|| p.to_string());
-    normalize_path(&target)
-}
-
-/// 运行态比对：普通应用按**完整路径**比；**系统应用别名**按 exe 文件名比。
-/// 为什么需要后者：Win11 记事本这类「app alias」在 System32 里只有个转发器，
-/// 真实进程是 `C:\Program Files\WindowsApps\…\Notepad.exe`（实测：条目 System32\notepad.exe
-/// ↔ 进程 WindowsApps\Microsoft.WindowsNotepad_11.2607…\Notepad.exe），只比全路径会
-/// 「明明开着却永远显示未运行、点了再开一个」。放宽只针对**条目侧**是系统别名的情况，
-/// 普通目录下的同名 exe 一律不算（别把 D:\tools\b\app.exe 当成自己的）
-fn same_app(item_key: &str, exe: &str) -> bool {
-    fn base(p: &str) -> &str {
-        p.rsplit('\\').next().unwrap_or(p)
-    }
-    if item_key == exe {
-        return true;
-    }
-    let sys_like =
-        |p: &str| p.starts_with("c:\\windows\\system32\\") || p.contains("\\windowsapps\\");
-    // ② 系统应用别名（Win11 记事本）：只认文件名
-    if sys_like(item_key) && base(item_key) == base(exe) {
-        return true;
-    }
-    // ③ **同一安装树**：launcher 型应用的窗口常常不是它自己的进程画的 ——
-    //    Steam 条目是 `G:\steam\Steam.exe`，真正有窗口的是 `G:\steam\bin\cef\…\steamwebhelper.exe`；
-    //    战网/WeGame/Uplay 同理（launcher + 渲染子进程）。判据：条目 exe 的目录是窗口 exe 的路径前缀，
-    //    且下一字符是反斜杠。⚠️ 系统目录不参与（否则 System32 下任何进程都能认成记事本）。
-    if !sys_like(item_key) {
-        if let Some((dir, _)) = item_key.rsplit_once('\\') {
-            if dir.len() > 6
-                && exe.len() > dir.len() + 1
-                && exe.starts_with(dir)
-                && exe.as_bytes().get(dir.len()) == Some(&b'\\')
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// 该条目现在算「运行中」吗（拿一份 running 集合问，省得每条都重扫窗口）
-pub fn item_running(item_key: &str, running: &std::collections::HashSet<String>) -> bool {
-    !item_key.is_empty()
-        && running
-            .iter()
-            .any(|exe| exe != item_key && same_app(item_key, exe) || exe == item_key)
-}
-
 /// 可见顶层窗口 → (hwnd, exe 小写)。D1 的「运行中」与 D2 的「找目标窗口」共用同一份枚举
 fn visible_windows() -> Vec<(isize, String)> {
     let mut rows: Vec<(isize, String)> = Vec::new();
@@ -733,6 +386,7 @@ pub fn running_set() -> std::collections::HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minicard_core::icon_cache::fnv1a_hex;
 
     #[test]
     fn path_normalize_and_url() {
@@ -787,6 +441,40 @@ mod tests {
         assert!(item_running("c:\\windows\\system32\\notepad.exe", &set));
         assert!(!item_running("c:\\other\\notepad.exe", &set));
         assert!(!item_running("", &set));
+    }
+
+    #[test]
+    fn ensure_icon_keeps_custom_icon_and_rejects_url_or_empty_before_cache() {
+        let custom = std::env::temp_dir().join(format!(
+            "mc_dock_custom_icon_{}_{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&custom, b"fixture").unwrap();
+        let item = DockItem {
+            path: "https://example.com/should-not-be-used".into(),
+            icon: custom.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert_eq!(ensure_icon(&item), Some(custom.clone()));
+        let _ = std::fs::remove_file(&custom);
+        // 自定义图标路径不存在时落回普通分支：URL/空路径仍返回 None。
+        let missing_icon = DockItem {
+            path: "https://example.com/app".into(),
+            icon: custom.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert_eq!(ensure_icon(&missing_icon), None);
+        assert_eq!(
+            ensure_icon(&DockItem {
+                path: "   ".into(),
+                ..Default::default()
+            }),
+            None
+        );
     }
 
     /// 可注入 panic：两个 EnumWindows 类回调各自在回调内吞掉 panic，返回继续枚举。

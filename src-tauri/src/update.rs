@@ -92,6 +92,11 @@ pub fn fetch_latest_release() -> Result<serde_json::Value, String> {
 /// 查一次：有新版回 has_new=true（界面用）
 pub fn check(current: &str) -> Result<serde_json::Value, String> {
     let v = fetch_latest_release()?;
+    Ok(summarize_release(current, &v))
+}
+
+/// 把 GitHub Release JSON 收敛成界面需要的字段（纯函数，不联网，便于单测）。
+fn summarize_release(current: &str, v: &serde_json::Value) -> serde_json::Value {
     let tag = str_field(&v, "tag_name");
     let url = str_field(&v, "html_url");
     let notes = str_field(&v, "body")
@@ -117,7 +122,7 @@ pub fn check(current: &str) -> Result<serde_json::Value, String> {
         .unwrap_or(0);
     let has_manifest = assets.iter().any(|a| str_field(a, "name") == "latest.json");
     let has_new = !tag.is_empty() && ver_tuple(&tag) > ver_tuple(current);
-    Ok(serde_json::json!({
+    serde_json::json!({
         "current": current,
         "latest": tag,
         "url": url,
@@ -126,7 +131,7 @@ pub fn check(current: &str) -> Result<serde_json::Value, String> {
         "zip_name": zip_name,
         "zip_size": zip_size,
         "can_update": has_new && has_manifest,
-    }))
+    })
 }
 
 fn emit_progress(progress: ProgressSink<'_>, phase: &str, text: &str, got: u64, total: u64) {
@@ -138,9 +143,6 @@ fn emit_progress(progress: ProgressSink<'_>, phase: &str, text: &str, got: u64, 
 #[derive(serde::Deserialize)]
 struct Manifest {
     version: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    tag: String,
     #[serde(default)]
     asset: String,
     #[serde(default)]
@@ -160,11 +162,16 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
 
 /// 验签：payload = "<version>|<sha256>"
 fn verify_manifest(man: &Manifest) -> Result<(), String> {
+    verify_manifest_with_key(man, PUBKEY_B64)
+}
+
+/// 与 `verify_manifest` 同口径，但信任根由参数注入（单测用固定夹具公钥，不碰生产私钥）。
+fn verify_manifest_with_key(man: &Manifest, trusted_pubkey_b64: &str) -> Result<(), String> {
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-    if !man.pubkey.is_empty() && man.pubkey != PUBKEY_B64 {
+    if !man.pubkey.is_empty() && man.pubkey != trusted_pubkey_b64 {
         return Err("更新清单用的公钥与内置公钥不一致".to_owned());
     }
-    let pk = b64_decode(PUBKEY_B64)?;
+    let pk = b64_decode(trusted_pubkey_b64)?;
     let pk: [u8; 32] = pk
         .as_slice()
         .try_into()
@@ -334,6 +341,22 @@ fn park_current_exe(exe: &Path) -> Result<PathBuf, String> {
 
 fn swap_and_restart(exe: &Path, tmp: &Path) -> Result<(), String> {
     let dir = exe.parent().ok_or("拿不到程序目录")?.to_path_buf();
+    let _parked = replace_exe_files(exe, tmp)?;
+    // 启动新版（带 --after-update：它在拿单实例锁时会多等一会儿，等本进程退出）
+    let started = std::process::Command::new(exe)
+        .arg(ARG_AFTER_UPDATE)
+        .current_dir(&dir)
+        .spawn();
+    match started {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("更新已就位，但启动新版失败（手动双击即可）：{e}")),
+    }
+}
+
+/// 替换文件本身（不启动新进程，便于用临时目录单测正常/回滚路径）：备份旧 exe → 写入新 exe →
+/// 仅当目标目录本来就有说明书时覆盖它。返回被改名的旧 exe 备份路径。
+fn replace_exe_files(exe: &Path, tmp: &Path) -> Result<PathBuf, String> {
+    let dir = exe.parent().ok_or("拿不到程序目录")?.to_path_buf();
     let new_exe = tmp.join("mini-card.exe");
     let parked = park_current_exe(exe)?;
     // 复制新 exe 到原路径；失败要回滚
@@ -347,15 +370,7 @@ fn swap_and_restart(exe: &Path, tmp: &Path) -> Result<(), String> {
     if dst_txt.exists() && src_txt.exists() {
         let _ = std::fs::copy(&src_txt, &dst_txt);
     }
-    // 启动新版（带 --after-update：它在拿单实例锁时会多等一会儿，等本进程退出）
-    let started = std::process::Command::new(exe)
-        .arg(ARG_AFTER_UPDATE)
-        .current_dir(&dir)
-        .spawn();
-    match started {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("更新已就位，但启动新版失败（手动双击即可）：{e}")),
-    }
+    Ok(parked)
 }
 
 // ─── 主流程 ───
@@ -447,6 +462,11 @@ pub fn install(progress: ProgressSink<'_>) -> Result<(), String> {
 }
 
 /// 启动时清理上一轮更新留下的 mini-card.old*.exe（旧进程刚退出的那会儿还锁着，删不掉就留着）
+fn is_old_exe_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.starts_with("mini-card.old") && name.ends_with(".exe")
+}
+
 pub fn cleanup_old_exes() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -456,9 +476,541 @@ pub fn cleanup_old_exes() {
         return;
     };
     for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_lowercase();
-        if name.starts_with("mini-card.old") && name.ends_with(".exe") {
+        let raw_name = e.file_name();
+        let name = raw_name.to_string_lossy();
+        if is_old_exe_name(&name) {
             let _ = std::fs::remove_file(e.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+
+    use super::*;
+
+    /// 单测临时目录：`%TEMP%` 下按进程 + 序号隔离，Drop 时清理；不碰用户配置/程序目录。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mini-card-update-test-{}-{tag}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("创建单测临时目录");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 固定测试夹具私钥（仅单测；与发布私钥/内置公钥无关）。
+    fn fixture_signing_key() -> SigningKey {
+        SigningKey::from_bytes(&[0x42u8; 32])
+    }
+
+    fn fixture_pubkey_b64(sk: &SigningKey) -> String {
+        STANDARD.encode(sk.verifying_key().to_bytes())
+    }
+
+    fn fixture_manifest(version: &str, sha256: &str, sk: &SigningKey, pubkey: &str) -> Manifest {
+        let payload = format!("{version}|{sha256}");
+        Manifest {
+            version: version.to_owned(),
+            asset: String::new(),
+            size: 0,
+            sha256: sha256.to_owned(),
+            sig: STANDARD.encode(sk.sign(payload.as_bytes()).to_bytes()),
+            pubkey: pubkey.to_owned(),
+        }
+    }
+
+    fn sha_fixture() -> String {
+        "ab".repeat(32)
+    }
+
+    fn fake_exe(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
+        assert!(len >= 2);
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = std::fs::File::create(path).expect("创建 zip 夹具");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in entries {
+            writer.start_file(*name, options).expect("写入 zip 条目");
+            writer.write_all(data).expect("写入 zip 数据");
+        }
+        writer.finish().expect("完成 zip 夹具");
+    }
+
+    #[test]
+    fn version_tuple_orders_tags_like_semver() {
+        assert_eq!(ver_tuple("v0.1.7"), vec![0, 1, 7]);
+        assert_eq!(ver_tuple("V1.2.10"), vec![1, 2, 10]);
+        assert_eq!(ver_tuple("0.2.0"), vec![0, 2, 0]);
+        assert_eq!(ver_tuple("v1.2.3-beta.4"), vec![1, 2, 3, 4]);
+        assert_eq!(ver_tuple("v1..2"), vec![1, 2]);
+        assert!(ver_tuple("v").is_empty());
+        assert!(ver_tuple("").is_empty());
+        assert!(ver_tuple("v0.1.10") > ver_tuple("0.1.9"));
+        assert!(ver_tuple("v0.2.0") > ver_tuple("v0.1.7"));
+        assert!(!(ver_tuple("v0.1.7") > ver_tuple("0.1.7")));
+    }
+
+    #[test]
+    fn base64_decode_trims_whitespace_and_rejects_garbage() {
+        assert_eq!(b64_decode(" aGVsbG8=\n").unwrap(), b"hello");
+        assert!(b64_decode("").unwrap().is_empty());
+        let err = b64_decode("not base64!!").unwrap_err();
+        assert!(err.contains("base64 解码失败"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn str_field_returns_empty_for_missing_or_non_string() {
+        let v = serde_json::json!({"s": "x", "n": 7, "null": null, "arr": []});
+        assert_eq!(str_field(&v, "s"), "x");
+        assert_eq!(str_field(&v, "missing"), "");
+        assert_eq!(str_field(&v, "n"), "");
+        assert_eq!(str_field(&v, "null"), "");
+        assert_eq!(str_field(&v, "arr"), "");
+    }
+
+    #[test]
+    fn embedded_release_pubkey_is_a_valid_32_byte_ed25519_key() {
+        let raw = b64_decode(PUBKEY_B64).expect("内置公钥必须是合法 base64");
+        let bytes: [u8; 32] = raw.as_slice().try_into().expect("内置公钥必须是 32 字节");
+        VerifyingKey::from_bytes(&bytes).expect("内置公钥必须是合法 ed25519 公钥");
+    }
+
+    #[test]
+    fn manifest_signature_accepts_fixture_signed_payload() {
+        let sk = fixture_signing_key();
+        let pk = fixture_pubkey_b64(&sk);
+        let sha = sha_fixture();
+        // 显式声明公钥与留空（旧清单）都接受；信任根始终是参数传入的 pubkey。
+        let explicit = fixture_manifest("0.2.0", &sha, &sk, &pk);
+        verify_manifest_with_key(&explicit, &pk).expect("夹具签名应通过");
+        let mut legacy = fixture_manifest("0.2.0", &sha, &sk, "");
+        legacy.pubkey.clear();
+        verify_manifest_with_key(&legacy, &pk).expect("空 pubkey 字段沿用内置信任根");
+    }
+
+    #[test]
+    fn manifest_signature_rejects_tampered_payload_and_wrong_key() {
+        let sk = fixture_signing_key();
+        let pk = fixture_pubkey_b64(&sk);
+        let sha = sha_fixture();
+
+        let mut tampered_sha = fixture_manifest("0.2.0", &sha, &sk, "");
+        tampered_sha.sha256 = "cd".repeat(32);
+        assert_eq!(
+            verify_manifest_with_key(&tampered_sha, &pk).unwrap_err(),
+            "签名校验失败：更新包不是官方签名（可能被篡改）"
+        );
+
+        let mut tampered_version = fixture_manifest("0.2.0", &sha, &sk, "");
+        tampered_version.version = "0.2.1".into();
+        assert_eq!(
+            verify_manifest_with_key(&tampered_version, &pk).unwrap_err(),
+            "签名校验失败：更新包不是官方签名（可能被篡改）"
+        );
+
+        let other_sk = SigningKey::from_bytes(&[0x24u8; 32]);
+        let forged = fixture_manifest("0.2.0", &sha, &other_sk, "");
+        assert_eq!(
+            verify_manifest_with_key(&forged, &pk).unwrap_err(),
+            "签名校验失败：更新包不是官方签名（可能被篡改）"
+        );
+    }
+
+    #[test]
+    fn manifest_validation_rejects_pubkey_mismatch_and_malformed_fields() {
+        let sk = fixture_signing_key();
+        let pk = fixture_pubkey_b64(&sk);
+        let sha = sha_fixture();
+
+        let mut mismatch = fixture_manifest("0.2.0", &sha, &sk, "AAAA");
+        assert_eq!(
+            verify_manifest_with_key(&mismatch, &pk).unwrap_err(),
+            "更新清单用的公钥与内置公钥不一致"
+        );
+        mismatch.pubkey = pk.clone();
+        assert!(verify_manifest_with_key(&mismatch, &pk).is_ok());
+
+        let mut bad_b64 = fixture_manifest("0.2.0", &sha, &sk, &pk);
+        bad_b64.sig = "%%% not base64 %%%".into();
+        assert!(verify_manifest_with_key(&bad_b64, &pk)
+            .unwrap_err()
+            .contains("base64 解码失败"));
+
+        let mut short_sig = fixture_manifest("0.2.0", &sha, &sk, &pk);
+        short_sig.sig = STANDARD.encode([0u8; 10]);
+        assert!(
+            verify_manifest_with_key(&short_sig, &pk)
+                .unwrap_err()
+                .starts_with("签名格式不对："),
+            "短签名应被拒绝为格式不对"
+        );
+
+        let good = fixture_manifest("0.2.0", &sha, &sk, "");
+        assert!(verify_manifest_with_key(&good, "AAAA")
+            .unwrap_err()
+            .contains("内置公钥长度不对"));
+    }
+
+    #[test]
+    fn production_verify_manifest_uses_embedded_key_not_fixture_key() {
+        let sk = fixture_signing_key();
+        let fixture_pk = fixture_pubkey_b64(&sk);
+        // 声明为夹具公钥会被内置公钥一致性检查拦住；留空则栽在验签上。
+        let declares_fixture = fixture_manifest("0.2.0", &sha_fixture(), &sk, &fixture_pk);
+        assert_eq!(
+            verify_manifest(&declares_fixture).unwrap_err(),
+            "更新清单用的公钥与内置公钥不一致"
+        );
+        let silent = fixture_manifest("0.2.0", &sha_fixture(), &sk, "");
+        assert_eq!(
+            verify_manifest(&silent).unwrap_err(),
+            "签名校验失败：更新包不是官方签名（可能被篡改）"
+        );
+    }
+
+    #[test]
+    fn summarize_release_picks_zip_and_requires_manifest_for_update() {
+        let release = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://example.invalid/releases/v0.2.0",
+            "body": "第一行更新说明\n第二行不显示",
+            "assets": [
+                {"name": "MiniCard-v0.2.0.zip", "size": 12345},
+                {"name": "latest.json", "size": 999},
+                {"name": "other.zip", "size": 1}
+            ]
+        });
+        let info = summarize_release("0.1.7", &release);
+        assert_eq!(info["current"], "0.1.7");
+        assert_eq!(info["latest"], "v0.2.0");
+        assert_eq!(info["url"], "https://example.invalid/releases/v0.2.0");
+        assert_eq!(info["notes"], "第一行更新说明");
+        assert_eq!(info["zip_name"], "MiniCard-v0.2.0.zip");
+        assert_eq!(info["zip_size"], 12345);
+        assert_eq!(info["has_new"], true);
+        assert_eq!(info["can_update"], true);
+
+        // 已是最新 / 旧 tag：没有新版，也不能更新。
+        for current in ["0.2.0", "v0.2.0", "0.2.0-beta", "0.3.0"] {
+            let info = summarize_release(current, &release);
+            assert_eq!(info["has_new"], false, "current={current}");
+            assert_eq!(info["can_update"], false, "current={current}");
+        }
+
+        // zip 匹配大小写不敏感但保留原名；缺 latest.json 时只能提示有新版、不可自动更新。
+        let no_manifest = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "assets": [{"name": "MiniCard.ZIP", "size": 42}]
+        });
+        let info = summarize_release("0.1.7", &no_manifest);
+        assert_eq!(info["zip_name"], "MiniCard.ZIP");
+        assert_eq!(info["zip_size"], 42);
+        assert_eq!(info["has_new"], true);
+        assert_eq!(info["can_update"], false);
+        assert_eq!(info["notes"], "");
+        assert_eq!(info["url"], "");
+    }
+
+    #[test]
+    fn summarize_release_handles_missing_or_malformed_metadata() {
+        let empty = summarize_release("0.1.7", &serde_json::json!({}));
+        assert_eq!(empty["latest"], "");
+        assert_eq!(empty["zip_name"], "");
+        assert_eq!(empty["zip_size"], 0);
+        assert_eq!(empty["has_new"], false);
+        assert_eq!(empty["can_update"], false);
+
+        let malformed = summarize_release(
+            "0.1.7",
+            &serde_json::json!({
+                "tag_name": 200,
+                "body": ["not", "a", "string"],
+                "assets": "not-an-array"
+            }),
+        );
+        assert_eq!(malformed["latest"], "");
+        assert_eq!(malformed["notes"], "");
+        assert_eq!(malformed["has_new"], false);
+        assert_eq!(malformed["can_update"], false);
+    }
+
+    #[test]
+    fn sha256_file_matches_known_digest_and_handles_chunks() {
+        let dir = TempDir::new("sha");
+        let abc = dir.path().join("abc.bin");
+        std::fs::write(&abc, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&abc).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // 超过 256KiB 读缓冲：验证分块循环拼出的摘要与整块 SHA-256 相同。
+        let data: Vec<u8> = (0..(256 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        let big = dir.path().join("big.bin");
+        std::fs::write(&big, &data).unwrap();
+        use sha2::{Digest, Sha256};
+        let expected = format!("{:x}", Sha256::digest(&data));
+        assert_eq!(sha256_file(&big).unwrap(), expected);
+
+        let err = sha256_file(&dir.path().join("missing.bin")).unwrap_err();
+        assert!(err.contains("打开下载文件失败"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn dir_writable_accepts_temp_dir_and_rejects_missing_or_file_paths() {
+        let dir = TempDir::new("writable");
+        assert!(dir_writable(dir.path()));
+        // 探测文件必须被清掉，不在用户目录留垃圾。
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".mc-write-test-"))
+            .collect();
+        assert!(leftovers.is_empty(), "残留探测文件：{leftovers:?}");
+        assert!(!dir_writable(&dir.path().join("does-not-exist")));
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!dir_writable(&file));
+    }
+
+    #[test]
+    fn old_exe_name_matches_only_backup_executables() {
+        for name in ["mini-card.old.exe", "mini-card.old1.exe", "MINI-CARD.OLD2.EXE"] {
+            assert!(is_old_exe_name(name), "{name} 应识别为旧版备份");
+        }
+        for name in [
+            "mini-card.exe",
+            "mini-card.old.exe.bak",
+            "mini-card.old.txt",
+            "other.old.exe",
+            "",
+        ] {
+            assert!(!is_old_exe_name(name), "{name} 不应被当作旧版备份");
+        }
+    }
+
+    #[test]
+    fn park_current_exe_backs_up_and_skips_locked_or_blocked_names() {
+        let dir = TempDir::new("park");
+        let exe = dir.path().join("mini-card.exe");
+        std::fs::write(&exe, b"old-binary").unwrap();
+        let stale = dir.path().join("mini-card.old.exe");
+        std::fs::write(&stale, b"stale").unwrap();
+        let parked = park_current_exe(&exe).unwrap();
+        assert_eq!(parked, stale);
+        assert!(!exe.exists());
+        assert_eq!(std::fs::read(&parked).unwrap(), b"old-binary");
+
+        // 首选名被目录占住（remove_file 删不掉）时，退到 mini-card.old1.exe。
+        let dir2 = TempDir::new("park-blocked");
+        let exe2 = dir2.path().join("mini-card.exe");
+        std::fs::write(&exe2, b"old-binary-2").unwrap();
+        let blocked = dir2.path().join("mini-card.old.exe");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), b"x").unwrap();
+        let parked2 = park_current_exe(&exe2).unwrap();
+        assert_eq!(parked2, dir2.path().join("mini-card.old1.exe"));
+        assert_eq!(std::fs::read(&parked2).unwrap(), b"old-binary-2");
+
+        // 当前 exe 不存在：8 个候选都失败后返回带原因的错误。
+        let missing = dir2.path().join("missing.exe");
+        let err = park_current_exe(&missing).unwrap_err();
+        assert!(err.starts_with("无法给当前程序让位（"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn replace_exe_files_swaps_binary_and_only_overwrites_existing_manual() {
+        let dir = TempDir::new("replace");
+        let install = dir.path().join("install");
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = install.join("mini-card.exe");
+        std::fs::write(&exe, b"old-binary").unwrap();
+        std::fs::write(install.join("使用说明.txt"), b"old-manual").unwrap();
+        std::fs::write(tmp.join("mini-card.exe"), b"new-binary").unwrap();
+        std::fs::write(tmp.join("使用说明.txt"), b"new-manual").unwrap();
+
+        let parked = replace_exe_files(&exe, &tmp).unwrap();
+        assert_eq!(parked, install.join("mini-card.old.exe"));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new-binary");
+        assert_eq!(std::fs::read(&parked).unwrap(), b"old-binary");
+        assert_eq!(std::fs::read(install.join("使用说明.txt")).unwrap(), b"new-manual");
+
+        // 目标目录本来没有说明书：不硬塞一份。
+        let dir2 = TempDir::new("replace-no-manual");
+        let exe2 = dir2.path().join("mini-card.exe");
+        let tmp2 = dir2.path().join("tmp");
+        std::fs::create_dir_all(&tmp2).unwrap();
+        std::fs::write(&exe2, b"old").unwrap();
+        std::fs::write(tmp2.join("mini-card.exe"), b"new").unwrap();
+        std::fs::write(tmp2.join("使用说明.txt"), b"new-manual").unwrap();
+        replace_exe_files(&exe2, &tmp2).unwrap();
+        assert!(!dir2.path().join("使用说明.txt").exists());
+
+        // 新包没带说明书：已有的目标说明书保持原样（复制失败被忽略是有意的）。
+        let dir3 = TempDir::new("replace-old-manual");
+        let exe3 = dir3.path().join("mini-card.exe");
+        let tmp3 = dir3.path().join("tmp");
+        std::fs::create_dir_all(&tmp3).unwrap();
+        std::fs::write(&exe3, b"old").unwrap();
+        std::fs::write(dir3.path().join("使用说明.txt"), b"keep-manual").unwrap();
+        std::fs::write(tmp3.join("mini-card.exe"), b"new").unwrap();
+        replace_exe_files(&exe3, &tmp3).unwrap();
+        assert_eq!(std::fs::read(dir3.path().join("使用说明.txt")).unwrap(), b"keep-manual");
+        assert_eq!(std::fs::read(&exe3).unwrap(), b"new");
+    }
+
+    #[test]
+    fn replace_exe_files_rolls_back_when_new_binary_is_missing() {
+        let dir = TempDir::new("replace-fail");
+        let exe = dir.path().join("mini-card.exe");
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&exe, b"old-binary").unwrap();
+        let err = replace_exe_files(&exe, &tmp).unwrap_err();
+        assert!(err.starts_with("写入新程序失败（已回滚）："), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-binary");
+        assert!(!dir.path().join("mini-card.old.exe").exists());
+    }
+
+    #[test]
+    fn replace_exe_files_reports_park_failure_without_consuming_payload() {
+        let dir = TempDir::new("replace-park-fail");
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("mini-card.exe"), b"new-binary").unwrap();
+        let err = replace_exe_files(&dir.path().join("missing.exe"), &tmp).unwrap_err();
+        assert!(err.starts_with("无法给当前程序让位（"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(tmp.join("mini-card.exe")).unwrap(), b"new-binary");
+    }
+
+    #[test]
+    fn extract_unpacks_exe_and_manual_and_ignores_other_entries() {
+        let dir = TempDir::new("extract-ok");
+        let zip = dir.path().join("pkg.zip");
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let exe_bytes = fake_exe(1024 * 1024);
+        write_zip(
+            &zip,
+            &[
+                ("MiniCard-v0.2.0/", b""),
+                ("MiniCard-v0.2.0/other.bin", b"ignored"),
+                ("MiniCard-v0.2.0/mini-card.exe", &exe_bytes),
+                ("MiniCard-v0.2.0/使用说明.txt", b"manual-text"),
+            ],
+        );
+        let (exe, txt) = extract(&zip, &out).unwrap();
+        assert_eq!(exe, out.join("mini-card.exe"));
+        assert_eq!(txt, out.join("使用说明.txt"));
+        assert_eq!(std::fs::read(&exe).unwrap(), exe_bytes);
+        assert_eq!(std::fs::read(&txt).unwrap(), b"manual-text");
+        assert!(!out.join("other.bin").exists());
+    }
+
+    #[test]
+    fn extract_matches_names_case_insensitively_and_defaults_missing_manual() {
+        let dir = TempDir::new("extract-case");
+        let zip = dir.path().join("pkg.zip");
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let exe_bytes = fake_exe(1024 * 1024);
+        write_zip(
+            &zip,
+            &[
+                ("Release/MINI-CARD.EXE", &exe_bytes),
+                ("Release/README.TXT", b"readme"),
+            ],
+        );
+        let (exe, txt) = extract(&zip, &out).unwrap();
+        assert_eq!(exe, out.join("mini-card.exe"));
+        assert_eq!(txt, out.join("README.TXT"));
+        assert_eq!(std::fs::read(&exe).unwrap(), exe_bytes);
+        assert_eq!(std::fs::read(&txt).unwrap(), b"readme");
+
+        // 没有说明书：返回默认路径但不要求文件存在。
+        let dir2 = TempDir::new("extract-no-txt");
+        let zip2 = dir2.path().join("pkg.zip");
+        let out2 = dir2.path().join("out");
+        std::fs::create_dir_all(&out2).unwrap();
+        write_zip(&zip2, &[("MiniCard/mini-card.exe", &fake_exe(1024 * 1024))]);
+        let (exe2, txt2) = extract(&zip2, &out2).unwrap();
+        assert_eq!(exe2, out2.join("mini-card.exe"));
+        assert_eq!(txt2, out2.join("使用说明.txt"));
+        assert!(!txt2.exists());
+    }
+
+    #[test]
+    fn extract_rejects_missing_and_invalid_payloads() {
+        let dir = TempDir::new("extract-bad");
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let no_exe = dir.path().join("no-exe.zip");
+        write_zip(&no_exe, &[("MiniCard/使用说明.txt", b"manual")]);
+        assert_eq!(extract(&no_exe, &out).unwrap_err(), "更新包里没有 mini-card.exe");
+
+        // 小于 1024 字节或非 MZ：伪装成可执行文件。
+        let tiny = dir.path().join("tiny.zip");
+        write_zip(&tiny, &[("MiniCard/mini-card.exe", &fake_exe(10))]);
+        assert_eq!(extract(&tiny, &out).unwrap_err(), "更新包里的 exe 不是可执行文件");
+
+        let not_mz = dir.path().join("not-mz.zip");
+        write_zip(&not_mz, &[("MiniCard/mini-card.exe", &vec![0x7fu8; 1024 * 1024])]);
+        assert_eq!(extract(&not_mz, &out).unwrap_err(), "更新包里的 exe 不是可执行文件");
+
+        // 1024 字节 ≤ 体积 < 1MB：MZ 头合法但体积异常。
+        let small = dir.path().join("small.zip");
+        write_zip(&small, &[("MiniCard/mini-card.exe", &fake_exe(1024))]);
+        assert_eq!(
+            extract(&small, &out).unwrap_err(),
+            "更新包里的 exe 体积异常（小于 1MB）"
+        );
+        let just_under = dir.path().join("just-under.zip");
+        write_zip(
+            &just_under,
+            &[("MiniCard/mini-card.exe", &fake_exe(1024 * 1024 - 1))],
+        );
+        assert_eq!(
+            extract(&just_under, &out).unwrap_err(),
+            "更新包里的 exe 体积异常（小于 1MB）"
+        );
+
+        let corrupt = dir.path().join("corrupt.zip");
+        std::fs::write(&corrupt, b"not a zip file").unwrap();
+        assert!(extract(&corrupt, &out)
+            .unwrap_err()
+            .contains("解析 zip 失败"));
     }
 }

@@ -145,7 +145,7 @@ impl Style {
 }
 
 /// 文字叶子：只描述「要排什么」，怎么排交给 `Measurer`。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextSpec {
     pub s: String,
     pub size: f32,
@@ -172,6 +172,28 @@ impl TextSpec {
             weight: 400,
             wrap: false,
             align: 0,
+            tabular: false,
+            spacing_em: 0.0,
+        }
+    }
+
+    /// 单行 UI 文案（不换行、非等宽数字、零字距），只指定角色需要的字号/行高/字重/对齐。
+    ///
+    /// 卡片状态面板里的短标签统一走这个构造，避免每处再手写一份七字段字面量。
+    pub fn single_line(
+        s: impl Into<String>,
+        size: f32,
+        line_h: f32,
+        weight: u16,
+        align: u8,
+    ) -> Self {
+        Self {
+            s: s.into(),
+            size,
+            line_h,
+            weight,
+            wrap: false,
+            align,
             tabular: false,
             spacing_em: 0.0,
         }
@@ -593,7 +615,6 @@ mod tests {
     /// 性能卡 240×120 的 k/r 档（与 `Tokens::perf` 同源）
     struct K;
     impl K {
-        const R: f32 = 10.0; // k = 120/192 = 0.625 → 根字号 10
         const PAD_TB: f32 = 4.375;
         const PAD_LR: f32 = 10.0;
         const ROWS_PB: f32 = 2.0;
@@ -797,6 +818,30 @@ mod tests {
         let p = layout(&t, (200.0, 200.0), &mut Fake);
         // 12 + 4 + 18 = 34（Fake：0.6×10×字数）
         assert_close(p.children[0].rect.w, 34.0, "row 内容宽");
+    }
+
+    #[test]
+    fn single_line_spec_sets_weight_align_and_nowrap_defaults() {
+        let spec = TextSpec::single_line("正在扫描 Wi-Fi…", 13.0, 20.0, 600, 2);
+        assert_eq!(spec.s, "正在扫描 Wi-Fi…");
+        assert_eq!((spec.size, spec.line_h, spec.weight, spec.align), (13.0, 20.0, 600, 2));
+        assert!(!spec.wrap);
+        assert!(!spec.tabular);
+        assert_eq!(spec.spacing_em, 0.0);
+        // 与旧面板手写的 TextSpec 字面量逐字段一致。
+        assert_eq!(
+            spec,
+            TextSpec {
+                s: "正在扫描 Wi-Fi…".into(),
+                size: 13.0,
+                line_h: 20.0,
+                weight: 600,
+                wrap: false,
+                align: 2,
+                tabular: false,
+                spacing_em: 0.0,
+            }
+        );
     }
 }
 
