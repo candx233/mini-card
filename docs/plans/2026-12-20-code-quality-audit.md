@@ -6,6 +6,24 @@
 > 范围：104 个 `.rs`（约 8.0 万行，含约 1.8 万行内联测试）+ `tools/verify/` + 构建/文档布局。
 > 方法：源码全量交叉引用、`cargo test` 实跑、对现有 release exe 做字节扫描、Python 统计重复块/长度/依赖锁差异。环境未安装 `cargo clippy`，未做 Clippy 级 lint。
 
+## 实施状态（2026-12-24 追加标注）
+
+> 下方审计原文保留为历史证据；此处只追加各批次的最终实施状态，不改写原审计结论。
+>
+> 图例：✅ 已完成并验收　｜　◐ 主体完成，有明确保留项　｜　⬜ 未做
+
+| 批次 | 状态 | 实施提交 | 说明 |
+|---|---|---|---|
+| **Batch 0：立刻可做的小修** | ✅ 已完成 | `814d4f7` | 一次性保护、空跑测试改 `#[ignore]`/系统字体重标定、发版工具小修与过期注释/Cargo 元数据更新均落地；后续最终门禁 0 failed。 |
+| **Batch 1：release 卫生** | ✅ 代码/工具侧已完成 | `814d4f7` | 建立默认关闭的 `dev-hooks` 边界，probe/取证开关从默认 release 路径移出；`tools/verify/mc_release_scan.py` 及测试落地。按硬约束未重建、未覆盖封存的 0.1.7 release，因此未对旧封存二进制重新做发布级扫描。 |
+| **Batch 2：构建与文档** | ✅ 代码/文档侧已完成 | `814d4f7` | 根 Cargo workspace + 单 lockfile + 统一 lints/release profile；`cargo xtask check/test/build-release/verify` 固化入口；`build.rs` native 新鲜度校验；`docs/README.md`、`docs/development.md`、归档 runbook 与 README 开发说明已补。`src-tauri` 更名仅按计划评估、未实际重命名。新 release 重建/E2E 属发版动作，未执行。 |
+| **Batch 3：去重与边界** | ✅ 已完成并验收 | `4f653ce` | 卡片 chrome/文本工具统一；Dock 纯逻辑与图标缓存/提取共享到 core（含 shell 回退与并发保护）；notify 分组单一模型；live overlay host 与 Gfx 重建材质单点化；`minicard-ui` 删除零调用原语。两轮独立验收与 11 项静态像素探针通过。小保留：`minicard_ui::Rect` 与 `draw::layout::Rect` 两套类型仍并存（被使用的原语保留，未强行统一）。 |
+| **Batch 4：拆巨模块** | ◐ 主体完成，部分深化保留 | `4f653ce`、`c83791b` | `live.rs`、`notify.rs`、`native_main.rs`、`mainui` 的 `desk`/`state`/持久化映射、`core` 的 `sysstatus`/`store` 均已拆成子模块并删大量死 API；`live` 的 13 个 static 收进 `LiveRuntime`，overlay host 与真实窗口测试落地。保留项：① `live/runtime.rs` 的 `run()` 仍约 1,458 行，剩余窗口交互 static 未全量迁入 Runtime；② `MainState` 仍为扁平字段，未拆 persisted/derived/ui/modal 子结构（避免与壳侧约 160 处访问及玻璃体感方案冲突）；③ 未做真实桌面手工验收、未重建 release/E2E。 |
+
+**结论：** Batch 1–3 已完成；Batch 4 的大文件拆分与死代码清理主体已完成，只保留上述两项结构性深化和发布级手工验收。完整改动、测试计数、独立验收关闭项与约束核对见 [代码质量清理总结](../code-quality-cleanup-batches-3-4.md)。
+
+---
+
 ## 0. 基线事实（可复现）
 
 | 清单 | passed | failed | ignored | 备注 |
