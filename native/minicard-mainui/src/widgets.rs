@@ -531,8 +531,8 @@ pub fn chip(
 
 /// 与桌面卡同源的调色板：玻璃厚度 + 文字深浅 + 强调色 + 玻璃深浅（D2/D3）。
 ///
-/// `PreviewData` 桌面卡堆与 Dock 页预览共用这一份构造链；未来玻璃刻度只改
-/// `Palette` 自身与这里传入的档位，不在页面各自拼装。
+/// `PreviewData` 桌面卡堆与 Dock 页预览共用这一份构造链；`glass` 是新厚度档位 0–100，
+/// `Palette::new` 按统一刻度算出浅/深纱透明度，不在页面各自拼装。
 pub fn card_palette(glass: f32, dark_glass: bool, dark_text: bool, accent: Rgb) -> Palette {
     Palette::new(glass, false)
         .with_dark_text(dark_text)

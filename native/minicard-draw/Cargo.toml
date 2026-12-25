@@ -11,6 +11,7 @@ default = []
 dev-hooks = []
 
 [dependencies]
+minicard-core = { workspace = true }
 minicard-shell = { workspace = true }
 windows = { workspace = true, features = [
   "Foundation",
@@ -25,10 +26,6 @@ windows = { workspace = true, features = [
 ] }
 windows-numerics = { workspace = true }
 windows-core = { workspace = true }
-
-[dev-dependencies]
-# 测试要拿「真正产封面字符串的那份编码器」做往返，别自己再造一个
-minicard-core = { workspace = true }
 
 [lints]
 workspace = true

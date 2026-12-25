@@ -6,6 +6,7 @@
 use super::inbox::{intent_name, max_seq, scan_max_seq, seq_of};
 use super::*;
 use crate::config::{CardInstance, CardKind, Config, DockItem, SIZE_VERSION};
+use crate::glass::GlassProfile;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -152,6 +153,12 @@ divider_before = true
         assert_eq!(cfg.settings.glass_alpha, 42);
         assert_eq!(cfg.settings.glass_mode, "acrylic");
         assert_eq!(cfg.settings.glass_blur, 66);
+        assert_eq!(cfg.settings.glass_profile, None, "旧配置迁移后仍无显式新档位（纯兼容数据）");
+        assert_eq!(
+            cfg.settings.effective_glass_profile(),
+            GlassProfile::default(),
+            "旧配置首次被新版读取时走新默认 30/30"
+        );
         assert_eq!(
             cfg.settings.theme, old.settings.theme,
             "theme 是用户选择，拆分迁移原样保留"
@@ -218,7 +225,7 @@ fn shell_never_writes_render_owned_files() {
 
         with_role(Role::Shell, || {
             let mut cfg = Config::load();
-            cfg.settings.glass_blur = 77;
+            cfg.settings.glass_profile = Some(GlassProfile::new(30, 77));
             cfg.cards[0].enabled = false;
             cfg.dock.items.push(DockItem {
                 id: "new".into(),
@@ -239,19 +246,27 @@ fn shell_never_writes_render_owned_files() {
             dock_before,
             "壳不许写 dock.toml"
         );
-        assert_eq!(Config::load().settings.glass_blur, 77, "自己的段要立刻落盘");
+        assert_eq!(
+            Config::load().settings.effective_glass_profile().blur,
+            77,
+            "自己的段要立刻落盘"
+        );
         assert!(max_seq(dir, 0) > stamp_before, "别人的段应变成意图");
         // 绘制进程吃掉意图 → 两边的改动都在
         with_role(Role::Render, || {
             let mut cfg = Config::load();
-            assert_eq!(cfg.settings.glass_blur, 77, "绘制的 load 要看到壳的设置");
+            assert_eq!(
+                cfg.settings.effective_glass_profile().blur,
+                77,
+                "绘制的 load 要看到壳的设置"
+            );
             assert_eq!(poll_inbox(&mut cfg).unwrap(), 2, "两条意图都要生效");
             assert!(cfg.dock.items.iter().any(|i| i.path == "C:\\n.exe"));
         });
         let fin = load();
         assert!(!fin.cards[0].enabled);
         assert!(fin.dock.items.iter().any(|i| i.path == "C:\\n.exe"));
-        assert_eq!(fin.settings.glass_blur, 77);
+        assert_eq!(fin.settings.effective_glass_profile().blur, 77);
     });
 }
 
@@ -619,7 +634,7 @@ fn each_role_only_consumes_its_own_sections() {
         // 反方向：绘制改设置 → 壳吃
         with_role(Role::Render, || {
             let mut cfg = Config::load();
-            cfg.settings.glass_blur = 51;
+            cfg.settings.glass_profile = Some(GlassProfile::new(51, 64));
             cfg.save().unwrap();
             let mut cfg = Config::load();
             assert_eq!(poll_inbox(&mut cfg).unwrap(), 0, "绘制不该吃设置意图");
@@ -627,9 +642,16 @@ fn each_role_only_consumes_its_own_sections() {
         with_role(Role::Shell, || {
             let mut cfg = Config::load();
             assert_eq!(poll_inbox(&mut cfg).unwrap(), 1);
-            assert_eq!(cfg.settings.glass_blur, 51);
+            assert_eq!(
+                cfg.settings.effective_glass_profile(),
+                GlassProfile { thickness: 51, blur: 64 }
+            );
         });
-        assert_eq!(load().settings.glass_blur, 51, "壳落盘后是真值");
+        assert_eq!(
+            load().settings.effective_glass_profile(),
+            GlassProfile { thickness: 51, blur: 64 },
+            "壳落盘后是真值"
+        );
     });
 }
 
@@ -774,7 +796,7 @@ fn ambiguous_dock_ids_never_emit_phantom_intents() {
         // 只改自己的段（触发一次 save），Dock 一个字节都没动
         with_role(Role::Shell, || {
             let mut cfg = Config::load();
-            cfg.settings.glass_blur = 42;
+            cfg.settings.glass_profile = Some(GlassProfile::new(30, 42));
             cfg.save().unwrap();
         });
         assert_eq!(
@@ -935,5 +957,55 @@ fn card_add_intent_applies_once_and_replay_is_idempotent() {
         fs::write(failed.join(format!("{seq3:010}-card-enable.json")), "{}").unwrap();
         assert!(intent_failed(seq3), "failed/ 里有前缀应判失败");
         assert!(!intent_failed(seq1), "别的 seq 不该被误判（seq1={seq1}）");
+    });
+}
+
+/// 新装：内存默认与实际落盘都显式带 `glass_profile`；写入新档位不覆盖旧兼容字段。
+#[test]
+fn new_glass_profile_is_written_explicitly_and_legacy_fields_stay_untouched() {
+    in_dir("glass-profile-save", |dir| {
+        ensure_migrated().unwrap();
+        let mut cfg = Config::load();
+        assert_eq!(cfg.settings.effective_glass_profile(), GlassProfile::default());
+        assert_eq!(
+            cfg.settings.glass_profile,
+            Some(GlassProfile { thickness: 30, blur: 30 }),
+            "新装内存默认必须显式 Some(30/30)"
+        );
+        let fresh_raw = fs::read_to_string(dir.join("settings.toml")).unwrap();
+        assert!(fresh_raw.contains("glass_profile"), "新装 settings.toml 要显式写档位:\n{fresh_raw}");
+        assert!(fresh_raw.contains("thickness = 30") && fresh_raw.contains("blur = 30"));
+
+        cfg.settings.glass_alpha = 111;
+        cfg.settings.glass_blur = 88;
+        cfg.settings.glass_profile = Some(GlassProfile::new(12, 64));
+        cfg.save().unwrap();
+        let raw = fs::read_to_string(dir.join("settings.toml")).unwrap();
+        assert!(raw.contains("glass_alpha = 111"), "旧厚度字段应原样保留供回退");
+        assert!(raw.contains("glass_blur = 88"), "旧模糊字段应原样保留供回退");
+        let back = load();
+        assert_eq!(
+            back.settings.effective_glass_profile(),
+            GlassProfile { thickness: 12, blur: 64 }
+        );
+        assert_eq!((back.settings.glass_alpha, back.settings.glass_blur), (111, 88));
+    });
+}
+
+/// 存量：缺 `glass_profile` 的 settings.toml 读起来有效值为 30/30，且读取不写盘。
+#[test]
+fn legacy_settings_without_profile_load_does_not_write_disk() {
+    in_dir("glass-profile-readonly", |dir| {
+        let raw = "[settings]\nglass_alpha = 120\nglass_blur = 80\ntheme = \"Dark\"\n";
+        fs::write(dir.join("settings.toml"), raw).unwrap();
+        let cfg = load();
+        assert_eq!(cfg.settings.glass_profile, None);
+        assert_eq!(cfg.settings.effective_glass_profile(), GlassProfile::default());
+        assert_eq!((cfg.settings.glass_alpha, cfg.settings.glass_blur), (120, 80));
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.toml")).unwrap(),
+            raw,
+            "Config::load 必须纯读，不能顺手把新默认写回旧配置"
+        );
     });
 }

@@ -25,6 +25,8 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 
+use minicard_core::glass::{lift_tone, FROST_MIN};
+pub use minicard_core::glass::{LIFT_AMPLITUDE, LIFT_OFFSETS_8};
 use windows::core::{implement, interface, HRESULT, HSTRING, PCWSTR, GUID, Interface, Result};
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
@@ -248,22 +250,11 @@ pub const ADAPTIVE_EXPONENT: f32 = 1.1;
 /// 白字 token 对比度验收的统一最坏底（D0 台架实测标定）。
 pub const ADAPTIVE_WORST_BG_Y: f32 = 0.147;
 
-/// 浅玻璃统一曲线（修订八）：`C_out = LIFT_AMPLITUDE·C + LIFT_OFFSETS_8[通道]/255`
-/// （sRGB 编码域；GammaTransfer / ColorMatrix 兜底同一套参数）。
-///
-/// 材质只由玻璃深浅决定，文字颜色只换墨色。修订六/七为了让 dock、卡片、通知面板
-/// 看起来一致，曾把「浅玻璃 + 深字」单独收进霜白 `Frost`（斜率 0.05、偏移 ≈210–222）；
-/// 代价是背板 95% 的壁纸变化被抹平（用户实报「几乎就不透了」），而且切文字颜色时
-/// 浅色底整块换色（用户实报「浅色白字和浅色黑字的浅色底颜色不一样」）。
-///
-/// 本曲线取折中：斜率 0.12 既是透感，也是 dock 与卡片之间的差
-/// （本机壁纸 dock raw≈174/191/219、卡片 raw≈89/97/118，差 ≈100 级 → 背板差 ≈12）。
-/// 偏移按冷白调（B>G>R）锚定：最暗底（纯黑 underlay、纱 α=0）≈(177,180,182)，
-/// 深墨正文对比度 ≈7.9:1、次级 muted ≈5.4:1；纯白 underlay 天花板 ≈(208,210,213)。
-/// 「完全一致」和「透」不可兼得：斜率 0 才完全一致，斜率越大越透。
-pub const LIFT_AMPLITUDE: f32 = 0.12;
-/// 分通道偏移（8bit 口径；除 255 得归一化值）。R/G/B 不同是为了保住冷蓝白。
-pub const LIFT_OFFSETS_8: [f32; 3] = [177.2, 179.8, 182.3];
+/// 浅玻璃 `Lift` 常量与公式的权威定义在 [`minicard_core::glass`]：
+/// `LIFT_AMPLITUDE` / `LIFT_OFFSETS_8` 在那里按旧口径冻结，本模块只重导出保留原路径，
+/// 并用 `lift_tone(m)` 随霜白强度 m 插值。`m=1` 精确等于旧全量 `Lift`
+/// （最暗底≈(177,180,182)、纯白天花板≈(208,210,213)）；m 越小白纱越薄、越接近壁纸本色。
+/// 材质只由玻璃深浅与霜白强度决定，文字颜色仍只换墨色。
 /// 最暗底（纯黑 underlay、纱 α=0）RGB≈(177,180,182) 的 WCAG 相对亮度 Y≈0.4532。
 pub const LIFT_MIN_BG_Y: f32 = 0.4532;
 
@@ -275,18 +266,18 @@ struct Tone {
 }
 
 /// 各背板模式的逐通道曲线参数（唯一来源：GammaTransfer 与 ColorMatrix 兜底都从这里取）。
-fn tone(mode: BackdropMode) -> Tone {
+/// 只有 `Lift` 读取霜白强度 `frost`（即 m）；`Standard`/`Darken` 完全沿用旧参数。
+fn tone(mode: BackdropMode, frost: f32) -> Tone {
     match mode {
-        BackdropMode::Lift => Tone {
-            amp: [LIFT_AMPLITUDE; 3],
-            exp: 1.0,
-            off: [
-                LIFT_OFFSETS_8[0] / 255.0,
-                LIFT_OFFSETS_8[1] / 255.0,
-                LIFT_OFFSETS_8[2] / 255.0,
-            ],
-        },
-        _ => Tone {
+        BackdropMode::Lift => {
+            let t = lift_tone(frost);
+            Tone {
+                amp: t.amp,
+                exp: t.exp,
+                off: t.off,
+            }
+        }
+        BackdropMode::Standard | BackdropMode::Darken => Tone {
             amp: [ADAPTIVE_AMPLITUDE; 3],
             exp: ADAPTIVE_EXPONENT,
             off: [0.0; 3],
@@ -297,8 +288,8 @@ fn tone(mode: BackdropMode) -> Tone {
 /// ColorMatrix 兜底矩阵（lay2：**5 行×4 列、行=输入通道** R/G/B/A/常数，
 /// 列=输出 R/G/B/A，行主序）。限亮版在 D0 台架实测白→107 与理论吻合；
 /// 4×5「输出行」布局在 premultiplied 下工厂成功但画面恒等（静默假成功），禁用。
-fn tone_color_matrix(mode: BackdropMode) -> [f32; 20] {
-    let Tone { amp: a, off: o, .. } = tone(mode);
+fn tone_color_matrix(mode: BackdropMode, frost: f32) -> [f32; 20] {
+    let Tone { amp: a, off: o, .. } = tone(mode, frost);
     [
         a[0], 0.0, 0.0, 0.0, // R 输入 → R 输出
         0.0, a[1], 0.0, 0.0, // G
@@ -549,6 +540,49 @@ impl IGraphicsEffectD2D1Interop_Impl for ColorMatrixNode_Impl {
 
 // ───────────────────────────── 每线程合成器 ─────────────────────────────
 
+/// 工厂缓存键：σ（物理像素）、背板模式、霜白强度 m 缺一不可。
+///
+/// 只按 (σ, mode) 缓存会让「只改白度」的更新拿到旧曲线；m 必须在键里，
+/// 且带小容差以免补间末端的浮点噪声造成无意义重建。
+const FACTORY_SIGMA_TOL_PX: f32 = 0.01;
+const FACTORY_FROST_TOL: f32 = 1e-4;
+
+fn normalize_frost(frost: f32) -> f32 {
+    if frost.is_nan() {
+        FROST_MIN
+    } else {
+        frost.clamp(FROST_MIN, 1.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FactoryKey {
+    sigma_px: f32,
+    mode: BackdropMode,
+    frost: f32,
+}
+
+impl FactoryKey {
+    fn new(sigma_px: f32, mode: BackdropMode, frost: f32) -> Self {
+        let sigma_px = if sigma_px.is_finite() {
+            sigma_px.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            sigma_px,
+            mode,
+            frost: normalize_frost(frost),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && (self.sigma_px - other.sigma_px).abs() <= FACTORY_SIGMA_TOL_PX
+            && (self.frost - other.frost).abs() <= FACTORY_FROST_TOL
+    }
+}
+
 /// 每个线程一个 Compositor（+ 一个 DispatcherQueue，WUC 强制要求）。
 ///
 /// **DispatcherQueue 是硬前置**：没有它 `Compositor::new()` 直接
@@ -562,10 +596,10 @@ struct ThreadCompose {
     /// 必须持有：丢了 DQ 就没了
     #[allow(dead_code)]
     dq: windows::System::DispatcherQueueController,
-    /// 当前 effect factory：键 = (σ 像素, 背板模式)；滑条/起雾/模式改了要重建。
+    /// 当前 effect factory：键 = (σ 像素, 背板模式, 霜白强度 m)；滑条/起雾/模式/白度改了要重建。
     /// 模式进键是必须的 —— 同一 σ 下 Standard 与 Darken 是两支不同的图，
     /// 只按 σ 缓存会让后建的窗口吃错链（D1 验收「重建保模式、无路径退回普通」的根）。
-    factory: RefCell<Option<(f32, BackdropMode, CompositionEffectFactory)>>,
+    factory: RefCell<Option<(FactoryKey, CompositionEffectFactory)>>,
 }
 
 thread_local! {
@@ -600,13 +634,14 @@ pub fn ensure_thread(dxgi: &IDXGIDevice) -> Result<()> {
     })
 }
 
-/// 按 (σ, 模式) 建一支 effect factory。自适应模式的三级链：
+/// 按 (σ, 模式, 霜白强度) 建一支 effect factory。自适应模式的三级链：
 /// GammaTransfer → ColorMatrix(lay2) → Standard，每级失败都记日志后回落，
 /// 绝不黑窗（D0 已实测两级拒绝都在工厂层以 HRESULT 出现）。
 fn build_factory(
     compositor: &Compositor,
     sigma_px: f32,
     mode: BackdropMode,
+    frost: f32,
 ) -> Result<CompositionEffectFactory> {
     unsafe {
         let param: IGraphicsEffectSource =
@@ -622,9 +657,9 @@ fn build_factory(
         if mode == BackdropMode::Standard {
             return compositor.CreateEffectFactory(&blur_eff);
         }
-        // 自适应第一级：GammaTransfer（参数统一来自 `tone`；Lift 为逐通道不同的
-        // amp/off，Darken/Lift 三通道相同；alpha 恒等，ClampOutput=TRUE）
-        let t = tone(mode);
+        // 自适应第一级：GammaTransfer（参数统一来自 `tone`；Lift 随 m 缩放 amp/off，
+        // Darken 三通道相同且不受 m 影响；alpha 恒等，ClampOutput=TRUE）
+        let t = tone(mode, frost);
         let gamma_top: Result<IGraphicsEffect> = (|| {
             let src: IGraphicsEffectSource = blur_eff.clone().cast()?;
             Ok(GammaTransferNode {
@@ -665,7 +700,7 @@ fn build_factory(
             let src: IGraphicsEffectSource = blur_eff.clone().cast()?;
             Ok(ColorMatrixNode {
                 name: HSTRING::from("ToneMatrix"),
-                matrix: tone_color_matrix(mode),
+                matrix: tone_color_matrix(mode, frost),
                 alpha_mode: 1, // D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED
                 clamp: true,
                 source: Some(src),
@@ -698,28 +733,36 @@ fn build_factory(
     }
 }
 
-/// 拿当前 (σ, 模式) 对应的 effect factory（必要时重建）。要求线程合成器已就绪。
-fn factory_for(sigma_px: f32, mode: BackdropMode) -> Result<CompositionEffectFactory> {
+/// 拿当前 (σ, 模式, 霜白强度) 对应的 effect factory（必要时重建）。要求线程合成器已就绪。
+fn factory_for(
+    sigma_px: f32,
+    mode: BackdropMode,
+    frost: f32,
+) -> Result<CompositionEffectFactory> {
     THREAD.with(|slot| {
         let slot = slot.borrow();
         let t = slot.as_ref().expect("WucRoot 存在 ⇒ 线程合成器存在");
         let compositor = t.compositor.clone();
         let mut fac = t.factory.borrow_mut();
-        let need = match fac.as_ref() {
-            Some((s, m, _)) => (*s - sigma_px).abs() > 0.01 || *m != mode,
-            None => true,
-        };
+        let key = FactoryKey::new(sigma_px, mode, frost);
+        let need = fac
+            .as_ref()
+            .is_none_or(|(have, _)| !have.matches(&key));
         if need {
-            let ef = build_factory(&compositor, sigma_px, mode)?;
-            *fac = Some((sigma_px, mode, ef));
+            let ef = build_factory(&compositor, key.sigma_px, key.mode, key.frost)?;
+            *fac = Some((key, ef));
         }
-        Ok(fac.as_ref().expect("刚建好").2.clone())
+        Ok(fac.as_ref().expect("刚建好").1.clone())
     })
 }
 
-/// 从当前 (σ, 模式) 的工厂造一支「背板模糊笔」。
-fn make_backdrop_brush(sigma_px: f32, mode: BackdropMode) -> Result<CompositionEffectBrush> {
-    let factory = factory_for(sigma_px, mode)?;
+/// 从当前 (σ, 模式, 霜白强度) 的工厂造一支「背板模糊笔」。
+fn make_backdrop_brush(
+    sigma_px: f32,
+    mode: BackdropMode,
+    frost: f32,
+) -> Result<CompositionEffectBrush> {
+    let factory = factory_for(sigma_px, mode, frost)?;
     let compositor = THREAD.with(|slot| {
         let slot = slot.borrow();
         Ok::<_, windows::core::Error>(slot.as_ref().expect("线程合成器存在").compositor.clone())
@@ -738,6 +781,15 @@ fn dpi_scale(dpi: f32) -> f32 {
         dpi / 96.0
     } else {
         1.0
+    }
+}
+
+/// DIP → 物理像素 σ 的唯一换算：`sigma_px = sigma_dip × dpi/96`（保持旧 DPR 口径）。
+fn sigma_px_from_dip(sigma_dip: f32, dpi: f32) -> f32 {
+    if sigma_dip.is_finite() {
+        sigma_dip.max(0.0) * dpi_scale(dpi)
+    } else {
+        0.0
     }
 }
 
@@ -762,6 +814,10 @@ pub struct WucRoot {
     /// 否则「模糊重建后退回普通链」就会静默发生；外观页切玻璃深浅时经
     /// `set_mode` 显式切换（换一支同 σ 的新 brush）。
     mode: std::cell::Cell<BackdropMode>,
+    /// 当前霜白强度 m（0.15–1.0）。只影响 `Lift` 的色调曲线，但其它模式也记录；
+    /// 切回 `Lift` 或重建 brush 时必须沿用最后记录值，不能退回 1.0 全亮。
+    /// 默认 1.0 保留旧探针/直接建窗的行为。
+    frost: std::cell::Cell<f32>,
     dpi: f32,
 }
 
@@ -782,7 +838,7 @@ impl WucRoot {
     ) -> Result<Self> {
         ensure_thread(dxgi)?;
         let scale = dpi_scale(dpi);
-        let sigma_px = (INITIAL_SIGMA_DIP * scale).max(0.0);
+        let sigma_px = sigma_px_from_dip(INITIAL_SIGMA_DIP, dpi);
         unsafe {
             let (compositor, interop) = THREAD.with(|slot| {
                 let slot = slot.borrow();
@@ -807,7 +863,7 @@ impl WucRoot {
             bd_v.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })?;
             bd_v.SetOpacity(0.0)?; // 等调用方给背板矩形再显示
 
-            let ebrush = make_backdrop_brush(sigma_px, mode)?;
+            let ebrush = make_backdrop_brush(sigma_px, mode, 1.0)?;
             let ebrush2: CompositionBrush = ebrush.cast()?;
             bd.SetBrush(&ebrush2)?;
 
@@ -860,6 +916,7 @@ impl WucRoot {
                 brush: RefCell::new(ebrush),
                 sigma_px: RefCell::new(sigma_px),
                 mode: std::cell::Cell::new(mode),
+                frost: std::cell::Cell::new(1.0),
                 dpi,
             };
             match backdrop_dip {
@@ -1023,19 +1080,69 @@ impl WucRoot {
         (*self.sigma_px.borrow() / self.scale()).max(0.0)
     }
 
+    /// 当前记录的霜白强度 m（0.15–1.0）。非 `Lift` 模式下也会保留最近一次记录值。
+    pub fn frost(&self) -> f32 {
+        self.frost.get()
+    }
+
+    /// 按当前 (σ, 模式, 霜白强度) 一次性更新状态；只有真正改变计算参数的组合才重建 brush。
+    /// 同一次更新同时改 σ 与 m 只重建一次。
+    fn apply_backdrop_params(
+        &self,
+        sigma_px: f32,
+        mode: BackdropMode,
+        frost: f32,
+    ) -> Result<()> {
+        let sigma_px = if sigma_px.is_finite() {
+            sigma_px.max(0.0)
+        } else {
+            0.0
+        };
+        let frost = normalize_frost(frost);
+        let cur_sigma = *self.sigma_px.borrow();
+        let sigma_changed = (cur_sigma - sigma_px).abs() > FACTORY_SIGMA_TOL_PX;
+        let mode_changed = self.mode.get() != mode;
+        let frost_changed = (self.frost.get() - frost).abs() > FACTORY_FROST_TOL;
+        if !sigma_changed && !mode_changed && !frost_changed {
+            return Ok(());
+        }
+        // 只有 Lift 的曲线吃 m；Standard/Darken 只记录、不因白度变化重建。
+        let need_rebuild = sigma_changed || mode_changed || (mode == BackdropMode::Lift && frost_changed);
+        if !need_rebuild {
+            self.frost.set(frost);
+            return Ok(());
+        }
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        let t0 = std::time::Instant::now();
+        let ebrush = make_backdrop_brush(sigma_px, mode, frost)?;
+        let ebrush2: CompositionBrush = ebrush.cast()?;
+        self.backdrop.SetBrush(&ebrush2)?;
+        *self.sigma_px.borrow_mut() = sigma_px;
+        self.mode.set(mode);
+        self.frost.set(frost);
+        *self.brush.borrow_mut() = ebrush;
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        if std::env::var_os("MC_WUC_TIME").is_some() {
+            crate::mlog!(
+                "WUC σ={:.3} DIP / m={:.3}（{}）换 effect brush 用时 {:.2} ms",
+                sigma_px / self.scale(),
+                frost,
+                mode.label(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(())
+    }
+
     /// 玻璃深浅切换（外观页选了浅/深玻璃时）：当前 σ 不变，换一支新模式的
-    /// effect brush。工厂按 (σ,模式) 缓存，切换成本与改 σ 同级（≈0.02ms）。
+    /// effect brush；同时沿用最后记录的霜白强度（Lift↔Darken 往返不会退回全亮）。
+    /// 工厂按 (σ,模式,m) 缓存，切换成本与改 σ 同级（≈0.02ms）。
     pub fn set_mode(&self, mode: BackdropMode) -> Result<()> {
         if self.mode.get() == mode {
             return Ok(());
         }
         let sigma_px = *self.sigma_px.borrow();
-        let ebrush = make_backdrop_brush(sigma_px, mode)?;
-        let ebrush2: CompositionBrush = ebrush.cast()?;
-        self.backdrop.SetBrush(&ebrush2)?;
-        *self.brush.borrow_mut() = ebrush;
-        self.mode.set(mode);
-        Ok(())
+        self.apply_backdrop_params(sigma_px, mode, self.frost.get())
     }
 
     /// 模糊 σ（DIP）变了：换一支新的 effect brush（模式保持当前 `mode`）。
@@ -1043,25 +1150,20 @@ impl WucRoot {
     /// 实测一次 0.0–0.2ms（含 factory 重建），所以外观页滑条补间、通知面板
     /// 「起雾」动画都可以逐帧调它 —— 不需要可动画属性那套。
     pub fn set_sigma_dip(&self, sigma_dip: f32) -> Result<()> {
-        let sigma_px = (sigma_dip.max(0.0) * self.scale()).max(0.0);
-        if (*self.sigma_px.borrow() - sigma_px).abs() < 0.01 {
-            return Ok(());
-        }
-        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
-        let t0 = std::time::Instant::now();
-        let ebrush = make_backdrop_brush(sigma_px, self.mode.get())?;
-        let ebrush2: CompositionBrush = ebrush.cast()?;
-        self.backdrop.SetBrush(&ebrush2)?;
-        *self.sigma_px.borrow_mut() = sigma_px;
-        *self.brush.borrow_mut() = ebrush;
-        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
-        if std::env::var_os("MC_WUC_TIME").is_some() {
-            crate::mlog!(
-                "WUC σ={sigma_dip:.2} 换 effect brush 用时 {:.2} ms",
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-        Ok(())
+        let sigma_px = sigma_px_from_dip(sigma_dip, self.dpi);
+        self.apply_backdrop_params(sigma_px, self.mode.get(), self.frost.get())
+    }
+
+    /// 霜白强度 m 变了：沿用当前 σ 与模式重建（仅 `Lift` 需要换 brush，深色/Standard 只记录）。
+    pub fn set_backdrop_frost(&self, frost: f32) -> Result<()> {
+        let sigma_px = *self.sigma_px.borrow();
+        self.apply_backdrop_params(sigma_px, self.mode.get(), frost)
+    }
+
+    /// 同一拍同时收到新的 σ 与 m：合并成一次参数更新，避免连续重建两支 brush。
+    pub fn set_backdrop_sigma_and_frost(&self, sigma_dip: f32, frost: f32) -> Result<()> {
+        let sigma_px = sigma_px_from_dip(sigma_dip, self.dpi);
+        self.apply_backdrop_params(sigma_px, self.mode.get(), frost)
     }
 
     /// 整窗圆角（DIP）变了：只改背板裁剪几何的圆角。
@@ -1101,7 +1203,7 @@ mod tests {
 
     #[test]
     fn color_matrix_lay2_白乘a且alpha恒等() {
-        let m = tone_color_matrix(BackdropMode::Darken);
+        let m = tone_color_matrix(BackdropMode::Darken, 1.0);
         let a = ADAPTIVE_AMPLITUDE;
         let white = apply_cm(&m, [1.0, 1.0, 1.0, 1.0]);
         assert!((white[0] - a).abs() < 1e-6 && (white[1] - a).abs() < 1e-6);
@@ -1116,7 +1218,7 @@ mod tests {
     /// 否则 GammaTransfer 被拒回落 ColorMatrix 时会悄悄丢掉冷白偏色。
     #[test]
     fn color_matrix_lift_逐通道偏移与锚点() {
-        let m = tone_color_matrix(BackdropMode::Lift);
+        let m = tone_color_matrix(BackdropMode::Lift, 1.0);
         let o = [
             LIFT_OFFSETS_8[0] / 255.0,
             LIFT_OFFSETS_8[1] / 255.0,
@@ -1138,6 +1240,118 @@ mod tests {
         let red = apply_cm(&m, [1.0, 0.0, 0.0, 1.0]);
         assert!((red[0] - (LIFT_AMPLITUDE + o[0])).abs() < 1e-6 && (red[1] - o[1]).abs() < 1e-6);
         assert!(o[2] > o[1] && o[1] > o[0], "浅色偏移应为冷白（B>G>R）");
+    }
+
+    /// GammaTransfer（解析式）与 ColorMatrix（5×4 兜底）必须取自同一 `tone(mode,m)`：
+    /// 在多个霜白强度、多组输入（含纯黑/纯白/逐通道/灰）下逐通道一致，alpha 恒定 1。
+    #[test]
+    fn lift_gamma_and_matrix_agree_for_multiple_frost_levels() {
+        for m in [
+            FROST_MIN,
+            minicard_core::glass::frost_strength(30.0),
+            minicard_core::glass::frost_strength(50.0),
+            0.8,
+            1.0,
+        ] {
+            let t = tone(BackdropMode::Lift, m);
+            let mat = tone_color_matrix(BackdropMode::Lift, m);
+            for [r, g, b] in [
+                [0.0f32, 0.0, 0.0],
+                [1.0, 1.0, 1.0],
+                [0.2, 0.5, 0.8],
+                [0.0, 0.25, 1.0],
+            ] {
+                let input = [r, g, b, 1.0];
+                let actual = apply_cm(&mat, input);
+                for c in 0..3 {
+                    // GammaTransfer: amplitude·input^exponent + offset（RGB 通道；A 恒等）。
+                    let gamma = t.amp[c] * input[c].powf(t.exp) + t.off[c];
+                    assert!(
+                        (actual[c] - gamma).abs() < 1e-6,
+                        "m={m} c={c} input={input:?} gamma={gamma} matrix={}",
+                        actual[c]
+                    );
+                }
+                assert!((actual[3] - 1.0).abs() < 1e-6, "alpha 必须恒等");
+                assert_eq!(t.exp, 1.0, "Lift 指数固定 1");
+            }
+        }
+    }
+
+    /// m<1 的新 Lift 参数：斜率回到 1、冷白偏移按比例缩小，逐通道与 core 公式对上。
+    #[test]
+    fn lift_tone_parameters_follow_frost_strength() {
+        for (t, m) in [(0.0, 0.15), (30.0, 0.405), (50.0, 0.575), (100.0, 1.0)] {
+            let f = minicard_core::glass::frost_strength(t);
+            assert!((f - m).abs() < 1e-6);
+            let got = tone(BackdropMode::Lift, f);
+            let want_amp = 1.0 - m * (1.0 - 0.12);
+            assert!((got.amp[0] - want_amp).abs() < 1e-6, "m={m} amp={}", got.amp[0]);
+            for c in 0..3 {
+                let want_off = m * LIFT_OFFSETS_8[c] / 255.0;
+                assert!(
+                    (got.off[c] - want_off).abs() < 1e-6,
+                    "m={m} c={c} off={} want={want_off}",
+                    got.off[c]
+                );
+                let black = got.amp[c] * 0.0 + got.off[c];
+                assert!((black - want_off).abs() < 1e-6);
+            }
+            assert_eq!(got.exp, 1.0);
+        }
+        // Standard/Darken 完全不受霜白强度影响（深色不重定标）。
+        assert_eq!(tone(BackdropMode::Darken, 0.15).amp, tone(BackdropMode::Darken, 1.0).amp);
+        assert_eq!(tone(BackdropMode::Darken, 0.15).off, tone(BackdropMode::Darken, 1.0).off);
+        assert_eq!(tone_color_matrix(BackdropMode::Darken, 0.15), tone_color_matrix(BackdropMode::Darken, 1.0));
+    }
+
+    /// 工厂缓存键必须同时区分 σ、模式和 m；只改 m / 只改 σ 都 miss；
+    /// m 从 1 → 0.405 → 1 往返的每一步都不能误用上一次的工厂缓存。
+    #[test]
+    fn factory_cache_key_tracks_sigma_frost_and_roundtrips() {
+        let sigma = minicard_core::glass::blur_sigma_dip(30.0);
+        let m_full = 1.0f32;
+        let m_default = minicard_core::glass::frost_strength(30.0);
+        let base = FactoryKey::new(sigma, BackdropMode::Lift, m_default);
+        assert!(base.matches(&FactoryKey::new(sigma + 0.004, BackdropMode::Lift, m_default + 0.000_05)));
+        assert!(
+            !base.matches(&FactoryKey::new(sigma, BackdropMode::Lift, m_full)),
+            "只改 m 必须 miss"
+        );
+        assert!(
+            !base.matches(&FactoryKey::new(minicard_core::glass::blur_sigma_dip(50.0), BackdropMode::Lift, m_default)),
+            "只改 σ 必须 miss"
+        );
+        assert!(
+            !base.matches(&FactoryKey::new(sigma, BackdropMode::Darken, m_default)),
+            "改模式必须 miss"
+        );
+        assert!(
+            !base.matches(&FactoryKey::new(5.0, BackdropMode::Standard, m_default)),
+            "Standard 与 Lift 不可共用缓存"
+        );
+        // 单槽工厂缓存：回切到曾用过的 m=1 也不能命中当前 m=0.405 的缓存。
+        let mut cached = FactoryKey::new(sigma, BackdropMode::Lift, m_full);
+        for next_m in [m_default, m_full] {
+            let next = FactoryKey::new(sigma, BackdropMode::Lift, next_m);
+            assert!(!cached.matches(&next), "m 往返切到 {next_m} 时误命中旧缓存");
+            cached = next;
+        }
+        // 0 档与 100 档的 m 都必须进键且实际曲线不同。
+        let low = tone(BackdropMode::Lift, minicard_core::glass::frost_strength(0.0));
+        let high = tone(BackdropMode::Lift, minicard_core::glass::frost_strength(100.0));
+        assert!((low.amp[0] - high.amp[0]).abs() > 0.7);
+        assert!(low.off[0] < high.off[0]);
+    }
+
+    #[test]
+    fn sigma_px_keeps_dpr_conversion() {
+        let sigma_dip = minicard_core::glass::blur_sigma_dip(50.0);
+        assert!((sigma_px_from_dip(sigma_dip, 96.0) - 6.0).abs() < 1e-6);
+        assert!((sigma_px_from_dip(sigma_dip, 120.0) - 6.0 * 1.25).abs() < 1e-6);
+        assert!((sigma_px_from_dip(sigma_dip, 144.0) - 6.0 * 1.5).abs() < 1e-6);
+        assert_eq!(sigma_px_from_dip(-3.0, 120.0), 0.0);
+        assert_eq!(sigma_px_from_dip(f32::NAN, 120.0), 0.0);
     }
 
     #[test]

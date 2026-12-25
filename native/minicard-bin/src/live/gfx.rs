@@ -1,21 +1,27 @@
 use super::*;
 
-/// 当前玻璃材质：背板曲线模式 + 实际模糊 σ（DIP）。
+/// 当前玻璃材质：背板曲线模式 + 实际模糊 σ（DIP）+ 霜白强度 m（0.15–1.0）。
 ///
 /// 所有 Gfx 新建/重建路径都只从这一份材质取参数，不再各自拼 `new_scaled_*` 后
-/// 漏设模式/σ；后续材质参数（如霜白强度）也在这里统一落到新 Gfx 上。
+/// 漏设模式/σ/霜白强度；创建后一次同步三项，避免多重建一次 brush。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct BackdropMaterial {
     pub(super) mode: BackdropMode,
     pub(super) sigma_dip: f32,
+    pub(super) frost: f32,
 }
 
 impl BackdropMaterial {
-    /// 按当前玻璃深浅与当前 blur 生成材质（Light=Lift；Dark/System=Darken）。
-    pub(super) fn from_theme(theme: minicard_core::config::Theme, sigma_dip: f32) -> Self {
+    /// 按当前玻璃深浅、实际 σ（DIP）与霜白强度生成材质（Light=Lift；Dark/System=Darken）。
+    pub(super) fn from_theme(
+        theme: minicard_core::config::Theme,
+        sigma_dip: f32,
+        frost: f32,
+    ) -> Self {
         Self {
             mode: glass_backdrop_mode(theme),
             sigma_dip,
+            frost,
         }
     }
 }
@@ -39,8 +45,8 @@ pub(super) fn new_full_gfx(
         material.mode,
     )?;
     g.text_dx = 0.0;
-    // σ 跟外观页的「模糊」走（WUC 合成器背板）
-    g.set_backdrop_sigma(material.sigma_dip);
+    // σ 是实际 DIP；m 是霜白强度。同一拍一次落到合成器，模式由建窗参数给出。
+    g.set_backdrop_sigma_and_frost(material.sigma_dip, material.frost);
     Ok(g)
 }
 
@@ -65,7 +71,7 @@ pub(super) fn new_dock_gfx(
         material.mode,
     )?;
     g.text_dx = 0.0;
-    g.set_backdrop_sigma(material.sigma_dip);
+    g.set_backdrop_sigma_and_frost(material.sigma_dip, material.frost);
     Ok(g)
 }
 

@@ -15,6 +15,8 @@ pub use crate::store::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::glass::GlassProfile;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CardKind {
     Performance,
@@ -624,14 +626,21 @@ pub struct Settings {
     /// 全局热键总开关（设置页那个 switch）；关掉就注销热键，键位与录制结果都留着
     pub hotkey_on: bool,
     pub z_order: ZOrder,
-    /// 卡片白色叠加 alpha（玻璃厚度），0-255
+    /// **旧版兼容字段**：旧白纱厚度 alpha（0-255）。只保留原名/类型/默认值供旧版本回退读取；
+    /// 新产品渲染、UI、托盘与预览一律读 [`Settings::effective_glass_profile`]，不得直接把它当有效值。
     pub glass_alpha: u8,
     /// 玻璃来源：`acrylic`/`mica` = DWM 系统背景材质（真磨砂，Win11 22H2+）；
     /// `wca` = 旧的 SetWindowCompositionAttribute 染色（本机实测无效果，保留兜底）；`off` = 无玻璃
     pub glass_mode: String,
-    /// 毛玻璃模糊强度 0-100（px）。卡片用「壁纸切片 + CSS blur」自绘磨砂层，
-    /// 系统那条 WCA/backdrop-filter 路在 Win11 22H2+ 已失效，只能自己画。
+    /// **旧版兼容字段**：旧口径的原始高斯 σ（0-100 DIP）。只保留原名/类型/默认值供旧版本回退读取；
+    /// 新刻度不再直接使用它，见 [`Settings::glass_profile`] 与 [`Settings::effective_glass_profile`]。
     pub glass_blur: u8,
+    /// 体感刻度（0–100）：`thickness` 为白纱厚度、`blur` 为模糊档位。新装显式写 `Some(30/30)`。
+    ///
+    /// 必须字段级 `#[serde(default)]`：旧配置缺字段时得到 `None`（再由有效访问器落到新默认），
+    /// 不能吃结构体级 default 的新装值。
+    #[serde(default)]
+    pub glass_profile: Option<GlassProfile>,
     pub theme: Theme,
     /// 文字深浅：true=白字 / false=深字（外观页「文字颜色」）。
     /// 老配置缺字段 → 白字（与 0.1.7 D 初版行为一致）。
@@ -688,6 +697,7 @@ impl Default for Settings {
             glass_alpha: 30,
             glass_mode: "off".to_owned(),
             glass_blur: 30,
+            glass_profile: Some(GlassProfile::default()),
             // 玻璃深浅选择（外观页「卡片深浅」）：Light=白纱浅玻璃 / Dark=黑纱深玻璃。
             // 新装默认浅色（用户 2026-12-15 拍板），老配置保留其原值。
             theme: Theme::Light,
@@ -704,6 +714,16 @@ impl Default for Settings {
             weather_lon: None,
             weather_wxid: None,
         }
+    }
+}
+
+impl Settings {
+    /// 当前有效玻璃档位（0–100）。
+    ///
+    /// 旧配置没有 `glass_profile` 时直接采用新默认 30/30（不换算旧原始 σ/厚度，也不在读取时写盘）；
+    /// 显式值原样读取后夹到 0–100。所有产品入口只认这一个有效值。
+    pub fn effective_glass_profile(&self) -> GlassProfile {
+        self.glass_profile.unwrap_or_default().clamped()
     }
 }
 
@@ -1504,17 +1524,22 @@ main_window = [520.0, 250.0, 992.0, 672.0]
 
         // ① 不相交字段
         let mut seed = Config::default();
-        seed.settings.glass_blur = 10;
+        seed.settings.glass_profile = Some(GlassProfile::new(30, 10));
         seed.settings.autostart = false;
         seed.save().unwrap();
         let mut a = Config::load();
         let mut b = Config::load();
-        a.settings.glass_blur = 42;
+        a.settings.glass_profile = Some(GlassProfile::new(30, 42));
         b.settings.autostart = true;
         a.save().unwrap();
         b.save().unwrap(); // base 已过期 → 必须合并
         let merged = Config::load();
-        assert_eq!(merged.settings.glass_blur, 42, "先写者的字段被后写者覆盖（丢失更新）");
+        assert_eq!(
+            merged.settings.effective_glass_profile().blur,
+            42,
+            "先写者的 profile 字段被后写者覆盖（丢失更新）"
+        );
+        assert_eq!(merged.settings.effective_glass_profile().thickness, 30);
         assert!(merged.settings.autostart, "后写者的字段没落盘");
 
         // ② 带 id 的数组：8 线程各改自己那条 Dock 条目
@@ -1624,5 +1649,58 @@ main_window = [520.0, 250.0, 992.0, 672.0]
         assert!(d3.items[16].is_recycle_bin());
         assert!((d3.bar_width() - w0 - 60.0).abs() < 0.01, "48 档：图标 48 + 间距 12");
         assert!(!d3.items[..16].iter().any(|it| it.is_recycle_bin()));
+    }
+
+    #[test]
+    fn new_settings_default_is_explicit_30_30_glass_profile() {
+        let s = Settings::default();
+        assert_eq!(s.effective_glass_profile(), GlassProfile { thickness: 30, blur: 30 });
+        assert_eq!(s.glass_profile, Some(GlassProfile { thickness: 30, blur: 30 }));
+        let text = toml::to_string(&s).unwrap();
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let p = value
+            .get("glass_profile")
+            .and_then(|v| v.as_table())
+            .expect("新装序列化必须显式写出 glass_profile，而不是只在内存默认中");
+        assert_eq!(p.get("thickness").and_then(|v| v.as_integer()), Some(30));
+        assert_eq!(p.get("blur").and_then(|v| v.as_integer()), Some(30));
+        // 旧字段仍保留原名/原默认值供回退版本读取。
+        assert_eq!(s.glass_alpha, 30);
+        assert_eq!(s.glass_blur, 30);
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.glass_profile, Some(GlassProfile { thickness: 30, blur: 30 }));
+    }
+
+    #[test]
+    fn legacy_config_without_glass_profile_reads_as_new_default() {
+        let old = "[settings]\nglass_alpha = 120\nglass_blur = 80\ntheme = \"Dark\"\n";
+        let cfg: Config = toml::from_str(old).unwrap();
+        assert_eq!(cfg.settings.glass_profile, None, "旧配置缺字段必须是 None");
+        assert_eq!(cfg.settings.glass_alpha, 120, "旧厚度字段原样保留供回退");
+        assert_eq!(cfg.settings.glass_blur, 80, "旧模糊字段原样保留供回退");
+        assert_eq!(cfg.settings.theme, Theme::Dark);
+        assert_eq!(
+            cfg.settings.effective_glass_profile(),
+            GlassProfile { thickness: 30, blur: 30 },
+            "存量首次读取直接采用 30/30，不把旧原始值换算成新档位"
+        );
+        // effective 读取是纯计算：不改内存中的旧字段，也不在缺字段时暗写新字段。
+        assert_eq!(cfg.settings.glass_profile, None);
+    }
+
+    #[test]
+    fn explicit_glass_profile_roundtrips_and_clamps_out_of_range() {
+        let mut cfg = Config::default();
+        cfg.settings.glass_profile = Some(GlassProfile::new(12, 64));
+        let text = toml::to_string(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.settings.effective_glass_profile(), GlassProfile { thickness: 12, blur: 64 });
+
+        let high: Settings = toml::from_str("[glass_profile]\nthickness = 255\nblur = 140\n").unwrap();
+        assert_eq!(high.effective_glass_profile(), GlassProfile { thickness: 100, blur: 100 });
+        // 结构体字面量绕过构造/反序列化时，有效访问器仍负责夹紧。
+        let mut raw = Settings::default();
+        raw.glass_profile = Some(GlassProfile { thickness: 220, blur: 180 });
+        assert_eq!(raw.effective_glass_profile(), GlassProfile { thickness: 100, blur: 100 });
     }
 }

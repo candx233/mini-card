@@ -39,6 +39,7 @@ pub(super) fn ap_create(
     hinst: windows::Win32::Foundation::HMODULE,
     cfg: &Config,
     blur: f32,
+    frost: f32,
     x: i32,
     y: i32,
     w: i32,
@@ -60,7 +61,7 @@ pub(super) fn ap_create(
         h,
         dpi_sys,
         radius_dip: minicard_cards::audiopanel::RADIUS,
-        material: BackdropMaterial::from_theme(cfg.settings.theme, blur),
+        material: BackdropMaterial::from_theme(cfg.settings.theme, blur, frost),
     })
 }
 
@@ -159,6 +160,7 @@ impl AudioPanel {
         hinst: windows::Win32::Foundation::HMODULE,
         cfg: &Config,
         blur: f32,
+        frost: f32,
         dpi_sys: f32,
     ) -> Result<Self> {
         use minicard_cards::audiopanel as ap;
@@ -167,7 +169,7 @@ impl AudioPanel {
         let pw = (ap::PANEL_W * s0).round() as i32;
         let ph = (lay0.h * s0).round() as i32;
         // 初始窗只是占位（首次 show 会按最终 rect 整窗新建，见 ap_create 注释）
-        let (hwnd, gfx, dpi) = ap_create(cls, hinst, cfg, blur, 0, 0, pw, ph, dpi_sys)?;
+        let (hwnd, gfx, dpi) = ap_create(cls, hinst, cfg, blur, frost, 0, 0, pw, ph, dpi_sys)?;
         APANEL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         let h0 = lay0.h;
         Ok(Self {
@@ -227,9 +229,10 @@ impl AudioPanel {
         h_px: i32,
         cfg: &Config,
         blur: f32,
+        frost: f32,
     ) -> bool {
         let Ok((hwnd, gfx, dpi)) =
-            ap_create(self.cls, self.hinst, cfg, blur, x, y, w_px, h_px, self.dpi)
+            ap_create(self.cls, self.hinst, cfg, blur, frost, x, y, w_px, h_px, self.dpi)
         else {
             minicard_shell::mlog!("音频面板：重建窗口失败，保留旧窗");
             return false;
@@ -331,6 +334,7 @@ impl AudioPanel {
         place: Option<OverlayPlace>,
         cfg: &Config,
         blur: f32,
+        frost: f32,
     ) {
         let active = self.open || self.anim.is_some();
         if !active {
@@ -362,7 +366,7 @@ impl AudioPanel {
             return;
         }
         let rect = place.rect(minicard_cards::audiopanel::PANEL_W, new_h);
-        self.recreate_for_dpi(rect, place, cfg, blur, now);
+        self.recreate_for_dpi(rect, place, cfg, blur, frost, now);
     }
 
     /// DPI 变化时的一次性重建：新窗出生在新 DPI 的最终矩形；保留 `open`/`anim`/滚动/拖动等逻辑态。
@@ -372,13 +376,14 @@ impl AudioPanel {
         place: OverlayPlace,
         cfg: &Config,
         blur: f32,
+        frost: f32,
         now: Instant,
     ) {
         let was_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
         let was_fg = unsafe { GetForegroundWindow() == self.hwnd };
         let (old_anim, old_anchor) = (self.anim.clone(), self.anchor);
         let Ok((hwnd, gfx, dpi)) = ap_create(
-            self.cls, self.hinst, cfg, blur, rect.x, rect.y, rect.w, rect.h, place.dpi,
+            self.cls, self.hinst, cfg, blur, frost, rect.x, rect.y, rect.w, rect.h, place.dpi,
         ) else {
             minicard_shell::mlog!("音频面板：DPI 变化重建失败，保留旧窗");
             return;
@@ -481,7 +486,7 @@ impl AudioPanel {
     /// 首次显示整窗新建在最终 rect；之后复用同一 HWND/Gfx 原地摆放+resize，不闪。
     /// 与通知面板同一套开合动画：显示前把锁步变换落到起位（0.80 倍 + 0.18 透明度，
     /// 锚在音频钮中线上），随后 440ms 弹簧长到整窗、玻璃同步起雾。
-    pub(super) fn show(&mut self, place: OverlayPlace, cfg: &Config, blur: f32) {
+    pub(super) fn show(&mut self, place: OverlayPlace, cfg: &Config, blur: f32, frost: f32) {
         use minicard_cards::audiopanel as ap;
         sys_init();
         // 端点列表只在面板打开时重建。首次打开时先发刷新并等它落进快照
@@ -524,7 +529,7 @@ impl AudioPanel {
         // 仅首次显示（或 DPI 变了）整窗新建在最终 rect；之后复用同一 HWND/Gfx 原地摆放/resize。
         let need_rebuild = !self.built || (self.dpi - place.dpi).abs() > 0.01;
         if need_rebuild {
-            if !self.rebuild(rect.x, rect.y, rect.w, rect.h, cfg, blur) {
+            if !self.rebuild(rect.x, rect.y, rect.w, rect.h, cfg, blur, frost) {
                 return;
             }
             self.place = Some(place);
@@ -734,34 +739,34 @@ impl AudioPanel {
 
     /// 开合动画推进一步（通知面板 `panel_anim_step` 的同源版）：首拍把时间基预跑一帧
     ///（第一帧就不是全透明）、同步合成器变换与玻璃起雾；收起跑完才真正 SW_HIDE 并复位。
-    pub(super) fn anim_step(&mut self, now: Instant, blur: f32, z: minicard_core::config::ZOrder) {
+    pub(super) fn anim_step(
+        &mut self,
+        now: Instant,
+        blur: f32,
+        frost: f32,
+        z: minicard_core::config::ZOrder,
+    ) {
         // 先把这一拍要用的量算完（借用 anim），再动 self 其他字段（避借用打架）
         let Some(step) = step_panel_anim(&mut self.anim, now) else {
             return;
         };
+        // 展开到点帧直接以精确雾度1.0提交：σ=配置值，且与 frost 合并为一次更新，
+        // 不再先写近似的 blur×step.fog 再单独 set_backdrop_sigma 触发第二次重建。
+        let fog = panel_fog_for_update(step.opening, step.done, step.fog);
         apply_panel_fog(
             &self.gfx,
             &mut self.fog_k,
             &mut self.last_sigma,
             blur,
-            step.fog,
+            fog,
+            frost,
         );
         self.sync_ap_pop(step.scale, step.alpha);
         if !step.done {
             return;
         }
         self.anim = None;
-        if step.opening {
-            // 展开到位：σ 精确回配置值。到点判定是 p≥0.999，可能比 440ms 早一帧；
-            // 上面这一拍算出的 fog 还差最后一点（200Hz 到点时 fog≈0.9915），
-            // 不能只把缓存写成 1.0 就当作已经写入合成器。
-            if (self.last_sigma - blur).abs() > 0.0 {
-                if let Some(g) = self.gfx.as_ref() {
-                    g.set_backdrop_sigma(blur);
-                }
-                self.last_sigma = blur;
-            }
-        } else {
+        if !step.opening {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -797,18 +802,28 @@ impl AudioPanel {
         self.timing.frame_step()
     }
 
-    /// 每循环一拍调用（面板开着时）：快照变了/hover 变了才重绘（静置零绘制）。
+    /// 每循环一拍调用（面板开着时）：快照变了/hover 变了/材质调色板变了才重绘（静置零绘制）。
     /// 收起动画期间 `open` 已是 false 但窗还可见，照样推进动画；刚 show/重建后
     /// 有一帧必须要画（`paint_pending`），不等快照序号变化。
     /// 返回 true = 这一拍画了（调用方据此别让 Dock 长睡，面板跟手优先）。
-    pub(super) fn tick(&mut self, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) -> bool {
+    pub(super) fn tick(
+        &mut self,
+        te: &TextEngine,
+        pal: &Palette,
+        blur: f32,
+        frost: f32,
+        cfg: &Config,
+        palette_dirty: bool,
+    ) -> bool {
         use minicard_cards::audiopanel as ap;
         if !self.open && self.anim.is_none() {
             self.last_tick = Instant::now();
             return false;
         }
         let now = Instant::now();
-        let mut dirty = false;
+        // 白纱补间/主题/强调色/文字色改了 Palette：可见（含正在收起淡出）的面板内容层
+        // 必须按新 pal.veil / 墨色重绘，不能只换合成器底层而让上层 veil 停旧 α。
+        let mut dirty = panel_content_palette_dirty(palette_dirty, self.open, self.anim.is_some());
         let dt = self.last_tick.elapsed().as_secs_f32();
         self.last_tick = now;
         if self.open {
@@ -912,17 +927,11 @@ impl AudioPanel {
                 dirty = true;
             }
         }
-        // 开合动画每拍推进（动画期只需同步合成器属性，不必重绘内容——内容恒满幅绘制）；
-        // 静止时目标 σ 变了才写（外观页改模糊立刻跟手）。收起途中不碰快照/布局，
-        // relayout 只会在开合动画落定后原地改高，不在收起中途抢焦点/换窗。
+        // 开合动画每拍推进：σ×雾度与当前霜白强度由 anim_step 合并成一次背板更新。
+        // 静止时的 σ/m 由主循环补间段统一写入并同步下面两个缓存，这里不再重复写。
+        // 收起途中不碰快照/布局，relayout 只会在开合动画落定后原地改高，不在收起中途抢焦点/换窗。
         if self.anim.is_some() {
-            self.anim_step(now, blur, cfg.dock.z);
-        } else if self.open && (self.last_sigma - blur).abs() > 0.002 {
-            self.last_sigma = blur;
-            self.fog_k = 1.0;
-            if let Some(g) = &self.gfx {
-                g.set_backdrop_sigma(blur);
-            }
+            self.anim_step(now, blur, frost, cfg.dock.z);
         }
         // 开场动画结束后再处理动画期延后的「设备列表刚到、面板需变高」：
         // 此时从完整缩放置回恒等不会被打断，重排后保持底边贴条顶。
@@ -932,11 +941,12 @@ impl AudioPanel {
                 dirty = true;
             }
         }
-        if dirty && self.open {
+        let visible = self.open || self.anim.is_some();
+        if dirty && visible {
             self.paint(te, pal);
             self.paint_pending = false;
         }
-        dirty && self.open
+        dirty && visible
     }
 
     /// 光标 → 窗内逻辑坐标（物理差 / DPI 比例）。

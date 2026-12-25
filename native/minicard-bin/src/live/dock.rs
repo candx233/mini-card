@@ -576,7 +576,7 @@ pub(super) fn dock_item_bitmap(
 
 /// 条目增减（右键「从 Dock 移除」/改分隔线）后重建 Dock 窗：
 /// 尺寸变了 → SetWindowPos + 换一份 Gfx（swapchain 跟着尺寸）+ 重载图标。
-pub(super) fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<()> {
+pub(super) fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32, frost: f32) -> Result<()> {
     use minicard_core::config::Dock;
     let d = cfg.dock.clone();
     if d.sys_audio || d.sys_network || d.sys_battery {
@@ -615,7 +615,7 @@ pub(super) fn dock_rebuild(dw: &mut DockWin, cfg: &Config, blur: f32) -> Result<
             h_px as u32,
             dw.dpi,
             minicard_cards::dock::RADIUS,
-            BackdropMaterial::from_theme(cfg.settings.theme, blur),
+            BackdropMaterial::from_theme(cfg.settings.theme, blur, frost),
         )?;
         // 新 Gfx 的根偏移默认 0：显示背板前按保留的 slide 进度立即补写，隐藏中重建不露馅。
         let offset = autohide::slide_offset_px(dk.bar_h, dw.dpi, dw.slide);

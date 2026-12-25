@@ -480,18 +480,39 @@ impl Gfx {
         self.comp.sigma_dip()
     }
 
-    /// 切换背板模式（外观页切玻璃深浅时）：当前 σ 不变，换一支新模式 effect brush。
+    /// 当前霜白强度 m（0.15–1.0）；供重建/材质回归核对新建的 Gfx 是否带上传入的材质。
+    pub fn backdrop_frost(&self) -> f32 {
+        self.comp.frost()
+    }
+
+    /// 切换背板模式（外观页切玻璃深浅时）：当前 σ 与霜白强度不变，换一支新模式 effect brush。
+    /// 非 Lift 模式也会记住霜白强度，切回 Lift 时沿用。
     pub fn set_backdrop_mode(&self, mode: BackdropMode) {
         if let Err(e) = self.comp.set_mode(mode) {
             crate::mlog!("set_backdrop_mode 失败: {e:?}");
         }
     }
 
-    /// 玻璃模糊 σ（DIP）变了（外观页滑条 / 面板起雾动画）：合成器侧重造 effect brush。
+    /// 实际高斯 σ（DIP）变了（外观页模糊补间 / 面板起雾动画）：合成器侧重造 effect brush。
     /// 只换 σ 不换模式 —— 自适应窗口重建后仍是原模式（深浅切换走 set_backdrop_mode）。
     pub fn set_backdrop_sigma(&self, sigma_dip: f32) {
         if let Err(e) = self.comp.set_sigma_dip(sigma_dip) {
             crate::mlog!("set_backdrop_sigma 失败: {e:?}");
+        }
+    }
+
+    /// 霜白强度 m（0.15–1.0）变了（外观页白纱补间 / 重建沿用当前材质）。
+    /// 薄封装：公式与参数化都在合成器里，调色板/设置不在这里重复计算。
+    pub fn set_backdrop_frost(&self, frost: f32) {
+        if let Err(e) = self.comp.set_backdrop_frost(frost) {
+            crate::mlog!("set_backdrop_frost 失败: {e:?}");
+        }
+    }
+
+    /// 同一拍 σ 与 m 都变了：合并为一次 brush 重建，避免连续换两次 effect brush。
+    pub fn set_backdrop_sigma_and_frost(&self, sigma_dip: f32, frost: f32) {
+        if let Err(e) = self.comp.set_backdrop_sigma_and_frost(sigma_dip, frost) {
+            crate::mlog!("set_backdrop_sigma_and_frost 失败: {e:?}");
         }
     }
 

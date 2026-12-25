@@ -1,0 +1,16 @@
+
+--- raw isolated TEMP/minicard-native.log (final artifact) ---
+artifact sha256=4784814355A0C7257F5823BDCDA1A599D8ED47989CE9723894C28DE318B3DF02
+[1798203548702] ── run ── "F:\\mini-card\\target\\glass-ui\\direct-logs\\minicard-native.log"
+[1798203548712] live：强调色 rgb[76, 154, 255] / 白纱 30档（m=0.405，纱 α=0.122）/ 模糊 30档（σ=2.595 DIP，启动 σ=2.595）/ 玻璃深浅 Light / 文字白字
+[1798203548712] live：层级 Top
+[1798203549344] 显示同步：200 Hz（dwm）→ 帧 5.00ms / 连续补间 15.00ms（3 帧）
+[1798203549392] dock 配置：enabled=true items=1 配置目录="F:\\mini-card\\target\\glass-ui\\cfg"
+[1798203549487] Dock 避让：Normal → Immersive
+[1798203549490] Dock 自绘：1 项，窗口 320×236
+[1798203549491] live：2 张卡窗口（磁吸 开，固定间距 0px）
+[1798203549493] 窗口事件钩子已挂上（EVENT_OBJECT_CREATE..HIDE）
+[1798203549525] 通知面板已建（默认隐藏）：360×460 @ (256,316)
+[1798203549659] dock 重建：1 项，窗口 388×236
+[1798203549659] dock 电量槽可见性变化：重建
+[1798203550497] 台架 --exit-after 到点：已落盘（卡片 2 项 / Dock 1 项）

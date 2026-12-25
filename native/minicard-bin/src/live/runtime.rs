@@ -25,9 +25,12 @@ pub fn run(
     let mut blur = blur_in;
     // 玻璃厚度 / 模糊的「当前值 → 目标值」补间：设置页滑块现在以 ~20Hz 流式写 config，
     // 原生进程不再一帧跳到新值（用户说的「卡片一帧变化」），而是按帧追过去。
-    let mut glass_target = cfg.settings.glass_alpha as f32;
+    // 两套目标都读校准后的有效档位；blur 存的是由新档位换算后的实际 σ（DIP）。
+    let initial_profile = cfg.settings.effective_glass_profile();
+    let mut glass_target = initial_profile.thickness as f32;
     let mut glass_cur = glass_target;
-    let mut blur_target = cfg.settings.glass_blur as f32;
+    let mut frost_cur = glass::frost_strength(glass_cur);
+    let mut blur_target = blur;
     let mut tween_t0: Option<Instant> = None;
     // 通知卡总开关：关着时即使 config 里有通知卡，也不启动轮询
     set_notify_enabled(notify_wanted(&cfg));
@@ -116,6 +119,7 @@ pub fn run(
             z,
             dpi_sys,
             blur,
+            frost_cur,
             &wshared,
             &mut timing_seen,
         )?;
@@ -136,7 +140,7 @@ pub fn run(
             cfg.dock.items.len(),
             minicard_core::config::dir()
         );
-        let mut dock_win = create_initial_dock(&cfg, cls, hinst, dpi_sys, blur, &mut timing_seen)?;
+        let mut dock_win = create_initial_dock(&cfg, cls, hinst, dpi_sys, blur, frost_cur, &mut timing_seen)?;
         if dock_win.is_some() {
             rt.dock_tasks.spawn_running_watcher();
             rt.dock_tasks.spawn_click_worker();
@@ -157,7 +161,7 @@ pub fn run(
         // 主程序那边会把它固定隐藏（见 src-tauri 的 toggle_cards）。
         // 只要走原生 Dock 就先建好（`dock.notify` 动态开关时不用重启）。
         {
-            match spawn_notify_panel(cls, hinst, &cfg, blur, dpi_sys) {
+            match spawn_notify_panel(cls, hinst, &cfg, blur, frost_cur, dpi_sys) {
                 Ok(panel) => wins.push(panel),
                 Err(e) => minicard_shell::mlog!("通知面板创建失败: {e:?}"),
             }
@@ -202,7 +206,7 @@ pub fn run(
 
         // 音频面板常驻隐藏窗（E3）：创建失败只是点音频格没反应，不拖垮整条 Dock
         let mut audio_panel: Option<AudioPanel> =
-            match AudioPanel::spawn(cls, hinst, &cfg, blur, dpi_sys) {
+            match AudioPanel::spawn(cls, hinst, &cfg, blur, frost_cur, dpi_sys) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     minicard_shell::mlog!("音频面板创建失败: {e:?}");
@@ -210,7 +214,7 @@ pub fn run(
                 }
             };
         // 网络 / 电量页面共用一扇常驻隐藏窗（创建失败只是这两格点不开，不影响音频与 Dock）
-        let mut aux_panel: Option<AuxPanel> = match AuxPanel::spawn(cls, hinst, &cfg, blur, dpi_sys)
+        let mut aux_panel: Option<AuxPanel> = match AuxPanel::spawn(cls, hinst, &cfg, blur, frost_cur, dpi_sys)
         {
             Ok(p) => Some(p),
             Err(e) => {
@@ -301,6 +305,7 @@ pub fn run(
                             dock_win.as_mut(),
                             &cfg,
                             blur,
+                            frost_cur,
                             &mut rt.display_debounce,
                         );
                         // 面板不再因换屏直接收起：只有像素密度真的变了才重建一次 Gfx（落新 DPI 的
@@ -316,7 +321,7 @@ pub fn run(
                             let place = ctx.as_ref().and_then(|(o, d, g, w)| {
                                 dock_overlay::place_at(OverlayAnchor::Audio, *o, *d, g, *w)
                             });
-                            ap.on_display_changed(place, &cfg, blur);
+                            ap.on_display_changed(place, &cfg, blur, frost_cur);
                         }
                         if let Some(aux) = aux_panel.as_mut() {
                             let anchor = match aux.kind {
@@ -326,7 +331,7 @@ pub fn run(
                             let place = ctx.as_ref().and_then(|(o, d, g, w)| {
                                 dock_overlay::place_at(anchor, *o, *d, g, *w)
                             });
-                            aux.on_display_changed(place, &cfg, blur);
+                            aux.on_display_changed(place, &cfg, blur, frost_cur);
                         }
                     }
                     UiEvent::Click { hwnd, x, y } => {
@@ -527,6 +532,7 @@ pub fn run(
                             &mut wins,
                             &cfg,
                             blur,
+                            frost_cur,
                             &mut dock_win,
                             &mut audio_panel,
                             &mut aux_panel,
@@ -550,6 +556,7 @@ pub fn run(
                             &te,
                             &pal,
                             blur,
+                            frost_cur,
                             &mut dock_win,
                             &mut audio_panel,
                             &mut aux_panel,
@@ -574,6 +581,7 @@ pub fn run(
                 &mut aux_panel,
                 t_start,
                 blur,
+                frost_cur,
             ) {
                 dock_need_rebuild = true;
             }
@@ -605,7 +613,7 @@ pub fn run(
             }
             if dock_need_rebuild {
                 if let Some(dw) = dock_win.as_mut() {
-                    if let Err(e) = dock_rebuild(dw, &cfg, blur) {
+                    if let Err(e) = dock_rebuild(dw, &cfg, blur, frost_cur) {
                         minicard_shell::mlog!("dock 重建失败：{e:?}");
                     }
                 }
@@ -678,7 +686,7 @@ pub fn run(
                     match set_card_height(
                         win,
                         want,
-                        BackdropMaterial::from_theme(cfg.settings.theme, blur),
+                        BackdropMaterial::from_theme(cfg.settings.theme, blur, frost_cur),
                     ) {
                         Ok(()) => minicard_shell::mlog!(
                             "磁盘卡高度：{disk_n} 盘 → {want:.0}px（窗口 {:.0}×{:.0}）",
@@ -724,6 +732,9 @@ pub fn run(
                 }
             }
 
+            // 本拍强调色/主题/文字色/玻璃厚度的调色板是否变了：可见的音频/状态面板内容层
+            // 也在 tick 里按同一脏标记重画（不只 WUC 底层更新）。
+            let mut palette_changed_now = false;
             // config 热载：设置/卡片选项改完不用重启绘制进程
             {
                 let now_stamp = if cfg_stamp_at.elapsed().as_millis() >= 25 {
@@ -761,6 +772,7 @@ pub fn run(
                         || nc.settings.theme != cfg.settings.theme
                         || nc.settings.text_light != cfg.settings.text_light;
                     if pal_changed {
+                        palette_changed_now = true;
                         pal = Palette::new(glass_cur, false)
                             .with_dark_text(!nc.settings.text_light)
                             .with_accent(nc.settings.accent)
@@ -782,6 +794,18 @@ pub fn run(
                                     g.set_backdrop_mode(m);
                                 }
                             }
+                            // 隐藏/常驻的状态弹层也切模式；WucRoot 各自保留最后霜白强度，
+                            // 切回浅色时按当前 m 显示，不退回 1.0 全亮。
+                            if let Some(ap) = audio_panel.as_ref() {
+                                if let Some(g) = ap.gfx.as_ref() {
+                                    g.set_backdrop_mode(m);
+                                }
+                            }
+                            if let Some(aux) = aux_panel.as_ref() {
+                                if let Some(g) = aux.gfx.as_ref() {
+                                    g.set_backdrop_mode(m);
+                                }
+                            }
                             minicard_shell::mlog!("config 热载：背板模式切到 {}", m.label());
                         }
                         // 主界面改强调色/主题不再重启绘制进程：Dock 有自己 1s 的静置节拍，
@@ -796,12 +820,29 @@ pub fn run(
                             nc.settings.text_light
                         );
                     }
-                    glass_target = nc.settings.glass_alpha as f32;
-                    // 模糊强度 → 只更新目标值；重切玻璃放进补间里按帧做（节流），Dock 不再重建。
-                    let blur_changed = nc.settings.glass_blur != cfg.settings.glass_blur;
+                    // 有效值只认 effective_glass_profile()：旧 glass_alpha / glass_blur 不参与。
+                    let old_profile = cfg.settings.effective_glass_profile();
+                    let new_profile = nc.settings.effective_glass_profile();
+                    if new_profile.thickness != old_profile.thickness {
+                        glass_target = new_profile.thickness as f32;
+                        minicard_shell::mlog!(
+                            "config 热载：白纱档位 {} → {}（目标 m={:.3}）",
+                            old_profile.thickness,
+                            new_profile.thickness,
+                            glass::frost_strength(glass_target)
+                        );
+                    }
+                    // 模糊档位 → 换算后的实际 σ（DIP）作为目标；调色板/霜白强度/各窗效果
+                    // 在下方逐帧补间里同步追过去，重建路径不经过 swapchain。
+                    let blur_changed = new_profile.blur != old_profile.blur;
                     if blur_changed {
-                        blur_target = nc.settings.glass_blur as f32;
-                        minicard_shell::mlog!("config 热载：模糊目标 {}px", blur_target);
+                        blur_target = glass::blur_sigma_dip(new_profile.blur as f32);
+                        minicard_shell::mlog!(
+                            "config 热载：模糊档位 {} → {}（目标 σ={:.3} DIP）",
+                            old_profile.blur,
+                            new_profile.blur,
+                            blur_target
+                        );
                     }
                     // 层级档改了：就地重摆（以前要重启绘制进程）
                     if nc.settings.z_order != cfg.settings.z_order && !topmost {
@@ -899,6 +940,7 @@ pub fn run(
                         &mut wins,
                         &cfg,
                         blur,
+                        frost_cur,
                         topmost,
                         cls,
                         hinst.into(),
@@ -911,7 +953,7 @@ pub fn run(
                     if dock_geom_changed {
                         if cfg.dock.enabled {
                             if let Some(dw) = dock_win.as_mut() {
-                                match dock_rebuild(dw, &cfg, blur) {
+                                match dock_rebuild(dw, &cfg, blur, frost_cur) {
                                     Ok(()) => minicard_shell::mlog!("config 热载：Dock 重建"),
                                     Err(e) => {
                                         minicard_shell::mlog!("config 热载：Dock 重建失败 {e:?}")
@@ -966,7 +1008,12 @@ pub fn run(
             // ── 玻璃厚度 / 模糊的逐帧补间 ───────────────────────────────────
             // 白纱 alpha 直接重算调色板（廉价，每帧追）；模糊 σ 交给合成器（换 effect brush，0.02ms 级）。
             // 两者都追到目标后就完全静默，不额外烧 CPU。
+            // 通知面板若在本拍补间开始时正处于开合动画，上面有意不写它的背板；
+            // 同一拍稍后的绘制循环会把 σ×雾度与 frost 合并提交（仅一次）。
+            let mut panel_material_deferred = false;
             let mut glass_tweening: bool;
+            let palette_tweening: bool;
+            let blur_tweening: bool;
             {
                 // 静置时 tween_t0 会被清掉，第一帧按 1/60s 起步；之后用真实帧间隔并夹到
                 // 16ms，避免偶发的长迭代把一帧推大半程（看起来还是「一帧一跳」）。
@@ -978,35 +1025,74 @@ pub fn run(
                 let glass_prev = glass_cur;
                 glass_cur = approach(glass_cur, glass_target, dt, tau);
                 glass_tweening = glass_cur != glass_prev;
+                let frost_prev = frost_cur;
+                let frost_new = glass::frost_strength(glass_cur);
+                let frost_moved = frost_new != frost_prev;
+                frost_cur = frost_new;
                 let blur_prev = blur;
                 blur = approach(blur, blur_target, dt, tau);
                 let blur_moved = blur != blur_prev;
+                let material_moved = glass_tweening || frost_moved;
+                palette_tweening = material_moved;
+                blur_tweening = blur_moved;
                 if glass_tweening {
                     pal = Palette::new(glass_cur, false)
                         .with_dark_text(!cfg.settings.text_light)
                         .with_accent(cfg.settings.accent)
                         .with_glass_dark(cfg.settings.theme != minicard_core::config::Theme::Light);
                 }
-                // 合成器背板：σ 一改就是换一支 effect brush（实测 0.02ms），逐帧跟手没有成本。
+                // 合成器背板：σ 或 m 一改就要换 effect brush；同帧两者都变时合并为一次更新。
                 // 白纱厚度补间要逐帧重画卡面（palette 变了，不推 next_draw 会等到 refresh 才生效）。
-                if blur_moved || glass_tweening {
+                let sync_gfx = |g: &Gfx| {
+                    if blur_moved && material_moved {
+                        g.set_backdrop_sigma_and_frost(blur, frost_cur);
+                    } else if blur_moved {
+                        g.set_backdrop_sigma(blur);
+                    } else if material_moved {
+                        g.set_backdrop_frost(frost_cur);
+                    }
+                };
+                if blur_moved || material_moved {
                     for win in wins.iter_mut() {
-                        if blur_moved {
-                            if let Some(g) = win.gfx.as_ref() {
-                                g.set_backdrop_sigma(blur);
+                        if let Some(g) = win.gfx.as_ref() {
+                            // 通知面板正在弹入/收起时由下方逐帧起雾逻辑把
+                            // (blur×fog, frost_cur) 合并成一次更新，这里不抢先写。
+                            if win.panel && win.panel_anim.is_some() {
+                                panel_material_deferred = true;
+                            } else {
+                                sync_gfx(g);
                             }
                         }
                         win.next_draw = now;
                     }
                 }
-                if glass_tweening || blur_moved {
+                if material_moved || blur_moved {
                     if let Some(dw) = dock_win.as_mut() {
-                        if blur_moved {
-                            if let Some(g) = dw.gfx.as_ref() {
-                                g.set_backdrop_sigma(blur);
-                            }
+                        if let Some(g) = dw.gfx.as_ref() {
+                            sync_gfx(g);
                         }
                         dw.last_sig = 0; // 强制重画（静置时 Dock 1s 才画一次）
+                    }
+                    // 音频/网络/电量弹层：静止/隐藏时把 σ,m 合并写入并同步缓存；
+                    // 开合动画中由各自 anim_step 把 (blur×雾度, frost) 合并写入，这里不抢写，
+                    // 保证同帧只提交一次背板更新。
+                    if let Some(ap) = audio_panel.as_mut() {
+                        if ap.anim.is_none() {
+                            if let Some(g) = ap.gfx.as_ref() {
+                                sync_gfx(g);
+                                ap.last_sigma = blur;
+                                ap.fog_k = 1.0;
+                            }
+                        }
+                    }
+                    if let Some(aux) = aux_panel.as_mut() {
+                        if aux.anim.is_none() {
+                            if let Some(g) = aux.gfx.as_ref() {
+                                sync_gfx(g);
+                                aux.last_sigma = blur;
+                                aux.fog_k = 1.0;
+                            }
+                        }
                     }
                 }
                 glass_tweening |= blur_moved;
@@ -1049,6 +1135,7 @@ pub fn run(
                     &te,
                     &pal,
                     blur,
+                    frost_cur,
                     now,
                     t_start,
                     glass_tweening,
@@ -1126,18 +1213,35 @@ pub fn run(
             // 音频面板（E3）：每拍都调（tick 内部对关闭态早退、收起动画期照常推进）；
             // 开着时查快照（外部改音量 1s 内跟手靠它），静置零绘制（按 seq/hover 判脏）。
             if let Some(ap) = audio_panel.as_mut() {
-                ap.tick(&te, &pal, blur, &cfg);
+                ap.tick(
+                    &te,
+                    &pal,
+                    blur,
+                    frost_cur,
+                    &cfg,
+                    palette_changed_now || palette_tweening,
+                );
             }
             // 网络 / 电量页面：同一拍节拍（关闭态内部早退；开着时按快照/hover 判脏）
             if let Some(aux) = aux_panel.as_mut() {
-                aux.tick(&te, &pal, blur, &cfg);
+                aux.tick(
+                    &te,
+                    &pal,
+                    blur,
+                    frost_cur,
+                    &cfg,
+                    palette_changed_now || palette_tweening,
+                );
             }
 
             // 静置时也要 50ms 醒一次查 config 的 mtime —— 以前 250ms 才查一次，
             // 滑块动完最多要等 1/4 秒绘制进程才知道，观感上就是「隔很久才动一下」。
             let mut earliest = now + Duration::from_millis(50);
-            // Dock 通知面板的开合动画：推进进度，收起跑完才真正 SW_HIDE
+            // Dock 通知面板的开合动画：推进进度，收起跑完才真正 SW_HIDE。
+            // 记住推进前是否正在动画：完成帧 panel_anim 已清空，但背板仍须在该拍回正 σ。
+            let mut panel_was_animating = false;
             if let Some(win) = wins.iter_mut().find(|w| w.panel) {
+                panel_was_animating = win.panel_anim.is_some();
                 panel_anim_step(win, now, cfg.dock.z);
             }
             if glass_tweening {
@@ -1155,7 +1259,14 @@ pub fn run(
                 // 面板开合动画期：**两道闸门都不吃**（弹出/收起必须每拍都画出来，见
                 // `panel_pop_bypass` 的注释：点铃铛时指针就压在 Dock 上，Dock 让帧闸门
                 // 会把整段弹出动画让掉；遮挡缓存还会带着「隐藏时的 covered=true」）。
-                let pop = panel_pop_bypass(win.panel, win.panel_anim.is_some());
+                // 通知开合完成帧也必须绕过让帧/遮挡闸门：动画标记刚被清掉，但最终
+                // σ 回正尚未提交；否则被 Dock 繁忙让掉这一拍后，下一拍再也无人补写。
+                let pop = panel_pop_bypass(win.panel, win.panel_anim.is_some())
+                    || panel_completion_bypasses_yield(
+                        win.panel,
+                        panel_was_animating,
+                        win.panel_anim.is_some(),
+                    );
                 // Dock 正在跑显示帧、且上一帧已经吃掉一半帧预算：这一轮不画卡，下一轮再画
                 // （卡只晚一个显示帧）。预算按 Dock 所在屏的帧长算：200Hz → 2.5ms，
                 // 60Hz → 8.33ms（原写死 4ms 在 200Hz 下等于吃掉 80% 预算，所以跟着刷新率走）。
@@ -1215,9 +1326,17 @@ pub fn run(
                         }
                         None => 1.0,
                     };
-                    if (win.panel_sigma - k).abs() > 0.002 {
+                    if panel_backdrop_write_needed(
+                        win.panel_anim.is_some(),
+                        panel_was_animating,
+                        panel_material_deferred,
+                        palette_tweening || blur_tweening,
+                        win.panel_sigma - k,
+                    ) {
                         if let Some(g) = win.gfx.as_ref() {
-                            g.set_backdrop_sigma(blur * k);
+                            // σ 的雾气进度与当前霜白强度同帧一次写入；m 在动也不能拆成
+                            // set_backdrop_frost + set_backdrop_sigma 两次重建。
+                            g.set_backdrop_sigma_and_frost(blur * k, frost_cur);
                         }
                         win.panel_sigma = k;
                     }
@@ -1239,7 +1358,7 @@ pub fn run(
                         win.h,
                         win.dpi,
                         win.kind,
-                        BackdropMaterial::from_theme(cfg.settings.theme, blur),
+                        BackdropMaterial::from_theme(cfg.settings.theme, blur, frost_cur),
                     ) {
                         Ok(g) => win.gfx = Some(g),
                         Err(_) => {
@@ -1303,7 +1422,7 @@ pub fn run(
                         recover_card_gfx(
                             win,
                             &e,
-                            BackdropMaterial::from_theme(cfg.settings.theme, blur),
+                            BackdropMaterial::from_theme(cfg.settings.theme, blur, frost_cur),
                             now,
                         );
                         // 连续失败时逐步拉长重试间隔（最多 2s）：既不让用户为一次错误等太久，

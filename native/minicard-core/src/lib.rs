@@ -19,6 +19,7 @@
 pub mod config;
 pub mod data;
 pub mod dock_backend;
+pub mod glass;
 pub mod icon_cache;
 pub mod media;
 pub mod notify;

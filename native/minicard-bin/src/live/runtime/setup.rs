@@ -81,6 +81,7 @@ pub(super) fn create_initial_cards(
     z: minicard_core::config::ZOrder,
     dpi_sys: f32,
     blur: f32,
+    frost: f32,
     wshared: &wx::SharedWeather,
     timing_seen: &mut Vec<(u32, &'static str)>,
 ) -> Result<Vec<CardWin>> {
@@ -133,7 +134,7 @@ pub(super) fn create_initial_cards(
                 win_h,
                 dpi,
                 card.kind,
-                BackdropMaterial::from_theme(cfg.settings.theme, blur),
+                BackdropMaterial::from_theme(cfg.settings.theme, blur, frost),
             )?;
 
             // 玻璃缓存：建窗后由 reslice 一次切好（固定 pad + 1/6 降采样），
@@ -242,6 +243,7 @@ pub(super) fn create_initial_dock(
     hinst: windows::Win32::Foundation::HMODULE,
     dpi_sys: f32,
     blur: f32,
+    frost: f32,
     timing_seen: &mut Vec<(u32, &'static str)>,
 ) -> Result<Option<DockWin>> {
     if !cfg.dock.enabled {
@@ -299,7 +301,7 @@ pub(super) fn create_initial_dock(
                     h_p,
                     dpi,
                     minicard_cards::dock::RADIUS,
-                    BackdropMaterial::from_theme(cfg.settings.theme, blur),
+                    BackdropMaterial::from_theme(cfg.settings.theme, blur, frost),
                 )?;
                 {
                     let geo0 = dk.geo(&d, None, 0.0);

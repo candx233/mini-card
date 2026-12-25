@@ -1,18 +1,17 @@
 //! 颜色：CSS `oklch()` → sRGB，以及卡片调色板（fg / 白纱 / 描边 / 拖拽影 / 条）。
 //!
-//! 0.1.7 D2 起产品路径只有一套调色板：墨色深浅（`with_dark_text`）与玻璃深浅
-//! （`with_glass_dark`）各自独立可选。修订八起背板只跟玻璃深浅走：浅玻璃统一
-//! WUC `Lift`（最暗底 Y≈0.4532），深玻璃 `Darken`；文字颜色只换墨色。
-//! 下文「白纱/白字」段落是 D 段历史口径，读时以 `composition.rs` 的 `Lift` 常量为准。
-//! 背板由 GammaTransfer 压顶（每通道 ≤0.42），白纱再把卡面浅化——在深色壁纸上
-//! 是磨砂浅玻璃、在亮壁纸上是中灰玻璃。代价：纱越厚（α 越大）白字最坏对比度
-//! 越低（玻璃=100 时对纯白 underlay 约 2.65:1），这是用户取舍的观感优先口径，
-//! 单测按「纱 α=0 时曲线保 ≥4.5」钉住下限、另钉玻璃=100 的最坏地板。
-//! 背板最坏亮度是纯白 underlay 经 GammaTransfer(A=0.42) 后的 Y≈0.147
-//! （`minicard_shell::composition::ADAPTIVE_WORST_BG_Y`，D0 台架实测），
-//! 本模块单测按这个最坏底逐 token 验对比度；`with_theme(false)` 仅剩探针
-//! `--theme-light` 与旧测试在用（产品不再调用，见 D3）。
+//! 产品路径只有一套调色板：墨色深浅（`with_dark_text`）与玻璃深浅（`with_glass_dark`）
+//! 各自独立可选。文字颜色只换墨色，不改白纱/黑纱。
+//!
+//! 玻璃体感刻度（2026-12-19 定案）起，`Palette::new(thickness, ..)` 的厚度参数是
+//! **新档位 0–100**，浅色白纱的 alpha 由 `minicard_core::glass::light_veil_alpha` 给出
+//! （`0.30·m(t)`，最低档仍有 4.5% 淡霜）；深色黑纱沿用旧口径 `0.30·t/100`，0 档仍为全透。
+//! 浅色底层 `Lift` 也随霜白强度变化：越薄越接近壁纸原色，文字对比度因此更依赖壁纸，
+//! 这是已确认的取舍。对比度保证只在明确的档位/材质下成立：深色 `Darken` 限亮仍是白字保底，
+//! 浅色全厚（t=100，m=1）仍是旧 `Lift` 最亮底。薄档不再承诺旧的最坏底对比度。
+//! `with_theme(false)` 仅剩探针 `--theme-light` 等历史用途（产品不再调用），不改已算好的 veil alpha。
 
+use minicard_core::glass::light_veil_alpha;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 /// oklch → sRGB（CSS Color 4 口径：OKLab 矩阵 → 线性 sRGB → 传输曲线）
@@ -80,9 +79,7 @@ pub fn with_alpha(c: D2D1_COLOR_F, alpha: f32) -> D2D1_COLOR_F {
 pub struct Palette {
     pub debug_alpha: bool,
     pub fg: D2D1_COLOR_F,
-    /// 白纱：纯白低透明度（`glass_alpha` 映射），把限亮背板浅化成磨砂玻璃。
-    /// 注意它会抬高最坏底亮度、压低白字对比度（α=0.30 时纯白 underlay 下
-    /// fg 约 2.65:1）——观感取舍见模块头注，曲线保底在纱 α=0。
+    /// 纱层：浅色时纯白、深色时纯黑；alpha 由 `thickness` 经 core 的同一公式算出。
     pub veil: D2D1_COLOR_F,
     pub border: D2D1_COLOR_F,
     /// Dock 拖拽图标的落地阴影色（2026-11-13 起文字不再用阴影，这里只剩这一处）
@@ -122,6 +119,8 @@ pub struct Palette {
     pub bubble_fg: D2D1_COLOR_F,
     /// `--on-accent`：压在强调色上的字色
     pub on_accent: D2D1_COLOR_F,
+    /// 新厚度档位（0–100，可带补间小数）；切换玻璃深浅时重新计算 veil alpha。
+    thickness: f32,
 }
 
 impl Palette {
@@ -131,12 +130,13 @@ impl Palette {
         color_luminance(self.fg) < 0.5
     }
 
-    /// glass: 0..100（config 的 glass_alpha）→ 白纱 alpha 0..0.30；
-    /// blur 走固定 token。次级 token（muted/warn/fill）在最坏亮底
-    /// （Y≈0.147、纱 α=0）下于单测里逐个验过，取值见下方各行注释。
+    /// `glass`: 新白纱厚度档位 0–100（`glass_profile.thickness`，补间时可为小数）。
+    /// 浅色 veil alpha = `0.30·m(glass)`，最低档仍有淡霜；深色真实 alpha 由
+    /// `with_glass_dark(true)` 按旧口径重算。次级 token 的取值与适用对比度档位见模块头注。
     pub fn new(glass: f32, debug_alpha: bool) -> Self {
         let fg = oklch(0.966, 0.005, 258.3, 1.0);
-        let veil_a = (glass.clamp(0.0, 100.0) / 100.0 * 0.30).clamp(0.0, 0.30);
+        let thickness = if glass.is_nan() { 0.0 } else { glass.clamp(0.0, 100.0) };
+        let veil_a = light_veil_alpha(thickness, false);
         Self {
             debug_alpha,
             fg,
@@ -166,13 +166,14 @@ impl Palette {
             fg44: D2D1_COLOR_F { a: 0.44, ..fg },
             bubble_bg: D2D1_COLOR_F { r: 0.09, g: 0.09, b: 0.11, a: 0.88 },
             bubble_fg: fg,
+            thickness,
         }
     }
 
     /// 文字深浅（外观页「文字颜色」选择，0.1.7 D 段修订三）：只翻墨色，
     /// 玻璃纱色/alpha 不动。深字 = 深墨全套 token（fg 0.24/muted 0.35/
-    /// 深琥珀 warn/深红 danger/黑描边/浅气泡），对浅玻璃最暗底
-    /// （Y≈0.6655，修订六）fg 对比度 ≈11.2；白字保持 `new()` 本体不动。
+    /// 深琥珀 warn/深红 danger/黑描边/浅气泡）；白字保持 `new()` 本体不动。
+    /// 浅色玻璃越薄越接近壁纸原色，深墨在暗壁纸上的对比度不再有旧最坏底保证。
     /// 调用顺序：先 `with_dark_text` 再 `with_accent`（accent_mix 按墨色方向提亮）。
     pub fn with_dark_text(mut self, dark_text: bool) -> Self {
         if !dark_text {
@@ -199,12 +200,11 @@ impl Palette {
         self
     }
 
-    /// 玻璃深浅（外观页「卡片深浅」选择，0.1.7 D 段修订）：只翻 veil 黑白，
-    /// 白墨与全部次级 token 不变。深=黑纱压暗（暗壁纸上近黑玻璃，曲线保底
-    /// 对比度全程成立）；浅=白纱浅化（磨砂浅玻璃，白字对比度随纱厚下降，
-    /// 口径见模块头注）。alpha 保留（来自 `glass_alpha`）。
+    /// 玻璃深浅（外观页「卡片深浅」选择）：翻 veil 黑白并按当前厚度重算 alpha，
+    /// 白墨与全部次级 token 不变。深=旧口径黑纱 `0.30·t/100`（恒等 Darken 限亮，
+    /// t=0 仍全透）；浅=新刻度白纱 `0.30·m(t)`（最薄也带淡霜，随 Lift 强度一起变）。
     pub fn with_glass_dark(mut self, dark: bool) -> Self {
-        let a = self.veil.a;
+        let a = light_veil_alpha(self.thickness, dark);
         self.veil = if dark {
             D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a }
         } else {
@@ -246,8 +246,9 @@ impl Palette {
     ///
     /// `accent_mix`（accent 66% + fg 34%，日历节日标签用）在混合后按墨色方向
     /// 步进提亮/压暗到图形级对比度 ≥3.0（步进上限 60%，保色相）：
-    /// 白墨版往 fg 提亮到限亮最坏底（Y≈0.147）可读；深墨版往 fg 压暗到
-    /// 浅玻璃最暗底（Y≈0.4532，修订八）可读。方向由当前 fg 亮度决定，故须在
+    /// 白墨版以深色 `Darken` 限亮最坏底（Y≈0.147）为参照；深墨版以浅色全厚
+    /// 旧 `Lift` 最暗底（Y≈0.4532）为参照。这两条只覆盖对应的材质档位：深色全档或
+    /// 浅色全厚档；浅色薄档不在此保证内。方向由当前 fg 亮度决定，故须在
     /// `with_dark_text` 之后调用。
     pub fn with_accent(mut self, rgb: [u8; 3]) -> Self {
         self.accent = srgb8(rgb[0], rgb[1], rgb[2]);
@@ -331,130 +332,152 @@ mod tests {
         assert!(p.accent_mix.r < 1.0);
     }
 
-    /// 最坏亮底（纯白 underlay 经 A=0.42 曲线后 sRGB 107、Y≈0.147，纱 α=0）
-    /// 之上的逐 token 对比度。半透明 token 先按 source-over 合成到该底上再算。
-    /// 目标口径（D2 定的对比度目标）：
-    /// fg/fill ≥4.5（正文级，纱 α=0 时由曲线保证），muted ≥4.2，
-    /// warn/accent_mix/danger ≥图形级（饱和色在中灰底上的物理上限，典型暗底另验）。
-    /// 白纱 α>0 时白字对比度下降是已声明取舍（见模块头注与下方地板断言）。
+    fn approx(a: f32, b: f32, tol: f32, what: &str) {
+        assert!((a - b).abs() <= tol, "{what}: got {a}, want {b} (tol {tol})");
+    }
+
+    /// 半透明色按 sRGB source-over 合成到给定底色，返回相对亮度。
+    fn over(c: D2D1_COLOR_F, bg: [f32; 3]) -> f32 {
+        relative_luminance([
+            c.r * c.a + bg[0] * (1.0 - c.a),
+            c.g * c.a + bg[1] * (1.0 - c.a),
+            c.b * c.a + bg[2] * (1.0 - c.a),
+        ])
+    }
+
+    /// 深色玻璃全档位：`Darken` 把纯白 underlay 限到 sRGB 107（Y≈0.147），
+    /// 黑纱按旧口径 `0.30·t/100` 只会再压暗，因此白墨的旧最坏底保证在所有厚度都成立。
+    /// 半透明 token 先按 source-over 合成到「107 × (1−α)」的实际上限底上再算。
     #[test]
-    fn 最坏亮底逐token对比度达标() {
+    fn 深色最坏亮底逐token对比度全档保持旧保证() {
         let worst_y = minicard_shell::composition::ADAPTIVE_WORST_BG_Y;
         let worst_srgb = [0.42f32, 0.42, 0.42]; // 107/255
         assert!(
             (worst_y - relative_luminance(worst_srgb)).abs() < 0.01,
             "常量与 107 灰的亮度应对上"
         );
-        // 半透明色合成到最坏底（sRGB 空间 source-over，与 D2D 8bit 面同口径）
-        let over = |c: D2D1_COLOR_F, bg: [f32; 3]| -> f32 {
-            let rgb = [
-                c.r * c.a + bg[0] * (1.0 - c.a),
-                c.g * c.a + bg[1] * (1.0 - c.a),
-                c.b * c.a + bg[2] * (1.0 - c.a),
+        for thickness in [0.0f32, 30.0, 50.0, 100.0] {
+            let p = Palette::new(thickness, false).with_glass_dark(true);
+            let a = minicard_core::glass::light_veil_alpha(thickness, true);
+            approx(p.veil.a, a, 1e-6, "深色 veil alpha");
+            let bg = [
+                worst_srgb[0] * (1.0 - a),
+                worst_srgb[1] * (1.0 - a),
+                worst_srgb[2] * (1.0 - a),
             ];
-            relative_luminance(rgb)
-        };
-        let vs = |y: f32| contrast_ratio(y, worst_y);
-        let p = Palette::new(0.0, false);
-        assert!(vs(color_luminance(p.fg)) >= 4.5, "fg {} ", vs(color_luminance(p.fg)));
-        assert!(vs(over(p.fill, worst_srgb)) >= 4.5, "fill {}", vs(over(p.fill, worst_srgb)));
-        assert!(vs(color_luminance(p.muted)) >= 4.2, "muted {}", vs(color_luminance(p.muted)));
-        // 白纱把最坏底浅化（玻璃 30 → α=0.09 白纱盖在 107 灰上）：muted 还剩约 3.5。
-        // 这是用户取舍的观感优先口径（浅玻璃+白字）：保证只在纱 α=0 由曲线承担，
-        // 纱越厚对比度越低；玻璃=100（α=0.30）时 fg 对纯白 underlay 约 2.65:1，
-        // 下方钉住这条地板防止日后无声地再滑下去。
-        let veiled_bg = [
-            worst_srgb[0] * (1.0 - 0.09) + 0.09,
-            worst_srgb[1] * (1.0 - 0.09) + 0.09,
-            worst_srgb[2] * (1.0 - 0.09) + 0.09,
-        ];
-        assert!(
-            contrast_ratio(color_luminance(p.muted), relative_luminance(veiled_bg)) >= 3.4,
-            "默认白纱下 muted 约 3.5（观感取舍地板）"
-        );
-        let frosted_bg = [
-            worst_srgb[0] * (1.0 - 0.30) + 0.30,
-            worst_srgb[1] * (1.0 - 0.30) + 0.30,
-            worst_srgb[2] * (1.0 - 0.30) + 0.30,
-        ];
-        assert!(
-            contrast_ratio(color_luminance(p.fg), relative_luminance(frosted_bg)) >= 2.5,
-            "玻璃=100 白纱全开时 fg 最坏应 ≥2.5（用户取舍地板）"
-        );
-        assert!(vs(color_luminance(p.warn)) >= 2.9, "warn {}", vs(color_luminance(p.warn)));
-        // danger 在典型暗底（黑）上是正文级告警；见字段注释的口径
-        assert!(contrast_ratio(color_luminance(p.danger), 0.0) >= 7.0, "danger 对黑");
-        // accent_mix：默认蓝与暗红两种 accent 都被提到图形线以上
-        for acc in [[76, 154, 255], [180, 40, 40], [241, 151, 194]] {
-            let pa = Palette::new(0.0, false).with_accent(acc);
-            assert!(
-                vs(color_luminance(pa.accent_mix)) >= 2.9,
-                "accent {acc:?} 的 accent_mix CR={}",
-                vs(color_luminance(pa.accent_mix))
-            );
+            let floor = relative_luminance(bg);
+            // 0.147 是台架标定近似值；实算 sRGB 0.42 亮度与它相差在 1e-3 内。
+            assert!(floor <= worst_y + 1e-3);
+            let vs = |y: f32| contrast_ratio(y, floor);
+            assert!(vs(color_luminance(p.fg)) >= 4.5, "t={thickness} fg {}", vs(color_luminance(p.fg)));
+            assert!(vs(over(p.fill, bg)) >= 4.5, "t={thickness} fill {}", vs(over(p.fill, bg)));
+            // 旧测试还按未乘黑纱的最坏底 107 验 muted ≥4.2、warn/accent_mix ≥2.9；
+            // 黑纱只降低底亮度，这些下限继续成立。
+            assert!(vs(color_luminance(p.muted)) >= 4.2, "t={thickness} muted {}", vs(color_luminance(p.muted)));
+            assert!(vs(color_luminance(p.warn)) >= 2.9, "t={thickness} warn {}", vs(color_luminance(p.warn)));
+            assert!(contrast_ratio(color_luminance(p.danger), 0.0) >= 7.0, "danger 对黑");
+            for acc in [[76, 154, 255], [180, 40, 40], [241, 151, 194]] {
+                let pa = Palette::new(thickness, false).with_glass_dark(true).with_accent(acc);
+                assert!(
+                    vs(color_luminance(pa.accent_mix)) >= 2.9,
+                    "t={thickness} accent {acc:?} 的 accent_mix CR={}",
+                    vs(color_luminance(pa.accent_mix))
+                );
+            }
         }
     }
 
+    /// 浅色白纱新刻度：0 档不是清透而是 4.5% 淡霜白，30 默认 12.15%，100 到 30%；
+    /// veil 恒纯白 / 纯黑，且 `with_theme(false)` 历史入口不改已算好的 alpha。
     #[test]
-    fn veil_恒白且只浅化() {
-        let p = Palette::new(30.0, false);
-        assert_eq!((p.veil.r, p.veil.g, p.veil.b), (1.0, 1.0, 1.0), "白纱必须纯白");
-        assert!(p.veil.a > 0.08 && p.veil.a < 0.10, "玻璃30 → α0.09，实际 {}", p.veil.a);
-        assert_eq!(Palette::new(0.0, false).veil.a, 0.0);
+    fn veil_按新厚度分层且浅色恒白深色旧口径() {
+        for (t, want_a) in [
+            (0.0f32, 0.045f32),
+            (30.0, 0.1215),
+            (50.0, 0.1725),
+            (100.0, 0.30),
+        ] {
+            let p = Palette::new(t, false);
+            assert_eq!((p.veil.r, p.veil.g, p.veil.b), (1.0, 1.0, 1.0), "浅色白纱必须纯白");
+            approx(p.veil.a, want_a, 1e-6, &format!("浅色 t={t}"));
+            let dark = Palette::new(t, false).with_glass_dark(true);
+            assert_eq!((dark.veil.r, dark.veil.g, dark.veil.b), (0.0, 0.0, 0.0));
+            approx(dark.veil.a, 0.30 * t / 100.0, 1e-6, &format!("深色 t={t}"));
+        }
+        assert_eq!(Palette::new(0.0, false).with_glass_dark(true).veil.a, 0.0);
+        assert_eq!(
+            Palette::new(30.0, false).with_theme(false).veil.a,
+            Palette::new(30.0, false).veil.a,
+            "历史 with_theme(false) 入口只能沿用已算好的 veil alpha"
+        );
+        // 0 档含霜但必须弱于默认/上端；中间补间单调变白。
+        assert!(Palette::new(0.0, false).veil.a < Palette::new(30.0, false).veil.a);
+        assert!(Palette::new(30.0, false).veil.a < Palette::new(100.0, false).veil.a);
+        assert!(Palette::new(12.5, false).veil.a > Palette::new(12.0, false).veil.a);
     }
 
     #[test]
-    fn glass_dark_只翻veil黑白且保留alpha() {
+    fn glass_dark_切换黑白并重算深浅两套alpha() {
         let light = Palette::new(45.0, false);
         let dark = Palette::new(45.0, false).with_glass_dark(true);
         assert_eq!((dark.veil.r, dark.veil.g, dark.veil.b), (0.0, 0.0, 0.0));
-        assert_eq!(dark.veil.a, light.veil.a, "深浅切换不许改玻璃厚度");
-        // 白墨与次级 token 不随深浅变（两版都是白字）
+        approx(dark.veil.a, 0.135, 1e-6, "深色 t45 旧公式");
+        approx(light.veil.a, 0.30 * (0.15 + 0.85 * 0.45), 1e-6, "浅色 t45 新刻度");
+        assert_ne!(dark.veil.a, light.veil.a, "同一厚度在深浅模式不再共享 alpha");
+        // 墨色与次级 token 不随玻璃深浅变（两版都是白字）。
         assert_eq!(dark.fg.r, light.fg.r);
         assert_eq!(dark.muted.r, light.muted.r);
+        // 翻回浅色必须恢复新口径，而不是沿用深色旧 alpha。
         let back = dark.with_glass_dark(false);
         assert_eq!((back.veil.r, back.veil.g, back.veil.b), (1.0, 1.0, 1.0));
+        approx(back.veil.a, light.veil.a, 1e-6, "翻回浅色恢复新 alpha");
+        // 文字颜色只翻墨色，不改白纱/黑纱的 RGB 或 alpha。
+        let white_text = Palette::new(45.0, false).with_glass_dark(true);
+        let dark_text = Palette::new(45.0, false).with_glass_dark(true).with_dark_text(true);
+        assert_eq!((dark_text.veil.r, dark_text.veil.g, dark_text.veil.b), (0.0, 0.0, 0.0));
+        assert_eq!(dark_text.veil.a, white_text.veil.a);
+        assert!(dark_text.is_dark_ink());
     }
 
-    /// 深字版对浅玻璃最暗底（纯黑 underlay、纱 α=0 → RGB≈(177,180,182)，
-    /// Y≈0.4532）：fg/fill ≥4.5，muted ≥3.5，warn/danger/accent_mix ≥图形级，
-    /// danger 对纯白底另验 ≥4.5。veil 不随文字翻转（深浅由玻璃档决定）。
+    /// 深字在浅玻璃上的对比度：只对 **全厚档 t=100（m=1，旧 `Lift` 最暗底 + 30% 白纱）**
+    /// 保持旧结论；新刻度的薄档更接近壁纸本色，暗壁纸上深字不再有旧最坏底保证。
     #[test]
-    fn 深字最坏底对比度达标() {
-        let min_y = minicard_shell::composition::LIFT_MIN_BG_Y;
-        let offs = minicard_shell::composition::LIFT_OFFSETS_8;
-        let floor_srgb = [offs[0] / 255.0, offs[1] / 255.0, offs[2] / 255.0];
-        assert!((min_y - relative_luminance(floor_srgb)).abs() < 0.01);
-        let over = |c: D2D1_COLOR_F| -> f32 {
-            let rgb = [
-                c.r * c.a + floor_srgb[0] * (1.0 - c.a),
-                c.g * c.a + floor_srgb[1] * (1.0 - c.a),
-                c.b * c.a + floor_srgb[2] * (1.0 - c.a),
-            ];
-            relative_luminance(rgb)
-        };
-        let vs = |y: f32| contrast_ratio(y, min_y);
-        let p = Palette::new(0.0, false).with_dark_text(true);
+    fn 浅色深字对比度只对全厚旧lift承诺() {
+        let ton = minicard_core::glass::lift_tone(1.0);
+        let p = Palette::new(100.0, false).with_dark_text(true);
+        approx(p.veil.a, 0.30, 1e-6, "全厚白纱 alpha");
+        // 最暗底 = 纯黑 underlay 经旧 Lift 后，再被 30% 纯白 veil 覆盖。
+        let floor_srgb = std::array::from_fn(|c| ton.off[c] * (1.0 - p.veil.a) + p.veil.a);
+        let floor = relative_luminance(floor_srgb);
+        assert!((floor - minicard_shell::composition::LIFT_MIN_BG_Y).abs() > 0.10,
+            "全厚的新实际底含白纱，应比旧 α=0 地板亮（旧 Lift 最暗底仍由 core 冻结）");
+        let vs = |y: f32| contrast_ratio(y, floor);
         assert!(vs(color_luminance(p.fg)) >= 4.5, "fg {}", vs(color_luminance(p.fg)));
-        assert!(vs(over(p.fill)) >= 4.5, "fill {}", vs(over(p.fill)));
+        assert!(vs(over(p.fill, floor_srgb)) >= 4.5, "fill {}", vs(over(p.fill, floor_srgb)));
         assert!(vs(color_luminance(p.muted)) >= 3.5, "muted {}", vs(color_luminance(p.muted)));
         assert!(vs(color_luminance(p.warn)) >= 2.0, "warn {}", vs(color_luminance(p.warn)));
         assert!(contrast_ratio(color_luminance(p.danger), 1.0) >= 4.5, "danger 对白");
         for acc in [[76, 154, 255], [255, 40, 40], [241, 151, 194]] {
-            let pa = Palette::new(0.0, false).with_dark_text(true).with_accent(acc);
+            let pa = Palette::new(100.0, false).with_dark_text(true).with_accent(acc);
             assert!(
                 vs(color_luminance(pa.accent_mix)) >= 2.9,
                 "accent {acc:?} accent_mix CR={}",
                 vs(color_luminance(pa.accent_mix))
             );
         }
-        // 文字翻转不碰 veil：玻璃档（黑纱）保持，alpha 保持
-        let g = Palette::new(45.0, false).with_glass_dark(true).with_dark_text(true);
-        assert_eq!((g.veil.r, g.veil.g, g.veil.b), (0.0, 0.0, 0.0));
-        assert!(g.veil.a > 0.13 && g.veil.a < 0.14, "α 应为玻璃45→0.135，实际 {}", g.veil.a);
-        // 浅玻璃最暗底上的深字对比度（修订八口径）：正文 ≥7.0:1、次级 ≥5.0:1。
-        assert!(vs(color_luminance(p.fg)) >= 7.0, "fg on Light {}", vs(color_luminance(p.fg)));
-        assert!(vs(color_luminance(p.muted)) >= 5.0, "muted on Light {}", vs(color_luminance(p.muted)));
+        // 薄档反例：t=0 在同样纯黑 underlay 上只剩淡霜，深字对比度明显低于旧保证。
+        let thin = Palette::new(0.0, false).with_dark_text(true);
+        let m = minicard_core::glass::frost_strength(0.0);
+        let ton0 = minicard_core::glass::lift_tone(m);
+        let thin_bg = std::array::from_fn(|c| ton0.off[c] * (1.0 - thin.veil.a) + thin.veil.a);
+        let thin_cr = contrast_ratio(color_luminance(thin.fg), relative_luminance(thin_bg));
+        assert!(thin_cr < 2.0, "薄档 t=0 暗壁纸深字不得伪装成仍有旧最坏底保证：CR={thin_cr}");
+        // 白字在浅色最亮底（纯白 underlay，经全量 Lift + 30% 白纱）也按实际新材料如实记录：
+        // 白墨浅玻璃本来就靠暗壁纸，亮壁纸不承诺正文可读；不为此把曲线钉回全亮上限。
+        let white_ink = Palette::new(100.0, false);
+        let bright_bg = std::array::from_fn(|c| (ton.amp[c] + ton.off[c]) * (1.0 - white_ink.veil.a) + white_ink.veil.a);
+        let bright_cr = contrast_ratio(color_luminance(white_ink.fg), relative_luminance(bright_bg));
+        assert!(bright_cr < 1.5, "全厚白墨在纯白壁纸的对比度应如实低于可读线：CR={bright_cr}");
     }
 
     #[test]

@@ -5,11 +5,12 @@
 //! 每条声明给出「是否变化」与「按什么口径写回」，三处入口只遍历表，不再各维护一份
 //! 字段清单，避免新增或调整字段时漏改其中一处。
 //!
-//! 玻璃刻度方案的接线点只有表里的 `glass_thickness` / `glass_blur` 两项：目前仍按旧
-//! 口径写 `settings.glass_alpha`（上限 255）与 `settings.glass_blur`（上限 100）；
-//! 方案实施时把这两项的 `write` 改为写 `glass_profile = Some(...)`，其余字段不变。
+//! 玻璃刻度：`glass_thickness` / `glass_blur` 是新档位 0–100，读取统一走
+//! `Settings::effective_glass_profile()`；写入只改 `settings.glass_profile = Some(...)`，
+//! 不覆盖旧 `glass_alpha` / `glass_blur` 兼容字段。
 
 use minicard_core::config::{Config, Theme, ZOrder};
+use minicard_core::glass::GlassProfile;
 
 use super::MainState;
 
@@ -52,9 +53,8 @@ fn selected_card_mut<'a>(
 /// `z_desktop`/`z_top` 两个 UI 开关合成一条 `settings.z_order` 声明；选中卡的
 /// `pin`/`x`/`y`/`rate_secs` 四个字段各自一条声明，差量时只写真正变了的那一项。
 ///
-/// 玻璃刻度方案（`docs/plans/2026-12-19-glass-feel-calibration.md` §4.6）实施前先看这里：
-/// `glass_thickness` / `glass_blur` 两条就是旧字段的写入点，改口径只改这两条的 `write`，
-/// 不要在别处另写映射，也不要提前改 `Default` / 读取语义。
+/// 玻璃刻度：两条 `write` 都只写 `glass_profile = Some(...)`（当前两维组成一个原子档位）；
+/// 旧 `glass_alpha` / `glass_blur` 不在这里写，保留磁盘原值供旧版本回退。
 const PERSIST_FIELDS: &[PersistField] = &[
     // ─── settings ───────────────────────────────────────────────────────────
     PersistField::new(
@@ -63,11 +63,21 @@ const PERSIST_FIELDS: &[PersistField] = &[
     ),
     PersistField::new(
         |s, b| s.glass_thickness != b.glass_thickness,
-        |s, cfg| cfg.settings.glass_alpha = s.glass_thickness.min(255) as u8,
+        |s, cfg| {
+            cfg.settings.glass_profile = Some(GlassProfile::new(
+                s.glass_thickness.min(u8::MAX as u32) as u8,
+                s.glass_blur.min(u8::MAX as u32) as u8,
+            ));
+        },
     ),
     PersistField::new(
         |s, b| s.glass_blur != b.glass_blur,
-        |s, cfg| cfg.settings.glass_blur = s.glass_blur.min(100) as u8,
+        |s, cfg| {
+            cfg.settings.glass_profile = Some(GlassProfile::new(
+                s.glass_thickness.min(u8::MAX as u32) as u8,
+                s.glass_blur.min(u8::MAX as u32) as u8,
+            ));
+        },
     ),
     PersistField::new(
         |s, b| s.theme_dark != b.theme_dark,
@@ -249,8 +259,9 @@ impl MainState {
         s.dock_size = crate::dock::normalize_dock_size(cfg.dock.size as u32);
         s.dock_mag = (cfg.dock.mag as u32).min(100);
 
-        s.glass_thickness = cfg.settings.glass_alpha as u32;
-        s.glass_blur = cfg.settings.glass_blur as u32;
+        let glass = cfg.settings.effective_glass_profile();
+        s.glass_thickness = glass.thickness as u32;
+        s.glass_blur = glass.blur as u32;
         s.theme_dark = cfg.settings.theme != Theme::Light;
         s.text_light = cfg.settings.text_light;
         s.autostart = cfg.settings.autostart;
@@ -317,8 +328,9 @@ mod tests {
         let mut cfg = Config::default();
         cfg.settings.accent = [241, 151, 194];
         cfg.settings.theme = Theme::Dark; // 深玻璃档
-        cfg.settings.glass_alpha = 45;
-        cfg.settings.glass_blur = 5;
+        cfg.settings.glass_alpha = 177;
+        cfg.settings.glass_blur = 88;
+        cfg.settings.glass_profile = Some(GlassProfile::new(45, 5));
         cfg.settings.card_gap = 15.0;
         cfg.settings.notify_card = true;
         cfg.settings.notify_max_per_app = 2;
@@ -338,6 +350,12 @@ mod tests {
         let mut out = cfg.clone();
         s.apply_to_config(&mut out);
         assert_eq!(out.settings.theme, Theme::Dark);
+        assert_eq!(out.settings.glass_profile, Some(GlassProfile::new(45, 5)));
+        assert_eq!(
+            (out.settings.glass_alpha, out.settings.glass_blur),
+            (177, 88),
+            "全量写回新 profile 不覆盖旧兼容字段"
+        );
         assert_eq!(s.gap, 15);
         assert!(s.dock_enabled && s.dock_pin);
         assert_eq!(
@@ -382,6 +400,8 @@ mod tests {
     #[test]
     fn apply_to_config_round_trips_page_fields() {
         let mut cfg = Config::default();
+        cfg.settings.glass_alpha = 111;
+        cfg.settings.glass_blur = 88;
         let mut s = MainState::from_config(&cfg);
         s.accent = [63, 169, 122];
         s.glass_thickness = 30;
@@ -398,8 +418,12 @@ mod tests {
         cfg.settings.theme = Theme::Light;
         s.apply_to_config(&mut cfg);
         assert_eq!(cfg.settings.accent, [63, 169, 122]);
-        assert_eq!(cfg.settings.glass_alpha, 30);
-        assert_eq!(cfg.settings.glass_blur, 12);
+        assert_eq!(cfg.settings.glass_profile, Some(GlassProfile::new(30, 12)));
+        assert_eq!(
+            (cfg.settings.glass_alpha, cfg.settings.glass_blur),
+            (111, 88),
+            "只写 glass_profile，旧兼容字段原样保留"
+        );
         assert_eq!(cfg.settings.theme, Theme::Dark);
         assert!(!cfg.settings.text_light, "深字应写回 text_light=false");
         assert!(cfg.settings.autostart);
@@ -408,6 +432,35 @@ mod tests {
         assert_eq!(cfg.dock.size, 56);
         assert_eq!(cfg.dock.mag, 70);
         assert_eq!(cfg.settings.z_order, ZOrder::Normal);
+    }
+
+    #[test]
+    fn from_config_reads_effective_profile_and_does_not_write_legacy_none_on_other_edits() {
+        let mut legacy = Config::default();
+        legacy.settings.glass_profile = None;
+        legacy.settings.glass_alpha = 120;
+        legacy.settings.glass_blur = 80;
+        let base = MainState::from_config(&legacy);
+        assert_eq!((base.glass_thickness, base.glass_blur), (30, 30));
+        // 缺字段的存量配置：只改其他设置时不得顺手把旧字段改成新默认，也不写 profile。
+        let mut other = base.clone();
+        other.accent = [9, 8, 7];
+        let mut out = legacy.clone();
+        other.apply_diff_to_config(&base, &mut out);
+        assert_eq!(out.settings.accent, [9, 8, 7]);
+        assert_eq!(out.settings.glass_profile, None);
+        assert_eq!((out.settings.glass_alpha, out.settings.glass_blur), (120, 80));
+
+        // 首次真正改玻璃档位：只写显式 Some，不碰两个旧字段，也不碰其它设置。
+        let mut edit = base.clone();
+        edit.glass_blur = 64;
+        let mut out = legacy.clone();
+        edit.apply_diff_to_config(&base, &mut out);
+        assert_eq!(out.settings.glass_profile, Some(GlassProfile::new(30, 64)));
+        assert_eq!((out.settings.glass_alpha, out.settings.glass_blur), (120, 80));
+        assert_eq!(out.settings.accent, legacy.settings.accent);
+        assert_eq!(out.settings.theme, legacy.settings.theme);
+        assert_eq!(out.settings.autostart, legacy.settings.autostart);
     }
 
     #[test]
@@ -593,7 +646,8 @@ mod tests {
 
 /// 三处持久化入口的统一声明表对照测试。
 ///
-/// `legacy_apply_*` / `legacy_persisted_diff` 是重构前手写实现的冻结副本（仅重命名，逐行保留），
+/// `legacy_apply_*` / `legacy_persisted_diff` 是表驱动重构前手写实现的对照副本：
+/// 除玻璃两项按 2026-12-19 新刻度改为写 `glass_profile` 外，其余字段保留旧逐行逻辑，
 /// 作为 oracle 与新表驱动实现逐字段、逐边界值、逐选中态对照；任何输出差异都会让测试失败。
 #[cfg(test)]
 mod persist_equivalence_tests {
@@ -606,8 +660,10 @@ mod persist_equivalence_tests {
         /// 页面改动 → `Config`。只写四页真正持有的字段，不碰其余配置。
         fn legacy_apply_to_config(&self, cfg: &mut Config) {
             cfg.settings.accent = self.accent;
-            cfg.settings.glass_alpha = self.glass_thickness.min(255) as u8;
-            cfg.settings.glass_blur = self.glass_blur.min(100) as u8;
+            cfg.settings.glass_profile = Some(GlassProfile::new(
+                self.glass_thickness.min(100) as u8,
+                self.glass_blur.min(100) as u8,
+            ));
             cfg.settings.theme = if self.theme_dark {
                 Theme::Dark
             } else {
@@ -665,11 +721,11 @@ mod persist_equivalence_tests {
             if self.accent != base.accent {
                 cfg.settings.accent = self.accent;
             }
-            if self.glass_thickness != base.glass_thickness {
-                cfg.settings.glass_alpha = self.glass_thickness.min(255) as u8;
-            }
-            if self.glass_blur != base.glass_blur {
-                cfg.settings.glass_blur = self.glass_blur.min(100) as u8;
+            if self.glass_thickness != base.glass_thickness || self.glass_blur != base.glass_blur {
+                cfg.settings.glass_profile = Some(GlassProfile::new(
+                    self.glass_thickness.min(100) as u8,
+                    self.glass_blur.min(100) as u8,
+                ));
             }
             if self.theme_dark != base.theme_dark {
                 cfg.settings.theme = if self.theme_dark {
@@ -855,8 +911,10 @@ mod persist_equivalence_tests {
             ),
         ];
         cfg.settings.accent = [76, 154, 255];
-        cfg.settings.glass_alpha = 45;
-        cfg.settings.glass_blur = 5;
+        // 旧字段设为哨兵：映射新 profile 时任何写入旧字段都会被对照测试抓到。
+        cfg.settings.glass_alpha = 177;
+        cfg.settings.glass_blur = 88;
+        cfg.settings.glass_profile = Some(GlassProfile::new(45, 5));
         cfg.settings.theme = Theme::Light;
         cfg.settings.text_light = true;
         cfg.settings.autostart = false;
@@ -886,6 +944,7 @@ mod persist_equivalence_tests {
     #[derive(Debug, PartialEq)]
     struct MappedConfig {
         accent: [u8; 3],
+        glass_profile: Option<GlassProfile>,
         glass_alpha: u8,
         glass_blur: u8,
         theme: Theme,
@@ -916,6 +975,7 @@ mod persist_equivalence_tests {
     fn mapped(cfg: &Config) -> MappedConfig {
         MappedConfig {
             accent: cfg.settings.accent,
+            glass_profile: cfg.settings.glass_profile,
             glass_alpha: cfg.settings.glass_alpha,
             glass_blur: cfg.settings.glass_blur,
             theme: cfg.settings.theme,
@@ -1079,33 +1139,72 @@ mod persist_equivalence_tests {
     }
 
     #[test]
-    fn glass_fields_keep_legacy_clamp_and_write_old_fields_until_calibration_lands() {
+    fn glass_fields_clamp_to_100_write_only_profile_and_leave_legacy_fields() {
         let cfg = fixture_cfg();
         let base = MainState::from_config(&cfg);
+        let legacy_before = (cfg.settings.glass_alpha, cfg.settings.glass_blur);
+        assert_eq!(legacy_before, (177, 88));
 
-        // 旧口径：glass_thickness 写 glass_alpha（min 255），glass_blur 写 glass_blur（min 100）。
-        for thickness in [0u32, 1, 30, 45, 100, 255, 256, 300, u32::MAX] {
+        // 新口径：glass_thickness 0–100，写进 glass_profile.thickness；不碰旧字段。
+        for thickness in [0u32, 1, 30, 45, 100, 101, 255, 256, 300, u32::MAX] {
             let mut state = base.clone();
             state.glass_thickness = thickness;
             let full =
                 assert_same_as_legacy(&format!("glass_thickness={thickness}"), &base, &state, &cfg);
-            assert_eq!(full.glass_alpha, thickness.min(255) as u8);
-            assert_eq!(full.glass_blur, 5, "改厚度不得碰模糊字段");
+            assert_eq!(
+                full.glass_profile,
+                Some(GlassProfile::new(thickness.min(100) as u8, 5))
+            );
+            assert_eq!((full.glass_alpha, full.glass_blur), legacy_before, "改厚度不得碰旧字段");
+            let mut diff = cfg.clone();
+            state.apply_diff_to_config(&base, &mut diff);
+            assert_eq!(diff.settings.glass_profile, full.glass_profile);
+            assert_eq!(
+                (diff.settings.glass_alpha, diff.settings.glass_blur),
+                legacy_before,
+                "差量也只写 profile"
+            );
         }
         for blur in [0u32, 1, 5, 30, 100, 101, 255, 1000, u32::MAX] {
             let mut state = base.clone();
             state.glass_blur = blur;
             let full = assert_same_as_legacy(&format!("glass_blur={blur}"), &base, &state, &cfg);
-            assert_eq!(full.glass_blur, blur.min(100) as u8);
-            assert_eq!(full.glass_alpha, 45, "改模糊不得碰厚度字段");
+            assert_eq!(
+                full.glass_profile,
+                Some(GlassProfile::new(45, blur.min(100) as u8))
+            );
+            assert_eq!((full.glass_alpha, full.glass_blur), legacy_before, "改模糊不得碰旧字段");
+            let mut diff = cfg.clone();
+            state.apply_diff_to_config(&base, &mut diff);
+            assert_eq!(diff.settings.glass_profile, full.glass_profile);
+            assert_eq!(
+                (diff.settings.glass_alpha, diff.settings.glass_blur),
+                legacy_before,
+                "差量也只写 profile"
+            );
         }
-        // 两个玻璃字段同时改：全量/差量仍与旧实现一致；差量分别写两个旧字段。
+        // 两个玻璃字段同时改：全量/差量都写同一个完整、夹紧后的 profile。
         let mut both = base.clone();
         both.glass_thickness = 30;
         both.glass_blur = 30;
         let full = assert_same_as_legacy("glass both", &base, &both, &cfg);
-        assert_eq!((full.glass_alpha, full.glass_blur), (30, 30));
+        assert_eq!(full.glass_profile, Some(GlassProfile::new(30, 30)));
+        assert_eq!((full.glass_alpha, full.glass_blur), legacy_before);
         assert!(both.legacy_persisted_diff(&base));
+        let mut diff = cfg.clone();
+        both.apply_diff_to_config(&base, &mut diff);
+        assert_eq!(diff.settings.glass_profile, Some(GlassProfile::new(30, 30)));
+        assert_eq!((diff.settings.glass_alpha, diff.settings.glass_blur), legacy_before);
+        // 仅改其它字段时，diff 绝不动 profile（哪怕盘上是旧配置 None）。
+        let mut legacy = cfg.clone();
+        legacy.settings.glass_profile = None;
+        let legacy_base = MainState::from_config(&legacy);
+        let mut accent_only = legacy_base.clone();
+        accent_only.accent = [1, 2, 3];
+        let mut out = legacy.clone();
+        accent_only.apply_diff_to_config(&legacy_base, &mut out);
+        assert_eq!(out.settings.glass_profile, None);
+        assert_eq!(out.settings.accent, [1, 2, 3]);
     }
 
     #[test]
@@ -1206,8 +1305,12 @@ mod persist_equivalence_tests {
         state.rate_secs = 5;
 
         let full = assert_same_as_legacy("combined", &base, &state, &cfg);
-        assert_eq!(full.glass_alpha, 255);
-        assert_eq!(full.glass_blur, 100);
+        assert_eq!(full.glass_profile, Some(GlassProfile::new(100, 100)));
+        assert_eq!(
+            (full.glass_alpha, full.glass_blur),
+            (177, 88),
+            "组合写回也不得覆盖旧兼容字段"
+        );
         assert_eq!(full.notify_max_per_app, 1);
         assert_eq!(full.z_order, ZOrder::Normal);
         assert_eq!(full.weather_city, "旧城", "空城市不得覆盖盘上城市");

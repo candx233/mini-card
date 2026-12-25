@@ -45,6 +45,7 @@ pub(super) fn aux_create(
     hinst: windows::Win32::Foundation::HMODULE,
     cfg: &Config,
     blur: f32,
+    frost: f32,
     x: i32,
     y: i32,
     w: i32,
@@ -64,7 +65,7 @@ pub(super) fn aux_create(
         h,
         dpi_sys,
         radius_dip: minicard_cards::netpanel::RADIUS,
-        material: BackdropMaterial::from_theme(cfg.settings.theme, blur),
+        material: BackdropMaterial::from_theme(cfg.settings.theme, blur, frost),
     })
 }
 
@@ -139,6 +140,7 @@ impl AuxPanel {
         hinst: windows::Win32::Foundation::HMODULE,
         cfg: &Config,
         blur: f32,
+        frost: f32,
         dpi_sys: f32,
     ) -> Result<Self> {
         use minicard_cards::netpanel;
@@ -148,7 +150,7 @@ impl AuxPanel {
         let s0 = dpi_sys / 96.0;
         let pw = (netpanel::PANEL_W * s0).round() as i32;
         let ph = (h0 * s0).round() as i32;
-        let (hwnd, gfx, dpi) = aux_create(cls, hinst, cfg, blur, 0, 0, pw, ph, dpi_sys)?;
+        let (hwnd, gfx, dpi) = aux_create(cls, hinst, cfg, blur, frost, 0, 0, pw, ph, dpi_sys)?;
         AUX_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         Ok(Self {
             kind: AuxKind::Network,
@@ -226,9 +228,10 @@ impl AuxPanel {
         place: OverlayPlace,
         cfg: &Config,
         blur: f32,
+        frost: f32,
     ) -> bool {
         let Ok((hwnd, gfx, dpi)) = aux_create(
-            self.cls, self.hinst, cfg, blur, rect.x, rect.y, rect.w, rect.h, place.dpi,
+            self.cls, self.hinst, cfg, blur, frost, rect.x, rect.y, rect.w, rect.h, place.dpi,
         ) else {
             minicard_shell::mlog!("状态面板：重建窗口失败，保留旧窗");
             return false;
@@ -346,6 +349,7 @@ impl AuxPanel {
         place: Option<OverlayPlace>,
         cfg: &Config,
         blur: f32,
+        frost: f32,
     ) {
         let active = self.open || self.anim.is_some();
         if !active {
@@ -397,7 +401,7 @@ impl AuxPanel {
             return;
         }
         let rect = place.rect(self.kind.width(), self.h);
-        self.recreate_for_dpi_rect(rect, place, cfg, blur, now);
+        self.recreate_for_dpi_rect(rect, place, cfg, blur, frost, now);
     }
 
     /// 真正的一次性 DPI 重建：新 Gfx 在新 DPI 的最终矩形上，保留逻辑态与开合动画进度。
@@ -407,6 +411,7 @@ impl AuxPanel {
         place: OverlayPlace,
         cfg: &Config,
         blur: f32,
+        frost: f32,
         now: Instant,
     ) {
         let was_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
@@ -414,7 +419,7 @@ impl AuxPanel {
         let old_anim = self.anim.clone();
         let old_hwnd = self.hwnd.0;
         let Ok((hwnd, gfx, dpi)) = aux_create(
-            self.cls, self.hinst, cfg, blur, rect.x, rect.y, rect.w, rect.h, place.dpi,
+            self.cls, self.hinst, cfg, blur, frost, rect.x, rect.y, rect.w, rect.h, place.dpi,
         ) else {
             minicard_shell::mlog!("状态面板：DPI 变化重建失败，保留旧窗");
             return;
@@ -541,7 +546,14 @@ impl AuxPanel {
     /// 打开指定页：按统一锚点投放（当前 Dock 帧的对应状态格中线/条顶 + 工作区夹紧），
     /// 首次显示整窗新建在最终 rect，之后复用同一 HWND/Gfx 原地摆放/resize。
     /// 弹出动画/玻璃起雾与音频面板同一条曲线；与通知/音频面板互斥由调用方保证。
-    pub(super) fn show(&mut self, kind: AuxKind, place: OverlayPlace, cfg: &Config, blur: f32) {
+    pub(super) fn show(
+        &mut self,
+        kind: AuxKind,
+        place: OverlayPlace,
+        cfg: &Config,
+        blur: f32,
+        frost: f32,
+    ) {
         use minicard_cards::netpanel;
         sys_init();
         self.kind = kind;
@@ -616,7 +628,7 @@ impl AuxPanel {
         }
         let need_rebuild = !self.built || (self.dpi - place.dpi).abs() > 0.01;
         if need_rebuild {
-            if !self.rebuild(rect, place, cfg, blur) {
+            if !self.rebuild(rect, place, cfg, blur, frost) {
                 return;
             }
             self.pop_last = (1.0, 1.0);
@@ -834,30 +846,32 @@ impl AuxPanel {
     }
 
     /// 开合动画推进（与 AudioPanel::anim_step 同一口径：到点精确复位 σ 与变换，并按 cfg.dock.z 复套层级）。
-    pub(super) fn anim_step(&mut self, now: Instant, blur: f32, z: minicard_core::config::ZOrder) {
+    pub(super) fn anim_step(
+        &mut self,
+        now: Instant,
+        blur: f32,
+        frost: f32,
+        z: minicard_core::config::ZOrder,
+    ) {
         let Some(step) = step_panel_anim(&mut self.anim, now) else {
             return;
         };
+        // 与音频面板同口径：到点展开帧把雾度直接取精确1.0，σ 与 frost 只提交一次。
+        let fog = panel_fog_for_update(step.opening, step.done, step.fog);
         apply_panel_fog(
             &self.gfx,
             &mut self.fog_k,
             &mut self.last_sigma,
             blur,
-            step.fog,
+            fog,
+            frost,
         );
         self.sync_aux_pop(step.scale, step.alpha);
         if !step.done {
             return;
         }
         self.anim = None;
-        if step.opening {
-            if (self.last_sigma - blur).abs() > 0.0 {
-                if let Some(g) = self.gfx.as_ref() {
-                    g.set_backdrop_sigma(blur);
-                }
-                self.last_sigma = blur;
-            }
-        } else {
+        if !step.opening {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -902,9 +916,17 @@ impl AuxPanel {
         }
     }
 
-    /// 每循环一拍调用：快照变/hover 变才重绘；分页与高度补间按显示帧推进；
+    /// 每循环一拍调用：快照变/hover 变/材质调色板变了才重绘；分页与高度补间按显示帧推进；
     /// 高度变化只原地 SetWindowPos + Gfx::resize + 重绘，不重建 HWND。
-    pub(super) fn tick(&mut self, te: &TextEngine, pal: &Palette, blur: f32, cfg: &Config) -> bool {
+    pub(super) fn tick(
+        &mut self,
+        te: &TextEngine,
+        pal: &Palette,
+        blur: f32,
+        frost: f32,
+        cfg: &Config,
+        palette_dirty: bool,
+    ) -> bool {
         use minicard_cards::audiopanel as ap;
         use minicard_cards::netpanel::{self, Page};
         use minicard_core::sysstatus::NetState;
@@ -913,7 +935,8 @@ impl AuxPanel {
             return false;
         }
         let now = Instant::now();
-        let mut dirty = false;
+        // 可见（含收起淡出）状态下 Palette 变了必须重绘内容层的 veil/墨色，不能只换底层。
+        let mut dirty = panel_content_palette_dirty(palette_dirty, self.open, self.anim.is_some());
         let dt_s = self.last_tick.elapsed().as_secs_f32();
         let dt_ms = dt_s * 1000.0;
         self.last_tick = now;
@@ -1095,13 +1118,7 @@ impl AuxPanel {
             }
         }
         if self.anim.is_some() {
-            self.anim_step(now, blur, cfg.dock.z);
-        } else if self.open && (self.last_sigma - blur).abs() > 0.002 {
-            self.last_sigma = blur;
-            self.fog_k = 1.0;
-            if let Some(g) = &self.gfx {
-                g.set_backdrop_sigma(blur);
-            }
+            self.anim_step(now, blur, frost, cfg.dock.z);
         }
         if self.open && self.anim.is_none() && self.relayout_deferred {
             if let Some(snap) = self.snap.clone() {
@@ -1109,11 +1126,12 @@ impl AuxPanel {
                 dirty = true;
             }
         }
-        if dirty && self.open {
+        let visible = self.open || self.anim.is_some();
+        if dirty && visible {
             self.paint(te, pal);
             self.paint_pending = false;
         }
-        dirty && self.open
+        dirty && visible
     }
 
     pub(super) fn on_down(

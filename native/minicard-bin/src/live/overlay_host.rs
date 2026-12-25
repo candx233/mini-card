@@ -7,8 +7,8 @@
 //! - 原地改尺寸的 `SetWindowPos + Gfx::resize`、跟随 Dock 的无尺寸搬窗；
 //! - 弹入变换/开合动画起止的公共缓存与合成器写入。
 //!
-//! 材质参数统一由调用方传入 [`BackdropMaterial`]，新建/重建路径不得绕过这里另拼
-//! `new_scaled_*`（玻璃刻度方案的霜白强度后续也在这一层统一落到新 Gfx）。
+//! 材质参数统一由调用方传入 [`BackdropMaterial`]（模式、实际 σ DIP、霜白强度 m），
+//! 新建/重建路径不得绕过这里另拼 `new_scaled_*`，也不得退回旧的固定 Lift 全亮。
 
 use super::*;
 
@@ -259,19 +259,70 @@ pub(super) fn step_panel_anim(anim: &mut Option<PanelAnim>, now: Instant) -> Opt
     })
 }
 
-/// 把动画这一刻的雾度写进合成器（与上次写入差 > 0.002 才写，静止不重复打合成器）。
+/// 把动画这一刻的雾度与当前霜白强度作为**一次**背板更新写进合成器。
+///
+/// 动画每一拍雾度都可能变；若同拍白纱档位也在补间，分开调 `set_backdrop_frost`
+/// 与 `set_backdrop_sigma` 会连续重建两次 effect brush。这里统一走合并入口，
+/// σ = 当前目标 blur × 动画雾度，m 取当前霜白强度；WucRoot 自己按 σ/m 容差判断
+/// 是否真需要重建，静止值不重复重建。无 Gfx（重建间隙）仍推进缓存，下一帧补写。
 pub(super) fn apply_panel_fog(
     gfx: &Option<Gfx>,
     fog_k: &mut f32,
     last_sigma: &mut f32,
     blur: f32,
     fog: f32,
+    frost: f32,
 ) {
-    if (*fog_k - fog).abs() > 0.002 {
-        if let Some(g) = gfx.as_ref() {
-            g.set_backdrop_sigma(blur * fog);
-        }
-        *fog_k = fog;
-        *last_sigma = blur * fog;
+    let sigma = blur * fog;
+    if let Some(g) = gfx.as_ref() {
+        g.set_backdrop_sigma_and_frost(sigma, frost);
     }
+    *fog_k = fog;
+    *last_sigma = sigma;
+}
+
+/// 开合动画本拍要提交的雾度系数。展开到点判定是 p≥0.999，可能比 440ms 早一帧，
+/// 此拍 `step.fog` 还差最后一点（200Hz 约0.9915）；到点帧直接把系数取精确1.0，
+/// 让 `apply_panel_fog` 用一次合并提交把 σ 落到配置值，不再先写近似值再单独回写。
+pub(super) fn panel_fog_for_update(opening: bool, done: bool, fog: f32) -> f32 {
+    if opening && done {
+        1.0
+    } else {
+        fog
+    }
+}
+
+/// 通知面板本拍是否要写合并背板参数。
+/// `was_animating` 必须取 `panel_anim_step` 清动画之前的快照：展开完成帧动画已清空，
+/// 但这一拍仍须把 σ 从上一拍的 `blur×k` 回正到精确 `blur×1.0`。
+pub(super) fn panel_backdrop_write_needed(
+    animating: bool,
+    was_animating: bool,
+    deferred_from_tween: bool,
+    material_moving: bool,
+    fog_delta: f32,
+) -> bool {
+    (animating || was_animating || deferred_from_tween)
+        && (material_moving || fog_delta.abs() > 0.002)
+}
+
+/// 通知面板的“刚完成”帧必须按动画弹层绕过 Dock 让帧/遮挡闸门：
+/// `panel_anim_step` 已清空 `panel_anim`，但最终 σ=blur×1.0 的合并写还没提交。
+/// 若完成帧被让帧跳过，下一拍 `was_animating` 已为 false，就没有机会回正了。
+pub(super) fn panel_completion_bypasses_yield(
+    panel: bool,
+    was_animating: bool,
+    anim_present: bool,
+) -> bool {
+    panel && was_animating && !anim_present
+}
+
+/// 音频/状态面板的内容层是否需要因材质调色板变化而重绘。
+/// 打开可见或正在收起淡出（`anim.is_some()`）都要跟上新的 veil/墨色；隐藏静置不唤醒。
+pub(super) fn panel_content_palette_dirty(
+    palette_dirty: bool,
+    open: bool,
+    animating: bool,
+) -> bool {
+    palette_dirty && (open || animating)
 }

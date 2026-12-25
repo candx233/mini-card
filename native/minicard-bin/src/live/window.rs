@@ -33,6 +33,7 @@ pub(super) fn handle_display_changed(
     dock_win: Option<&mut DockWin>,
     cfg: &Config,
     blur: f32,
+    frost: f32,
     debounce: &mut DisplayDebounce,
 ) {
     // 每个窗口都会收到一次 WM_DPICHANGED / WM_DISPLAYCHANGE → 合并成一次处理
@@ -66,7 +67,7 @@ pub(super) fn handle_display_changed(
                 win.h,
                 new_dpi,
                 win.kind,
-                BackdropMaterial::from_theme(cfg.settings.theme, blur),
+                BackdropMaterial::from_theme(cfg.settings.theme, blur, frost),
             ) {
                 Ok(g) => {
                     if win.panel {
@@ -116,7 +117,7 @@ pub(super) fn handle_display_changed(
         if new_dpi > 0.0 {
             dw.dpi = new_dpi;
         }
-        if let Err(e) = dock_rebuild(dw, cfg, blur) {
+        if let Err(e) = dock_rebuild(dw, cfg, blur, frost) {
             minicard_shell::mlog!("显示器变化后 Dock 重建失败: {e:?}");
         }
     }

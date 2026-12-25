@@ -484,19 +484,92 @@ fn overlay_anim_step_endpoints_are_exact() {
     assert_eq!((down.scale, down.alpha), (PANEL_POP_FROM, 0.0));
 }
 
-/// 雾度写入阈值：小于 0.002 的抖动不重复打合成器；跨过阈值就更新缓存。
-/// 无 Gfx（重建间隙）时仍更新缓存（下一帧有 Gfx 后按缓存差补写），但不碰合成器。
+/// 面板开合动画：每拍把 (σ×雾度, 当前 frost) 作为一个合并物料提交，并同步两个缓存。
+/// 无 Gfx（重建间隙）仍推进缓存；有 Gfx 时由 WucRoot 按容差决定是否真的重建。
+/// 这里验证即使雾度只动了一点、或霜白/模糊在动而雾度没动，缓存也跟随同一拍的目标。
 #[test]
-fn overlay_fog_write_respects_tolerance_and_cache() {
+fn overlay_anim_material_tracks_combined_target_and_cache() {
     let no_gfx: Option<Gfx> = None;
     let mut fog_k = 1.0f32;
     let mut last_sigma = 7.0f32;
-    apply_panel_fog(&no_gfx, &mut fog_k, &mut last_sigma, 10.0, 1.001);
-    assert_eq!(fog_k, 1.0);
-    assert_eq!(last_sigma, 7.0);
-    apply_panel_fog(&no_gfx, &mut fog_k, &mut last_sigma, 10.0, 0.5);
+    apply_panel_fog(&no_gfx, &mut fog_k, &mut last_sigma, 10.0, 1.001, 0.405);
+    assert_eq!(fog_k, 1.001);
+    assert!((last_sigma - 10.01).abs() < 1e-5);
+    apply_panel_fog(&no_gfx, &mut fog_k, &mut last_sigma, 10.0, 0.5, 0.575);
     assert_eq!(fog_k, 0.5);
     assert_eq!(last_sigma, 5.0, "缓存按 blur × fog 更新，不变量是 0.5×10");
+    // 模糊/霜白目标变了、动画雾度恰好没动：动画分支仍须以下一拍的新 blur 重算并随同 frost 提交。
+    apply_panel_fog(&no_gfx, &mut fog_k, &mut last_sigma, 14.0, 0.5, 0.788);
+    assert_eq!(last_sigma, 7.0);
+}
+
+/// 白纱补间/主题/文字色改了 Palette：可见的音频/状态面板内容层必须重绘；
+/// 打开中、正在收起淡出都算可见，隐藏静置不唤醒。
+#[test]
+fn overlay_palette_change_redraws_open_or_closing_panels_only() {
+    assert!(panel_content_palette_dirty(true, true, false));
+    assert!(panel_content_palette_dirty(true, true, true));
+    assert!(panel_content_palette_dirty(true, false, true));
+    assert!(!panel_content_palette_dirty(true, false, false));
+    assert!(!panel_content_palette_dirty(false, true, false));
+    assert!(!panel_content_palette_dirty(false, false, true));
+}
+
+/// 音频/状态面板展开到点那一拍：雾度直接取精确1.0，合并提交一次同时把
+/// last_sigma 落到配置 blur；不再出现“先写 blur×0.9915 再单独回写 blur”的第二次重建。
+#[test]
+fn overlay_opening_completion_submits_exact_full_material_once() {
+    let no_gfx: Option<Gfx> = None;
+    let blur = 2.594_793_8f32;
+    let frost = 0.405f32;
+    assert_eq!(panel_fog_for_update(true, true, 0.98875), 1.0);
+    assert_eq!(panel_fog_for_update(true, false, 0.98875), 0.98875);
+    assert_eq!(panel_fog_for_update(false, true, 0.003), 0.003);
+
+    let mut fog_k = 0.98875f32;
+    let mut last_sigma = blur * 0.98875;
+    let fog = panel_fog_for_update(true, true, 0.98875);
+    apply_panel_fog(&no_gfx, &mut fog_k, &mut last_sigma, blur, fog, frost);
+    assert_eq!(fog_k, 1.0);
+    assert_eq!(last_sigma, blur, "到点帧唯一一次合并提交已把 σ 精确落到目标");
+}
+
+/// 回归：通知面板普通展开到点前，panel_anim_step 已清空 panel_anim；完成拍仍须
+/// 放行一次 σ=blur×1.0 的合并写入，不能停在最后一帧的 blur×k 而持续欠糊。
+#[test]
+fn overlay_notify_completion_frame_still_writes_final_material() {
+    // 普通展开完成拍：animating_now=false，但 was_animating=true，上一拍 k≈0.985。
+    assert!(panel_backdrop_write_needed(
+        false, true, false, false, 0.985 - 1.0
+    ));
+    // 到点截断误差很小但材质/模糊同拍变化，也必须写。
+    assert!(panel_backdrop_write_needed(
+        false, true, false, true, -0.0005
+    ));
+    // 开合进行中：雾度系数在动就写；恰好不动且无材质变化则省掉。
+    assert!(panel_backdrop_write_needed(
+        true, true, false, false, 0.02
+    ));
+    assert!(!panel_backdrop_write_needed(
+        true, true, false, false, 0.001
+    ));
+    assert!(panel_backdrop_write_needed(
+        true, true, false, true, 0.001
+    ));
+    // 静止的通知面板由主循环非动画分支写；tick 的绘制循环不重复写。
+    assert!(!panel_backdrop_write_needed(
+        false, false, false, true, 0.04
+    ));
+    // 补间时因动画延后写，完成同一拍仍要补交合并更新。
+    assert!(panel_backdrop_write_needed(
+        false, true, true, true, 0.0
+    ));
+    // 完成帧即使 Dock 正忙也必须绕过让帧闸门，保证上面的最终写入真的能执行。
+    assert!(panel_completion_bypasses_yield(true, true, false));
+    // 普通静止帧不冒充完成帧；进行中的动画仍由原有 pop 条件绕过，不靠此标志。
+    assert!(!panel_completion_bypasses_yield(true, false, false));
+    assert!(!panel_completion_bypasses_yield(true, true, true));
+    assert!(!panel_completion_bypasses_yield(false, true, false));
 }
 
 /// 弹入变换写合成器：没有 Gfx 时不推进 pop_last（重建完下一帧再补写），
@@ -511,4 +584,36 @@ fn overlay_pop_sync_waits_for_gfx_before_advancing_cache() {
         panel_pop_should_apply(pop_last, (0.9, 0.5)),
         "缓存未推进，下一帧有 Gfx 时必须仍会写入"
     );
+}
+
+#[test]
+fn live_start_sigma_uses_profile_when_flag_omitted_and_keeps_explicit_actual_sigma() {
+    use minicard_core::glass::{blur_sigma_dip, GlassProfile};
+
+    // 直接 `--live` 省略 `--blur`：必须按有效档位换算，不能落回旧默认 σ=30。
+    assert_eq!(startup_sigma_dip(None, GlassProfile::new(30, 0)), 0.0);
+    assert_eq!(startup_sigma_dip(None, GlassProfile::new(30, 50)), 6.0);
+    assert_eq!(startup_sigma_dip(None, GlassProfile::new(30, 75)), 14.0);
+    let default = startup_sigma_dip(None, GlassProfile::default());
+    assert!((default - blur_sigma_dip(30.0)).abs() < 1e-6);
+    assert!((default - 2.594_793_8).abs() < 1e-6, "默认应是 σ≈2.595 而不是旧 30");
+
+    // 壳/探针显式传的是实际 σ（DIP），合法值保持原义，即使与配置档位不同。
+    assert_eq!(
+        startup_sigma_dip(Some(6.0), GlassProfile::new(30, 50)),
+        6.0
+    );
+    assert_eq!(
+        startup_sigma_dip(Some(30.0), GlassProfile::new(30, 0)),
+        30.0
+    );
+
+    // 非法值不能覆盖配置有效档位。
+    for bad in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            startup_sigma_dip(Some(bad), GlassProfile::new(30, 50)),
+            6.0,
+            "bad={bad}"
+        );
+    }
 }

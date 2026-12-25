@@ -1,0 +1,19 @@
+FINAL RELEASE TWEEN PROBE (definitive artifacts)  2026-12-25T20:58:36.8182158+08:00
+artifact minicard-bin.exe size=3821056 mtime=2026-12-25T20:56:04.4606747+08:00 sha256=4784814355A0C7257F5823BDCDA1A599D8ED47989CE9723894C28DE318B3DF02
+artifact mini-card.exe size=13063168 mtime=2026-12-25T20:58:11.5175329+08:00 sha256=7F5E0A3B415AADB789162DFC3F2F405AAF4E27C0F0CA2EA5488032803054E440
+perf rect 80 80 320 200 main iconic False
+click100 (0, 0)
+steady100 gray 213.0 cfg ['blur', '=', '30', 'thickness', '=', '100']
+click0 (0, 0) message_elapsed_ms 27.89
+AT target_ms=   40 capture_pre_ms=  40.6 capture_post_ms=  69.7 gray=198.67
+AT target_ms=   80 capture_pre_ms=  80.5 capture_post_ms= 105.1 gray=184.33
+AT target_ms=  120 capture_pre_ms= 120.8 capture_post_ms= 144.0 gray=176.33
+AT target_ms=  160 capture_pre_ms= 160.7 capture_post_ms= 180.9 gray=169.33
+AT target_ms=  200 capture_pre_ms= 201.0 capture_post_ms= 226.4 gray=161.00
+AT target_ms=  300 capture_pre_ms= 301.0 capture_post_ms= 321.5 gray=152.67
+AT target_ms=  400 capture_pre_ms= 400.1 capture_post_ms= 423.7 gray=147.33
+AT target_ms=  500 capture_pre_ms= 500.9 capture_post_ms= 521.2 gray=145.33
+AT target_ms=  700 capture_pre_ms= 701.4 capture_post_ms= 729.9 gray=143.67
+AT target_ms= 1000 capture_pre_ms=1000.1 capture_post_ms=1023.1 gray=143.00
+AT target_ms= 1500 capture_pre_ms=1500.1 capture_post_ms=1520.0 gray=143.00
+final_cfg ['blur', '=', '30', 'thickness', '=', '0']

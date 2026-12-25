@@ -114,8 +114,10 @@ struct NativeMain {
     preview: PreviewData,
     cover_key: String,
     cover: Option<Arc<Image>>,
-    /// 上一帧同步给 WUC 合成器的背板 σ（DIP）；外观页滑条变了才重建 effect brush。
+    /// 上一帧同步给 WUC 合成器的背板 σ（DIP）；外观页模糊档位变了才重建 effect brush。
     backdrop_sigma: std::cell::Cell<f32>,
+    /// 上一帧同步给 WUC 合成器的霜白强度 m；厚度/主题/墨色变化时保持与 live 同源。
+    backdrop_frost: std::cell::Cell<f32>,
     last_data_hash: u64,
     /// 上一次给 Dock 页预览加载回收站图标时的空/满状态（1s 数据拍里状态翻转换图标用）
     dock_recycle_full: bool,
@@ -279,6 +281,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         cover_key: String::new(),
         cover: None,
         backdrop_sigma: std::cell::Cell::new(-1.0),
+        backdrop_frost: std::cell::Cell::new(-1.0),
         last_data_hash: 0,
         hits: HitTable::default(),
         hover: None,

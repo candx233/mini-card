@@ -5,15 +5,16 @@
 ## 现行规范
 
 - [主界面字体与间距排版规则（canonical v4）](typography-system.md) — 主窗字体角色、间距、对齐、禁止项与验收的现行规则。
+- [玻璃体感刻度调整验收记录（2026-12-25）](glass-feel-calibration-acceptance.md) — 白纱淡霜起步、模糊指数刻度的实现落点、自动化门禁、隔离实例 WUC 实拍测量与未取证边界。
 
 ## 开发与构建
 
 - [开发与构建说明](development.md) — 前置条件、workspace/产物布局、`cargo xtask` 命令表、debug/release 开发循环、native 新鲜度失败、`legacy_config`、`dev-hooks` 边界与 `src-tauri/` 更名评估。
 - 用户首页与项目说明：[根 README](../README.md)；发版工具用法：[tools/verify/README.md](../tools/verify/README.md)。
 
-## 待实施定稿方案（未实施，勿删）
+## 已实施定稿方案
 
-- [玻璃体感刻度调整方案：白纱淡霜起步、模糊低端细化（2026-12-19）](plans/2026-12-19-glass-feel-calibration.md) — **已定稿、尚未实施**，是后续实施的依据，不是已落地说明，也不是死文档。不要因清理而删除它，或把方案依赖的调色/状态字段当作死代码移除。
+- [玻璃体感刻度调整方案：白纱淡霜起步、模糊低端细化（2026-12-19）](plans/2026-12-19-glass-feel-calibration.md) — **已实施，核心刻度/迁移/门禁与隔离实拍验收通过（2026-12-25）**，保留原定稿正文作实施依据；落地、实测与未实拍边界见[验收记录](glass-feel-calibration-acceptance.md)。
 
 ## 代码质量审计路线
 

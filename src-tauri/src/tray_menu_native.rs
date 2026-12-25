@@ -69,8 +69,11 @@ fn run_blocking(rect: (i32, i32, i32, i32), owner: isize) -> Option<usize> {
     }
     let te = TextEngine::from_system("Microsoft YaHei").ok()?;
     let cfg = minicard_core::config::Config::load();
-    // 菜单与卡片同口径：文字/玻璃深浅按 settings
-    let pal = Palette::new(cfg.settings.glass_alpha as f32, false)
+    // 菜单与卡片/Dock 同一份有效材质：新刻度厚度档位 + 换算后的实际 σ（DIP）+ 霜白强度 m。
+    let profile = cfg.settings.effective_glass_profile();
+    let sigma_dip = minicard_core::glass::blur_sigma_dip(profile.blur as f32);
+    let frost = minicard_core::glass::frost_strength(profile.thickness as f32);
+    let pal = Palette::new(profile.thickness as f32, false)
         .with_dark_text(!cfg.settings.text_light)
         .with_accent(cfg.settings.accent)
         .with_glass_dark(cfg.settings.theme != minicard_core::config::Theme::Light);
@@ -104,7 +107,8 @@ fn run_blocking(rect: (i32, i32, i32, i32), owner: isize) -> Option<usize> {
         &te,
         &pal,
         owner,
-        cfg.settings.glass_blur as f32,
+        sigma_dip,
+        frost,
         Some((m.w_dip, m.h_dip)),
     )
 }

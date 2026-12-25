@@ -15,6 +15,7 @@ pub(super) fn run_event_hooks(
     aux_panel: &mut Option<AuxPanel>,
     t_start: Instant,
     blur: f32,
+    frost: f32,
 ) -> bool {
     let mut need_rebuild = false;
     #[cfg(any(debug_assertions, feature = "dev-hooks"))]
@@ -92,7 +93,7 @@ pub(super) fn run_event_hooks(
                 if let Some(place) = overlay_place_now(OverlayAnchor::Audio, cfg) {
                     panel_hide(wins);
                     if let Some(ap) = audio_panel.as_mut() {
-                        ap.show(place, cfg, blur);
+                        ap.show(place, cfg, blur, frost);
                         minicard_shell::mlog!("MC_AUDIO_PANEL：打开音频面板");
                     }
                 }
@@ -130,7 +131,7 @@ pub(super) fn run_event_hooks(
                     }
                     panel_hide(wins);
                     if let Some(aux) = aux_panel.as_mut() {
-                        aux.show(kind, place, cfg, blur);
+                        aux.show(kind, place, cfg, blur, frost);
                         minicard_shell::mlog!("MC_AUX_PANEL：打开{which}页");
                     }
                 }
@@ -227,7 +228,7 @@ pub(super) fn run_event_hooks(
                     panel_hide(wins);
                     if let Some(place) = overlay_place_now(OverlayAnchor::Audio, cfg) {
                         if let Some(ap) = audio_panel.as_mut() {
-                            ap.show(place, cfg, blur);
+                            ap.show(place, cfg, blur, frost);
                             minicard_shell::mlog!("MC_AUX_SCRIPT：打开音频面板（at {elapsed}ms）");
                         }
                     }
@@ -248,7 +249,7 @@ pub(super) fn run_event_hooks(
                     panel_hide(wins);
                     if let Some(place) = overlay_place_now(anchor, cfg) {
                         if let Some(aux) = aux_panel.as_mut() {
-                            aux.show(kind, place, cfg, blur);
+                            aux.show(kind, place, cfg, blur, frost);
                             minicard_shell::mlog!(
                                 "MC_AUX_SCRIPT：打开{}（at {elapsed}ms）",
                                 if kind == AuxKind::Battery {

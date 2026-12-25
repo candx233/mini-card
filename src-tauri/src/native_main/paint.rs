@@ -55,15 +55,20 @@ impl NativeMain {
     pub(super) fn paint(&mut self) -> windows::core::Result<()> {
         self.sync_app_dialog_view();
         let paint_t0 = Instant::now();
-        // 主窗背板（WUC 合成根）= 预览区里的「当前背景」：σ 跟外观页「毛玻璃模糊强度」
-        // 同一档，和桌面卡完全一致；滑条一变，预览区里的背景立刻跟着糊/清。
-        let sigma = self.state.glass_blur as f32;
-        if (self.backdrop_sigma.get() - sigma).abs() > 0.01 {
-            self.gfx.set_backdrop_sigma(sigma);
+        // 主窗背板（WUC 合成根）= 预览区里的「当前背景」：模糊档位先换算为实际 σ（DIP），
+        // 霜白强度由厚度档位换算成 m；与桌面卡/Dock/菜单同源。滑条一变，预览区背景立刻跟手。
+        let sigma = minicard_core::glass::blur_sigma_dip(self.state.glass_blur as f32);
+        let frost = minicard_core::glass::frost_strength(self.state.glass_thickness as f32);
+        let sigma_changed = (self.backdrop_sigma.get() - sigma).abs() > 0.01;
+        let frost_changed = (self.backdrop_frost.get() - frost).abs() > 1e-4;
+        if sigma_changed || frost_changed {
+            // 同一拍 σ 与 m 都变了只重建一次 brush；若只变一项，另一项保持当前值。
+            self.gfx.set_backdrop_sigma_and_frost(sigma, frost);
             self.backdrop_sigma.set(sigma);
+            self.backdrop_frost.set(frost);
         }
         // 预览洞背板曲线与桌面卡/Dock 同一把尺：材质只跟玻璃深浅走（修订八），
-        // 深玻璃=限亮；浅玻璃=统一上提。文字深浅只换墨色，不换材料。
+        // 深玻璃=限亮；浅玻璃=按当前 m 的 Lift。文字深浅只换墨色，不换材料。
         let want_mode = if self.state.theme_dark {
             BackdropMode::Darken
         } else {

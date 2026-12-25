@@ -11,6 +11,7 @@ pub(super) fn spawn_notify_panel(
     hinst: windows::Win32::Foundation::HMODULE,
     cfg: &Config,
     blur: f32,
+    frost: f32,
     dpi_sys: f32,
 ) -> Result<CardWin> {
     let w = NOTIFY_PANEL_W;
@@ -49,7 +50,7 @@ pub(super) fn spawn_notify_panel(
         h: ph,
         dpi_sys,
         radius_dip: radius_of(CardKind::Notify, w, h),
-        material: BackdropMaterial::from_theme(cfg.settings.theme, blur),
+        material: BackdropMaterial::from_theme(cfg.settings.theme, blur, frost),
     })?;
     let now = Instant::now();
     let win = CardWin {
@@ -247,9 +248,13 @@ pub(super) fn panel_dismiss_now(wins: &mut [CardWin]) {
 /// 收起跑完才真正 `SW_HIDE`（在此之前窗口一直在，只是内容缩没了）。
 /// 面板开合动画每帧推进一步：没跑完就要求这一轮重绘（显示帧节拍），
 /// 收起跑完才真正 `SW_HIDE`（在此之前窗口一直在，只是内容缩没了）。
-pub(super) fn panel_anim_step(win: &mut CardWin, now: Instant, z: minicard_core::config::ZOrder) {
+pub(super) fn panel_anim_step(
+    win: &mut CardWin,
+    now: Instant,
+    z: minicard_core::config::ZOrder,
+) -> bool {
     let Some(a) = win.panel_anim.as_mut() else {
-        return;
+        return false;
     };
     // 第一拍把时间基对到「当下 − 一帧」：`panel_show` 里 ShowWindow / 置顶层 / 重切玻璃
     // 都可能再压几十毫秒，t0 从那一刻起算的话观众看到的动画会短一截（下一拍再画时
@@ -267,7 +272,7 @@ pub(super) fn panel_anim_step(win: &mut CardWin, now: Instant, z: minicard_core:
     let done = if opening { p >= 0.999 } else { p <= 0.001 };
     if !done {
         win.next_draw = now;
-        return;
+        return true;
     }
     win.panel_anim = None;
     if !opening {
@@ -283,6 +288,7 @@ pub(super) fn panel_anim_step(win: &mut CardWin, now: Instant, z: minicard_core:
         if opening { "展开" } else { "收起" },
         z
     );
+    true
 }
 
 pub(super) fn panel_toggle(wins: &mut [CardWin], cfg: &Config) {

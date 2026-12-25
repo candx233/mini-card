@@ -185,7 +185,7 @@ fn 磁盘卡换高度真的改窗口尺寸并重建绘图() {
         set_card_height(
             &mut win,
             target,
-            BackdropMaterial::from_theme(minicard_core::config::Theme::Dark, 7.0),
+            BackdropMaterial::from_theme(minicard_core::config::Theme::Dark, 7.0, 1.0),
         )
         .expect("换高度");
         let mut r = RECT::default();
@@ -1093,10 +1093,11 @@ fn 换高度重建沿用传入的当前背板材质() {
         BackdropMode::Darken,
         "test_win 初值应为默认 Darken"
     );
-    let material = BackdropMaterial::from_theme(Theme::Light, 3.5);
+    let frost = minicard_core::glass::frost_strength(30.0);
+    let material = BackdropMaterial::from_theme(Theme::Light, 3.5, frost);
     assert_eq!(
-        (material.mode, material.sigma_dip),
-        (BackdropMode::Lift, 3.5)
+        (material.mode, material.sigma_dip, material.frost),
+        (BackdropMode::Lift, 3.5, frost)
     );
     set_card_height(&mut win, 120.0, material).expect("换高度");
     assert_eq!(
@@ -1109,9 +1110,15 @@ fn 换高度重建沿用传入的当前背板材质() {
         (light_sigma - 3.5).abs() < 0.01,
         "Light 重建应带上传入 σ=3.5，实得 {light_sigma}"
     );
+    let light_frost = win.gfx.as_ref().unwrap().backdrop_frost();
+    assert!(
+        (light_frost - frost).abs() < 1e-4,
+        "Light 重建应带上传入 m={frost:.3}，实得 {light_frost}"
+    );
 
     // 再切回深玻璃且用非默认 σ：新 Gfx 必须是 Darken + 9.0，不能退回初始 σ=7。
-    let dark = BackdropMaterial::from_theme(Theme::Dark, 9.0);
+    let dark_frost = minicard_core::glass::frost_strength(75.0);
+    let dark = BackdropMaterial::from_theme(Theme::Dark, 9.0, dark_frost);
     set_card_height(&mut win, 180.0, dark).expect("再次换高度");
     let g = win.gfx.as_ref().unwrap();
     assert_eq!(g.backdrop_mode(), BackdropMode::Darken);
@@ -1119,6 +1126,10 @@ fn 换高度重建沿用传入的当前背板材质() {
     assert!(
         (dark_sigma - 9.0).abs() < 0.01,
         "Dark 重建应带上传入 σ=9.0，实得 {dark_sigma}"
+    );
+    assert!(
+        (g.backdrop_frost() - dark_frost).abs() < 1e-4,
+        "非 Lift 模式也要记录最后霜白强度，切回 Lift 不能退回 1.0"
     );
     unsafe {
         let _ = DestroyWindow(hwnd);
@@ -1152,7 +1163,7 @@ fn 弹层宿主建窗应用材质原地调整并退役() {
         h: 120,
         dpi_sys: 96.0,
         radius_dip: 16.0,
-        material: BackdropMaterial::from_theme(Theme::Dark, 9.0),
+        material: BackdropMaterial::from_theme(Theme::Dark, 9.0, 0.7),
     };
     let Ok((hwnd, gfx, dpi)) = create_overlay_window(&spec) else {
         eprintln!("跳过：D3D/WUC 不可用");
@@ -1163,6 +1174,11 @@ fn 弹层宿主建窗应用材质原地调整并退役() {
         (gfx.backdrop_sigma() - 9.0).abs() < 0.01,
         "overlay 建窗应带传入 σ=9.0，实得 {}",
         gfx.backdrop_sigma()
+    );
+    assert!(
+        (gfx.backdrop_frost() - 0.7).abs() < 1e-4,
+        "overlay 建窗应带传入 m=0.7，实得 {}",
+        gfx.backdrop_frost()
     );
     assert!(
         unsafe { IsWindow(Some(hwnd)).as_bool() },
@@ -1206,4 +1222,68 @@ fn 弹层宿主建窗应用材质原地调整并退役() {
         !unsafe { IsWindow(Some(hwnd)).as_bool() },
         "退役必须销毁 HWND"
     );
+}
+
+/// 真实 WUC effect brush 更新：只改 m、只改 σ、σ+m 合并更新、切换深浅模式都保持状态自洽；
+/// 非 Lift 模式也记录最新 m，切回 Lift 时不退回 1.0。
+#[test]
+fn 霜白与sigma更新可往返且切模式保留最后记录() {
+    use minicard_core::config::Theme;
+    let Some(hwnd) = hidden_window() else {
+        eprintln!("跳过：建不了窗口");
+        return;
+    };
+    let sigma = minicard_core::glass::blur_sigma_dip(30.0);
+    let frost30 = minicard_core::glass::frost_strength(30.0);
+    let material = BackdropMaterial::from_theme(Theme::Light, sigma, frost30);
+    let Ok(g) = new_full_gfx(hwnd, 240, 180, 96.0, 16.0, material) else {
+        eprintln!("跳过：D3D/WUC 不可用");
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    };
+    assert_eq!(g.backdrop_mode(), BackdropMode::Lift);
+    assert!((g.backdrop_sigma() - sigma).abs() < 0.01);
+    assert!((g.backdrop_frost() - frost30).abs() < 1e-4);
+
+    // 只改白度：σ 不变、m 生效；再用同一个值调用应被容差视为静止。
+    g.set_backdrop_frost(1.0);
+    assert_eq!(g.backdrop_mode(), BackdropMode::Lift);
+    assert!((g.backdrop_sigma() - sigma).abs() < 0.01);
+    assert!((g.backdrop_frost() - 1.0).abs() < 1e-6);
+    g.set_backdrop_frost(1.000_05);
+    assert!((g.backdrop_frost() - 1.0).abs() < 1e-6, "静止后的容差内微抖动不重置参数");
+
+    // 只改 σ：模式与 m 保留。
+    g.set_backdrop_sigma(8.0);
+    assert!((g.backdrop_sigma() - 8.0).abs() < 0.01);
+    assert!((g.backdrop_frost() - 1.0).abs() < 1e-6);
+
+    // 切到深色：σ / m 记录不丢；深色里只改 m 不报错也不改 σ。
+    g.set_backdrop_mode(BackdropMode::Darken);
+    assert_eq!(g.backdrop_mode(), BackdropMode::Darken);
+    assert!((g.backdrop_frost() - 1.0).abs() < 1e-6);
+    g.set_backdrop_frost(0.25);
+    assert!((g.backdrop_frost() - 0.25).abs() < 1e-4);
+    assert!((g.backdrop_sigma() - 8.0).abs() < 0.01);
+
+    // 切回浅色：沿用最后记录的 m=0.25，不能退回全亮 1.0。
+    g.set_backdrop_mode(BackdropMode::Lift);
+    assert_eq!(g.backdrop_mode(), BackdropMode::Lift);
+    assert!((g.backdrop_frost() - 0.25).abs() < 1e-4);
+    assert!((g.backdrop_sigma() - 8.0).abs() < 0.01);
+
+    // 同一次同时改 σ 与 m：一个调用落定两项。
+    let sigma50 = minicard_core::glass::blur_sigma_dip(50.0);
+    let frost50 = minicard_core::glass::frost_strength(50.0);
+    g.set_backdrop_sigma_and_frost(sigma50, frost50);
+    assert!((g.backdrop_sigma() - sigma50).abs() < 0.01);
+    assert!((g.backdrop_frost() - frost50).abs() < 1e-4);
+    // 更新后仍能正常画一帧，证明新 brush 可用。
+    g.begin().expect("新 m 的 Lift brush 应可绘制");
+    g.end().expect("EndDraw 应成功");
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
 }

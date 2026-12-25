@@ -355,6 +355,7 @@ pub(super) unsafe fn create_card_window(
     cfg_idx: usize,
     card: &config::CardInstance,
     blur: f32,
+    frost: f32,
     topmost: bool,
     cls: PCWSTR,
     hinst: HINSTANCE,
@@ -406,7 +407,7 @@ pub(super) unsafe fn create_card_window(
         win_h,
         dpi,
         card.kind,
-        BackdropMaterial::from_theme(cfg.settings.theme, blur),
+        BackdropMaterial::from_theme(cfg.settings.theme, blur, frost),
     ) {
         Ok(g) => g,
         Err(e) => {
@@ -530,6 +531,7 @@ pub(super) unsafe fn reconcile_card_windows(
     wins: &mut Vec<CardWin>,
     cfg: &Config,
     blur: f32,
+    frost: f32,
     topmost: bool,
     cls: PCWSTR,
     hinst: HINSTANCE,
@@ -585,6 +587,7 @@ pub(super) unsafe fn reconcile_card_windows(
             idx,
             card,
             blur,
+            frost,
             topmost,
             cls,
             hinst,

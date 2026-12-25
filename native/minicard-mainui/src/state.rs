@@ -7,11 +7,9 @@
 //! - [`persist`]：`MainState` 与 `Config` 的读取/全量写回/差量写回/脏检查映射
 //!   （三个写入口共用一份声明式字段表）。
 //!
-//! `MainState` 的持久/派生/UI 字段仍保持扁平公开字段：壳 `native_main` 直接读写
-//! `state.<字段>`，未来玻璃刻度方案也按 `glass_thickness`/`glass_blur` 原路径接线；
-//! 本轮不把字段搬进子结构，只把纯逻辑按域分到上述子模块。
-//! 生产路径由 `MainState::from_config` 填充持久字段；`Default` 保留历史测试 fixture
-//! 取值（含玻璃 45/5），未来玻璃刻度方案实施时再按方案统一调整，不在此处改语义。
+//! `MainState` 的持久/派生/UI 字段保持扁平公开字段：壳 `native_main` 直接读写
+//! `state.<字段>`。`glass_thickness` / `glass_blur` 是体感新刻度 0–100（不是旧原始 σ/alpha）；
+//! 生产路径由 `MainState::from_config` 读有效 `glass_profile`，`Default` 使用统一的 30/30。
 
 mod nav;
 mod pending;
@@ -50,7 +48,9 @@ pub struct MainState {
     pub dock_sys_battery: bool,
     pub dock_size: u32,
     pub dock_mag: u32,
+    /// 白纱厚度档位 0–100（新刻度；主界面滑块整数档，实际 0–100 显示不变）。
     pub glass_thickness: u32,
+    /// 毛玻璃模糊档位 0–100（新刻度；实际 σ 由 `minicard_core::glass::blur_sigma_dip` 换算）。
     pub glass_blur: u32,
     /// 玻璃深浅：true=深玻璃（黑纱）/ false=浅玻璃（白纱）。对应 settings.theme
     /// 的 Dark / Light（System 按深算）。
@@ -102,10 +102,7 @@ impl MainState {
     }
 }
 
-/// 历史测试 fixture 默认值（生产由 `from_config` 覆盖）。
-///
-/// 保留现有字段取值，保证既有测试与未来玻璃刻度方案（§4.6 约定由该方案把玻璃
-/// 默认从 45/5 改成 30/30）语义不在此次重构中改变。
+/// 默认状态（生产由 `from_config` 覆盖持久字段）；玻璃档位与 `GlassProfile::default()` 同源 30/30。
 impl Default for MainState {
     fn default() -> Self {
         Self {
@@ -130,8 +127,8 @@ impl Default for MainState {
             dock_sys_battery: true,
             dock_size: 48,
             dock_mag: 50,
-            glass_thickness: 45,
-            glass_blur: 5,
+            glass_thickness: minicard_core::glass::GLASS_DEFAULT_THICKNESS as u32,
+            glass_blur: minicard_core::glass::GLASS_DEFAULT_BLUR as u32,
             theme_dark: false,
             text_light: true,
             autostart: true,
@@ -194,14 +191,13 @@ mod tests {
         assert!(!ui.persisted_diff(&base));
     }
 
-    /// 玻璃刻度方案（§4.6）落地前不得提前改历史 fixture 默认：字段仍为 45/5。
     #[test]
-    fn default_keeps_legacy_glass_fixture_until_calibration_plan_lands() {
+    fn default_uses_calibrated_glass_30_30() {
         let s = MainState::default();
         assert_eq!(
             (s.glass_thickness, s.glass_blur),
-            (45, 5),
-            "重构不得提前把 Default 玻璃默认改成玻璃方案的新 30/30"
+            (30, 30),
+            "新装/测试默认与恢复默认统一为新刻度 30/30"
         );
         assert_eq!(s.page, Page::Desk);
         assert_eq!((s.theme_dark, s.text_light), (false, true));

@@ -12,10 +12,12 @@ const TEST_NAME: &str = "cross_process_writers_do_not_lose_updates";
 fn worker(field: &str) {
     for _ in 0..ITERS {
         let mut c = Config::load();
-        if field == "blur" {
-            c.settings.glass_blur = c.settings.glass_blur.saturating_add(1);
+        if field == "glass" {
+            let mut profile = c.settings.effective_glass_profile();
+            profile.blur = profile.blur.saturating_add(1);
+            c.settings.glass_profile = Some(profile);
         } else {
-            c.settings.glass_alpha = c.settings.glass_alpha.saturating_add(1);
+            c.settings.accent[0] = c.settings.accent[0].saturating_add(1);
         }
         c.save().expect("子进程落盘失败");
     }
@@ -34,8 +36,10 @@ fn cross_process_writers_do_not_lose_updates() {
     std::env::set_var("MC_CONFIG_DIR", &dir);
 
     let mut seed = Config::default();
-    seed.settings.glass_blur = 10;
-    seed.settings.glass_alpha = 20;
+    // 旧版兼容字段设为非默认可辨识值：新 profile 的保存绝不能顺手改写它们。
+    seed.settings.glass_alpha = 44;
+    seed.settings.glass_blur = 77;
+    seed.settings.accent = [1, 2, 3];
     seed.save().unwrap();
 
     let exe = std::env::current_exe().unwrap();
@@ -47,22 +51,24 @@ fn cross_process_writers_do_not_lose_updates() {
             .spawn()
             .expect("spawn 子进程失败")
     };
-    let mut a = spawn("blur");
-    let mut b = spawn("alpha");
-    assert!(a.wait().unwrap().success(), "子进程 A（blur）失败");
-    assert!(b.wait().unwrap().success(), "子进程 B（alpha）失败");
+    let mut a = spawn("glass");
+    let mut b = spawn("accent");
+    assert!(a.wait().unwrap().success(), "子进程 A（glass_profile）失败");
+    assert!(b.wait().unwrap().success(), "子进程 B（accent）失败");
 
     let fin = Config::load();
     assert_eq!(
-        fin.settings.glass_blur,
-        10 + (ITERS as u8),
-        "blur 有更新丢失（期望 10+{ITERS}）"
+        fin.settings.effective_glass_profile(),
+        minicard_core::glass::GlassProfile {
+            thickness: 30,
+            blur: 30 + ITERS as u8,
+        },
+        "glass_profile 的子进程更新有丢失（期望 thickness=30, blur=30+{ITERS}）"
     );
-    assert_eq!(
-        fin.settings.glass_alpha,
-        20 + (ITERS as u8),
-        "alpha 有更新丢失（期望 20+{ITERS}）"
-    );
+    assert_eq!(fin.settings.accent, [1 + ITERS as u8, 2, 3], "另一进程的其它设置被覆盖");
+    assert_eq!(fin.settings.glass_alpha, 44, "写新 profile 不得覆盖旧兼容字段 glass_alpha");
+    assert_eq!(fin.settings.glass_blur, 77, "写新 profile 不得覆盖旧兼容字段 glass_blur");
+    assert!(!fin.settings.autostart, "未参与写入的其它设置必须原样保留");
     // 0.1.7 起配置拆成 5 个段文件，坏文件取证副本是 `<段>.toml.bad`
     let bad: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()

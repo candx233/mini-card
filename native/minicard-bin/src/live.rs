@@ -46,6 +46,7 @@ use minicard_cards::{
 };
 use minicard_core::config::{self, CardKind, Config, TodoItem};
 use minicard_core::data::{self, SharedSnap};
+use minicard_core::glass;
 use minicard_core::notify::{NotifyService, NotifySnapshot};
 use minicard_core::{media, weather as wx};
 use minicard_draw::color::Palette;
@@ -110,7 +111,7 @@ pub(crate) use util::ss_factor;
 /// 供 `main` 调用的入口：读 config、装字体、跑循环
 pub fn start(
     font: &std::path::Path,
-    blur: f32,
+    blur: Option<f32>,
     topmost: bool,
     exit_after: Option<u64>,
 ) -> Result<()> {
@@ -147,20 +148,43 @@ pub fn start(
     let _ = font; // 2026-11-19 全栈换系统字体，font 路径参数保留兼容但不再使用
                   // 系统字体集（雅黑）：自带系统回退、无缺字豆腐块。
     let te = Arc::new(TextEngine::from_system("Microsoft YaHei")?);
-    // 强调色/压在强调色上的字色按 config（口径同已删除的旧 WebView 版 `card.html:paintOnAccent`）；
-    // 白墨不变，玻璃深浅按 settings.theme（Light=白纱浅玻璃 / Dark=黑纱深玻璃）
-    let pal = Palette::new(cfg.settings.glass_alpha as f32, false)
+    // 强调色/压在强调色上的字色按 config；玻璃材质只认 effective_glass_profile() 的新档位。
+    // 新档位与旧 glass_alpha/glass_blur 是两把尺，产品路径不得直接读旧字段。
+    let profile = cfg.settings.effective_glass_profile();
+    let thickness = profile.thickness as f32;
+    let dark_glass = cfg.settings.theme != minicard_core::config::Theme::Light;
+    let pal = Palette::new(thickness, false)
         .with_dark_text(!cfg.settings.text_light)
         .with_accent(cfg.settings.accent)
-        .with_glass_dark(cfg.settings.theme != minicard_core::config::Theme::Light);
+        .with_glass_dark(dark_glass);
+    // 启动时 `--blur` 实参单位是实际高斯 σ（DIP）；壳按新档位换算后传入，
+    // 探针/直接调用若显式给了合法 σ 也保持原义；省略该参数则必须用配置有效档位换算。
+    let profile_sigma_dip = glass::blur_sigma_dip(profile.blur as f32);
+    let start_sigma_dip = startup_sigma_dip(blur, profile);
     minicard_shell::mlog!(
-        "live：强调色 rgb{:?} / 玻璃 {}/100 / 模糊 {}px / 玻璃深浅 {:?}（白字自适应）",
+        "live：强调色 rgb{:?} / 白纱 {:?}档（m={:.3}，纱 α={:.3}）/ 模糊 {:?}档（σ={:.3} DIP，启动 σ={:.3}）/ 玻璃深浅 {:?} / 文字{}",
         cfg.settings.accent,
-        cfg.settings.glass_alpha,
-        cfg.settings.glass_blur,
-        cfg.settings.theme
+        profile.thickness,
+        glass::frost_strength(thickness),
+        glass::light_veil_alpha(thickness, dark_glass),
+        profile.blur,
+        profile_sigma_dip,
+        start_sigma_dip,
+        cfg.settings.theme,
+        if cfg.settings.text_light { "白字" } else { "深字" }
     );
-    run(cfg, te, pal, blur, topmost, exit_after)
+    run(cfg, te, pal, start_sigma_dip, topmost, exit_after)
+}
+
+/// 选择 live 启动时交给合成器的实际 σ（DIP）。
+///
+/// 壳会显式传 `Some(blur_sigma_dip(profile.blur))`；直接运行 `--live` 不传或传非法值时
+/// 回退配置有效档位，避免把历史无参默认 30 当成 σ=30 满档。显式合法σ保持原义，
+/// 供探针/旧调用方使用；热载目标始终按配置档位重新换算。
+pub(crate) fn startup_sigma_dip(cli_blur: Option<f32>, profile: glass::GlassProfile) -> f32 {
+    cli_blur
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .unwrap_or_else(|| glass::blur_sigma_dip(profile.blur as f32))
 }
 
 #[cfg(test)]

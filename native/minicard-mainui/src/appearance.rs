@@ -47,6 +47,10 @@ pub const SEG_W: f32 = 52.0;
 pub const SWATCH_D: f32 = 32.0;
 pub const SWATCH_STEP: f32 = SWATCH_D + theme::GAP_S;
 pub const SWATCH_INNER_D: f32 = 26.0;
+/// 体感刻度说明：0 档不是清透而是淡霜，往右连续加厚直到厚白纱。
+pub const GLASS_THICKNESS_HINT: &str = "最低档带一点淡霜，数值越大越白";
+/// 体感刻度说明：低端细、50 仍保留大轮廓、100 完全糊掉。
+pub const GLASS_BLUR_HINT: &str = "0 几乎不糊，50 明显有雾但保留轮廓，100 完全糊掉";
 
 pub fn swatch(i: u32) -> [u8; 3] {
     let c = SWATCHES[(i as usize).min(SWATCHES.len() - 1)];
@@ -296,8 +300,8 @@ pub fn paint_content(
     fill(g, geo.glass_title_rule.rule.x, geo.glass_title_rule.rule.y, geo.glass_title_rule.rule.w, geo.glass_title_rule.rule.h, 0.0, theme::LINE_SOFT)?;
 
     let glass_copy = [
-        ("白纱厚度", "数值越大卡片越白", st.glass_thickness.to_string(), (st.glass_thickness as f32 / 100.0).clamp(0.0, 1.0), ID_THICKNESS),
-        ("毛玻璃模糊强度", "合成器采样窗口背后的实时画面并做高斯模糊，滑块实时生效", st.glass_blur.to_string(), (st.glass_blur as f32 / 100.0).clamp(0.0, 1.0), ID_BLUR),
+        ("白纱厚度", GLASS_THICKNESS_HINT, st.glass_thickness.to_string(), (st.glass_thickness as f32 / 100.0).clamp(0.0, 1.0), ID_THICKNESS),
+        ("毛玻璃模糊强度", GLASS_BLUR_HINT, st.glass_blur.to_string(), (st.glass_blur as f32 / 100.0).clamp(0.0, 1.0), ID_BLUR),
     ];
     for (i, (label, hint, value, frac, id)) in glass_copy.iter().enumerate() {
         let row = geo.glass_rows[i];
@@ -483,6 +487,25 @@ mod tests {
         for i in 0..9u32 {
             let r = g.swatches[i as usize];
             assert_eq!(hits.hit_at(r.x + r.w * 0.5, r.y + r.h * 0.5), Some(ID_SW0 + i));
+        }
+    }
+
+    /// 新提示文案必须完整放入最小主窗（992 DIP）的左侧文字列，不靠缩字号或压缩间距。
+    #[test]
+    fn calibrated_glass_hints_fit_min_width_text_column() {
+        let Ok(te) = TextEngine::from_system("Microsoft YaHei") else {
+            return;
+        };
+        let g = geometry(&Layout::new(992.0, 672.0));
+        for (i, hint) in [GLASS_THICKNESS_HINT, GLASS_BLUR_HINT].into_iter().enumerate() {
+            let (tw, th) = te.measure(&TextRole::Hint.spec(hint), 0.0);
+            let col = g.glass_rows[i].hint;
+            assert!(
+                tw <= col.w - theme::GAP_L,
+                "玻璃说明「{hint}」实测宽 {tw:.2}px，左侧列仅 {:.2}px（须留 ≥16px 到右侧控件）",
+                col.w
+            );
+            assert!(th <= theme::LH_HINT + 0.5, "说明必须保持单行 Hint 行盒：{th:.2}px");
         }
     }
 }

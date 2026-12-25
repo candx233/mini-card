@@ -52,6 +52,7 @@ pub(super) fn tick_dock(
     te: &TextEngine,
     pal: &Palette,
     blur: f32,
+    frost: f32,
     now: Instant,
     t_start: Instant,
     glass_tweening: bool,
@@ -342,7 +343,7 @@ pub(super) fn tick_dock(
                         aux.hide();
                     }
                 }
-                match dock_rebuild(dw, &cfg, blur) {
+                match dock_rebuild(dw, &cfg, blur, frost) {
                     Ok(()) => {
                         dw.last_sig = 0;
                         minicard_shell::mlog!("dock 电量槽可见性变化：重建");

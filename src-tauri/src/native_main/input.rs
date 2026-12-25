@@ -275,10 +275,11 @@ impl NativeMain {
         let _ = self.paint();
     }
 
-    /// 把当前白纱厚度 / 模糊强度写回 config（节流 ~25Hz）。
+    /// 把当前白纱厚度 / 模糊档位写回 `glass_profile`（节流 ~25Hz）。
     ///
-    /// 只写这两个字段，不碰页面状态；绘制进程（`minicard-bin --live`）看到 mtime
-    /// 变化会把调色板和合成器 σ 逐帧补间到目标值 —— 松手不再重启进程，卡片不闪。
+    /// 只改 `settings.glass_profile = Some(...)`，不碰旧兼容字段与页面状态；绘制进程
+    /// （`minicard-bin --live`）看到 mtime 变化会把调色板、霜白强度和合成器 σ 逐帧补间到
+    /// 目标值 —— 松手不再重启进程，卡片不闪。
     fn stream_glass_live(&mut self) {
         const STREAM_MS: u128 = 40;
         let now = Instant::now();
@@ -290,17 +291,19 @@ impl NativeMain {
         }
         self.last_glass_save = Some(now);
         let mut cfg = Config::load();
-        let want = (
-            self.state.glass_thickness.min(255) as u8,
-            self.state.glass_blur.min(100) as u8,
-        );
-        if (cfg.settings.glass_alpha, cfg.settings.glass_blur) == want {
+        let want = glass_profile_for_ui(self.state.glass_thickness, self.state.glass_blur);
+        if cfg.settings.effective_glass_profile() == want {
             return;
         }
-        cfg.settings.glass_alpha = want.0;
-        cfg.settings.glass_blur = want.1;
+        cfg.settings.glass_profile = Some(want);
         match cfg.save() {
-            Ok(()) => self.config = cfg,
+            Ok(()) => {
+                self.config = cfg;
+                // 流式写盘也是已持久化的状态：baseline 的白纱/模糊必须跟上。否则拖离初值后
+                // 在 STREAM_MS 内拖回并松手，save_state 会因 state==旧 baseline 提前返回，
+                // 磁盘与 live 停在流式中途值，主窗却显示已回到初值。
+                remember_streamed_glass(&mut self.baseline, want);
+            }
             Err(e) => log(&format!("stream glass ERR {e}")),
         }
     }
@@ -444,8 +447,7 @@ impl NativeMain {
             }
             appearance::ID_RESET_ACCENT => self.state.accent = [241, 151, 194],
             appearance::ID_RESET_GLASS => {
-                self.state.glass_thickness = 45;
-                self.state.glass_blur = 5;
+                reset_glass_defaults(&mut self.state);
             }
             settings::ID_AUTOSTART => {
                 self.state.autostart = !self.state.autostart;
@@ -509,5 +511,99 @@ impl NativeMain {
         }
         self.save_state();
         let _ = self.paint();
+    }
+}
+
+/// 外观页整数档位 → 待落盘的新刻度档位（超界经 `GlassProfile::new` 夹到 0–100）。
+fn glass_profile_for_ui(thickness: u32, blur: u32) -> minicard_core::glass::GlassProfile {
+    minicard_core::glass::GlassProfile::new(
+        thickness.min(u8::MAX as u32) as u8,
+        blur.min(u8::MAX as u32) as u8,
+    )
+}
+
+/// 「恢复默认」只归位玻璃两档（30/30）；写盘与重绘由普通改动路径接手。
+fn reset_glass_defaults(state: &mut minicard_mainui::MainState) {
+    state.glass_thickness = minicard_core::glass::GLASS_DEFAULT_THICKNESS as u32;
+    state.glass_blur = minicard_core::glass::GLASS_DEFAULT_BLUR as u32;
+}
+
+/// 流式写盘成功后，把 baseline 中已落盘的玻璃两档推进到刚保存的值（其余字段不变）。
+fn remember_streamed_glass(
+    baseline: &mut minicard_mainui::MainState,
+    saved: minicard_core::glass::GlassProfile,
+) {
+    baseline.glass_thickness = saved.thickness as u32;
+    baseline.glass_blur = saved.blur as u32;
+}
+
+#[cfg(test)]
+mod glass_input_tests {
+    use super::*;
+
+    #[test]
+    fn reset_glass_targets_calibrated_30_30_and_is_a_normal_persisted_diff() {
+        let mut cfg = Config::default();
+        cfg.settings.glass_alpha = 123;
+        cfg.settings.glass_blur = 77;
+        cfg.settings.glass_profile = Some(minicard_core::glass::GlassProfile::new(80, 20));
+        let base = minicard_mainui::MainState::from_config(&cfg);
+        let mut state = base.clone();
+        reset_glass_defaults(&mut state);
+        assert_eq!((state.glass_thickness, state.glass_blur), (30, 30));
+        assert!(state.persisted_diff(&base));
+        state.apply_diff_to_config(&base, &mut cfg);
+        assert_eq!(
+            cfg.settings.effective_glass_profile(),
+            minicard_core::glass::GlassProfile::default()
+        );
+        assert_eq!((cfg.settings.glass_alpha, cfg.settings.glass_blur), (123, 77));
+    }
+
+    #[test]
+    fn stream_profile_only_changes_when_effective_value_differs() {
+        let mut legacy = Config::default();
+        legacy.settings.glass_profile = None;
+        legacy.settings.glass_alpha = 123;
+        legacy.settings.glass_blur = 77;
+        let same = glass_profile_for_ui(30, 30);
+        assert_eq!(legacy.settings.effective_glass_profile(), same);
+        assert_eq!(glass_profile_for_ui(300, 120), minicard_core::glass::GlassProfile::new(100, 100));
+        let changed = glass_profile_for_ui(30, 64);
+        assert_ne!(legacy.settings.effective_glass_profile(), changed);
+        legacy.settings.glass_profile = Some(changed);
+        assert_eq!(legacy.settings.effective_glass_profile(), changed);
+        assert_eq!((legacy.settings.glass_alpha, legacy.settings.glass_blur), (123, 77));
+    }
+
+    /// 回归：30 按下→流式写 35→40ms 内拖回 30 松手。baseline 应跟着流式写前进到 35，
+    /// 回到 30 时才会被 save_state 当成真实差异并写回 30，而不是被误判“没改”。
+    #[test]
+    fn streamed_glass_updates_baseline_so_returning_inside_throttle_window_persists() {
+        let mut cfg = Config::default();
+        let base = minicard_mainui::MainState::from_config(&cfg);
+        let mut state = base.clone();
+        state.glass_thickness = 35;
+        let streamed = glass_profile_for_ui(35, state.glass_blur);
+        cfg.settings.glass_profile = Some(streamed);
+        let mut baseline = base;
+        remember_streamed_glass(&mut baseline, streamed);
+        assert_eq!((baseline.glass_thickness, baseline.glass_blur), (35, 30));
+        assert!(!state.persisted_diff(&baseline), "停在35：流式写已是终态，松手无需重复写");
+        assert_eq!(
+            cfg.settings.effective_glass_profile(),
+            minicard_core::glass::GlassProfile::new(35, 30)
+        );
+
+        // 回到初值30并松手：旧实现这里会 persisted_diff==false，磁盘停在35。
+        state.glass_thickness = 30;
+        assert!(state.persisted_diff(&baseline), "回到30相对已落盘的35是真实差异");
+        state.apply_diff_to_config(&baseline, &mut cfg);
+        assert_eq!(
+            cfg.settings.effective_glass_profile(),
+            minicard_core::glass::GlassProfile::new(30, 30)
+        );
+        baseline = state.clone();
+        assert!(!state.persisted_diff(&baseline));
     }
 }

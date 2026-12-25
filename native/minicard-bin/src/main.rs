@@ -78,7 +78,9 @@ const TIMER_TICK: usize = 1;
 /// 默认 release 的产品入口参数：只保留常驻绘制进程实际使用/兼容的开关。
 #[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
 struct LiveArgs {
-    blur: f32,
+    /// 显式 `--blur` 的实际 σ（DIP）。缺省/非数值时留 None，由 live 按配置的有效档位换算；
+    /// 不再把省略参数等同于显式 σ=30。
+    blur: Option<f32>,
     exit_after: Option<u64>,
     live: bool,
     live_topmost: bool,
@@ -88,7 +90,7 @@ struct LiveArgs {
 impl LiveArgs {
     fn parse() -> Self {
         let mut a = Self {
-            blur: 30.0,
+            blur: None,
             exit_after: None,
             live: false,
             live_topmost: false,
@@ -101,7 +103,11 @@ impl LiveArgs {
                 argv.get(*i).cloned().unwrap_or_default()
             };
             match argv[i].as_str() {
-                "--blur" => a.blur = next(&mut i).parse().unwrap_or(a.blur),
+                "--blur" => {
+                    if let Ok(v) = next(&mut i).parse::<f32>() {
+                        a.blur = Some(v);
+                    }
+                }
                 "--exit-after" => a.exit_after = next(&mut i).parse().ok(),
                 "--live" => a.live = true,
                 "--live-topmost" => a.live_topmost = true,
@@ -132,6 +138,8 @@ struct Args {
     font: PathBuf,
     glass: f32,
     blur: f32,
+    /// 是否成功给了 `--blur`：probe 仍沿用历史默认 30；`--live` 只有显式值才覆盖配置换算。
+    blur_set: bool,
     no_glass: bool,
     exit_after: Option<u64>,
     wall_raw: Option<PathBuf>,
@@ -190,6 +198,7 @@ impl Args {
             font: PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
             glass: 30.0,
             blur: 30.0,
+            blur_set: false,
             no_glass: false,
             exit_after: None,
             wall_raw: None,
@@ -247,7 +256,12 @@ impl Args {
                 "--ss" => a.ss = next(&mut i).parse().unwrap_or(1).max(1).min(4),
                 "--font" => a.font = PathBuf::from(next(&mut i)),
                 "--glass" => a.glass = next(&mut i).parse().unwrap_or(a.glass),
-                "--blur" => a.blur = next(&mut i).parse().unwrap_or(a.blur),
+                "--blur" => {
+                    if let Ok(v) = next(&mut i).parse::<f32>() {
+                        a.blur = v;
+                        a.blur_set = true;
+                    }
+                }
                 "--no-glass" => a.no_glass = true,
                 "--exit-after" => a.exit_after = next(&mut i).parse().ok(),
                 "--wall-raw" => a.wall_raw = Some(PathBuf::from(next(&mut i))),
@@ -745,7 +759,12 @@ fn main() -> Result<()> {
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             );
         }
-        return live::start(&args.font, args.blur, args.live_topmost, args.exit_after);
+        return live::start(
+            &args.font,
+            args.blur_set.then_some(args.blur),
+            args.live_topmost,
+            args.exit_after,
+        );
     }
 
     unsafe {

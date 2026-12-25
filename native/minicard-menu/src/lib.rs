@@ -23,7 +23,7 @@
 //!
 //! ```text
 //! let items = vec![Item::new("Dock 设置")];
-//! let pick = minicard_menu::show(anchor, &items, &te, &pal, owner_hwnd, blur);
+//! let pick = minicard_menu::show(anchor, &items, &te, &pal, owner_hwnd, sigma_dip, frost);
 //! ```
 //!
 //! 托盘适配提醒（`src-tauri` 侧）：托盘菜单沿用旧 WebView 版（已删除）的 `web/menu.html` 的**固定盒宽 168** 历史口径，用
@@ -427,9 +427,10 @@ pub fn show(
     te: &TextEngine,
     pal: &Palette,
     owner_hwnd: isize,
-    blur: f32,
+    sigma_dip: f32,
+    frost: f32,
 ) -> Option<usize> {
-    show_with_size(anchor, items, te, pal, owner_hwnd, blur, None)
+    show_with_size(anchor, items, te, pal, owner_hwnd, sigma_dip, frost, None)
 }
 
 /// 同 [`show`]，但可以指定菜单盒的 DIP 尺寸（`None` = 按文案测算 / Dock 口径）。
@@ -442,7 +443,8 @@ pub fn show_with_size(
     te: &TextEngine,
     pal: &Palette,
     owner_hwnd: isize,
-    blur: f32,
+    sigma_dip: f32,
+    frost: f32,
     size_dip: Option<(f32, f32)>,
 ) -> Option<usize> {
     if items.is_empty() {
@@ -500,8 +502,9 @@ pub fn show_with_size(
         }
         return None;
     };
-    // 背板 σ 跟外观页的模糊强度走（菜单窗口的背板矩形 = 整窗）
-    gfx.set_backdrop_sigma(blur);
+    // 菜单与卡片/Dock 共用当前实际 σ（DIP）与霜白强度 m；创建后、首次绘制前一次落定，
+    // 避免连续重建两次 effect brush（菜单窗口的背板矩形 = 整窗）。
+    gfx.set_backdrop_sigma_and_frost(sigma_dip, frost);
 
     ST.with(|s2| {
         let mut st = s2.borrow_mut();
@@ -739,13 +742,17 @@ mod tests {
             }
         });
         let t0 = std::time::Instant::now();
+        // 与产品默认档 30/30 换算后的实参一致（菜单只接收实际 σ 与 m，不直接依赖 core）。
+        let sigma_dip = 2.594_8;
+        let frost = 0.405;
         let pick = show(
             Anchor { cx: 960, bottom: 900 },
             &items,
             &te,
             &pal,
             0,
-            30.0,
+            sigma_dip,
+            frost,
         );
         let _ = t.join();
         assert!(pick.is_none(), "Esc 应返回 None（取消）");

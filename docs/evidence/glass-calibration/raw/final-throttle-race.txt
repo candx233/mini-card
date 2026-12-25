@@ -1,0 +1,6 @@
+FINAL RELEASE THROTTLE-WINDOW RETURN RACE (definitive artifacts)  2026-12-25T20:58:54.5328611+08:00
+artifact minicard-bin.exe size=3821056 mtime=2026-12-25T20:56:04.4606747+08:00 sha256=4784814355A0C7257F5823BDCDA1A599D8ED47989CE9723894C28DE318B3DF02
+artifact mini-card.exe size=13063168 mtime=2026-12-25T20:58:11.5175329+08:00 sha256=7F5E0A3B415AADB789162DFC3F2F405AAF4E27C0F0CA2EA5488032803054E440
+before (30, 30)
+after_pointer_down@35 thickness=35 blur=30 at 26.73ms; after_move_to_30_and_release thickness=30 blur=30 at 69.39ms; mtime_changed_on_release=True
+settled disk (30, 30)

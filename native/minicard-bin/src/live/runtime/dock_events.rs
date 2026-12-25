@@ -10,6 +10,7 @@ pub(super) fn handle_dock_click(
     wins: &mut [CardWin],
     cfg: &Config,
     blur: f32,
+    frost: f32,
     dock_win: &mut Option<DockWin>,
     audio_panel: &mut Option<AudioPanel>,
     aux_panel: &mut Option<AuxPanel>,
@@ -45,7 +46,7 @@ pub(super) fn handle_dock_click(
                         if dock_win.is_some() {
                             if let Some(place) = overlay_place_now(OverlayAnchor::Audio, &cfg) {
                                 if let Some(ap) = audio_panel.as_mut() {
-                                    ap.show(place, &cfg, blur);
+                                    ap.show(place, &cfg, blur, frost);
                                     // 从另一弹层切过来：沿用它的「上一个前台」，Esc 时归还给真正的应用
                                     if inherit_prev != 0 {
                                         ap.prev_fg = inherit_prev;
@@ -83,7 +84,7 @@ pub(super) fn handle_dock_click(
                             };
                             if let Some(place) = overlay_place_now(anchor, &cfg) {
                                 if let Some(aux) = aux_panel.as_mut() {
-                                    aux.show(kind, place, &cfg, blur);
+                                    aux.show(kind, place, &cfg, blur, frost);
                                     if inherit_prev != 0 {
                                         aux.prev_fg = inherit_prev;
                                     }
@@ -297,6 +298,7 @@ pub(super) fn handle_dock_menu(
     te: &TextEngine,
     pal: &Palette,
     blur: f32,
+    frost: f32,
     dock_win: &mut Option<DockWin>,
     audio_panel: &mut Option<AudioPanel>,
     aux_panel: &mut Option<AuxPanel>,
@@ -355,7 +357,7 @@ pub(super) fn handle_dock_menu(
                         "dock 右键：回收站（项数={count:?}，清空中={clearing}）菜单 2 项"
                     );
                     let anchor = dock_anchor(&tk, &geo, Some(i), x);
-                    let pick = crate::menu::show(anchor, &rows, &te, &pal, hwnd, blur);
+                    let pick = crate::menu::show(anchor, &rows, &te, &pal, hwnd, blur, frost);
                     minicard_shell::mlog!("dock 右键选择（回收站）：{pick:?}");
                     match pick {
                         Some(0) => {
@@ -435,7 +437,7 @@ pub(super) fn handle_dock_menu(
                 }
                 minicard_shell::mlog!("dock 右键：条目 [{i}] {} 菜单 {} 项", item.name, rows.len());
                 let anchor = dock_anchor(&tk, &geo, Some(i), x);
-                let pick = crate::menu::show(anchor, &rows, &te, &pal, hwnd, blur);
+                let pick = crate::menu::show(anchor, &rows, &te, &pal, hwnd, blur, frost);
                 minicard_shell::mlog!("dock 右键选择：{pick:?}");
                 match pick {
                     Some(0) => {
@@ -473,7 +475,7 @@ pub(super) fn handle_dock_menu(
                         disabled: false,
                     },
                 ];
-                let pick = crate::menu::show(anchor, &rows, &te, &pal, hwnd, blur);
+                let pick = crate::menu::show(anchor, &rows, &te, &pal, hwnd, blur, frost);
                 minicard_shell::mlog!("dock 空白区菜单选择：{pick:?}");
                 match pick {
                     Some(0) => {

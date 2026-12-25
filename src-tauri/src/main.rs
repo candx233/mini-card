@@ -694,6 +694,13 @@ fn spawn_log(msg: &str) {
     }
 }
 
+/// 传给 `minicard-bin --live --blur` 的实际高斯 σ（DIP）：只从有效新档位换算，
+/// 旧 `glass_blur` 原始值不参与。独立成纯函数便于回归钉住「不能传 0–100 档位原值」。
+fn native_blur_arg(cfg: &Config) -> f32 {
+    let profile = cfg.settings.effective_glass_profile();
+    minicard_core::glass::blur_sigma_dip(profile.blur as f32)
+}
+
 fn ensure_native_cards(cfg: &Config) {
     if NATIVE_CHILD.lock().unwrap().is_some() {
         return;
@@ -707,9 +714,12 @@ fn ensure_native_cards(cfg: &Config) {
         return;
     };
     let mut cmd = std::process::Command::new(&exe);
+    // 新档位 0–100 → 实际高斯 σ（DIP）。`minicard-bin --live --blur` 的实参单位仍是实际 σ，
+    // 直接传新档位原值会把 30 误当成 σ=30（满档重糊）。
+    let sigma_dip = native_blur_arg(cfg);
     cmd.arg("--live")
         .arg("--blur")
-        .arg(cfg.settings.glass_blur.to_string());
+        .arg(sigma_dip.to_string());
     // 2026-11-19 全栈换系统字体：不再传 --font，绘制进程用系统字体集（雅黑/Segoe UI）。
     // Args.font 仍有默认值以兼容直接调用，但 native 侧已不使用它渲染。
     // 控制台窗口不要弹出来
@@ -1030,7 +1040,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_shell_class_name;
+    use super::{is_shell_class_name, native_blur_arg};
 
     /// 桌面锚点的窗口类判据：只有 Progman / WorkerW 算桌面壳。
     /// 资源管理器的 CabinetWClass 窗口子窗里也有 SHELLDLL_DefView（文件视图），
@@ -1043,5 +1053,19 @@ mod tests {
         assert!(!is_shell_class_name("ExplorerWClass"));
         assert!(!is_shell_class_name("Tauri Window"));
         assert!(!is_shell_class_name(""));
+    }
+
+    #[test]
+    fn native_spawn_passes_calibrated_sigma_not_raw_intensity() {
+        let mut cfg = minicard_core::config::Config::default();
+        assert!((native_blur_arg(&cfg) - 2.594_8).abs() < 1e-3, "默认 30 档应传 σ≈2.595，不是 30");
+        cfg.settings.glass_profile = Some(minicard_core::glass::GlassProfile::new(30, 50));
+        assert!((native_blur_arg(&cfg) - 6.0).abs() < 1e-6);
+        cfg.settings.glass_profile = Some(minicard_core::glass::GlassProfile::new(30, 100));
+        assert!((native_blur_arg(&cfg) - 30.0).abs() < 1e-4);
+        // 旧字段只是回退数据：即使留着旧满档 σ=99，新装/缺 profile 仍取新默认 30 档的 σ。
+        cfg.settings.glass_blur = 99;
+        cfg.settings.glass_profile = None;
+        assert!((native_blur_arg(&cfg) - 2.594_8).abs() < 1e-3);
     }
 }

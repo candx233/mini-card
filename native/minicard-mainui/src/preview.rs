@@ -5,9 +5,11 @@
 //! 材质（2026-12-05 WUC 收口）：
 //! 预览区（卡堆舞台 / Dock 舞台）在 D2D 里是**透明的洞**，
 //! 露出主窗 WUC 合成根的背板 —— 也就是**窗口背后的当前桌面**（动态壁纸也实时），
-//! 模糊 σ 跟外观页的 `glass_blur` 同一档。卡片 `paint_body` 的 `glass` 传 `None`，
-//! 卡面就是「WUC 背板 + 白纱 + 描边 + 内容」，与 `minicard-bin --live` 的桌面卡
-//! 走同一条材质路径；主界面不再解码壁纸、不切切片、不自己糊图。
+//! 预览与 live 走同一份材质：`glass_blur` / `glass_thickness` 是外观页的新 0–100 档位，
+//! 主窗背板把 `blur_sigma_dip(glass_blur)` 与 `frost_strength(glass_thickness)` 交给同一个 WUC
+//! 合成器；卡片与 Dock 调色板的 `Palette::new` 传同一厚度档位。`paint_body` 的 `glass` 传 `None`，
+//! 卡面就是「WUC 背板 + 白纱 + 描边 + 内容」，与 `minicard-bin --live` 的桌面卡/Dock/菜单
+//! 同一条材质路径；主界面不解码壁纸、不切切片、不自己糊图。
 
 use std::time::Instant;
 
