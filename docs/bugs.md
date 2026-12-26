@@ -4,6 +4,10 @@
 
 ## 待修复
 
+- [ ] **BUG-002（测试稳定性，用户界面无直接表现）`cargo xtask test` 默认并行跑全量时，`minicard-core --lib` 测试进程在 `ntdll.dll` 访问冲突退出（0xc0000005）。**
+  - **复现（2026-12-26）**：连续两次默认全量运行都在该进程崩溃，日志最后已完成的用例含 `recycle::tests::回收站空满双态图标都能取到高分辨率png`、`media::tests::local_clock_ticks_freezes_resets_and_resumes`，未打印出崩溃瞬间仍在跑的具体用例。
+  - **边界证据**：`cargo test -p minicard-core --lib --locked -- --test-threads=1` 129 passed；设置 `RUST_TEST_THREADS=1` 后全量 `cargo xtask test` 全绿（808 passed / 13 ignored）；单独默认并行跑一次 `minicard-core --lib` 也通过。疑似既有的并行测试竞态/FFI 用例偶发崩溃，尚未定位根因；与 BUG-001 只涉及 `minicard-mainui` 与文档的改动无交集。
+
 ## 已修复
 
 - [x] ~~**BUG-001　主界面左上角的标志不是 Mini Card 的官方标志。**~~
