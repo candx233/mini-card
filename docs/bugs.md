@@ -4,12 +4,13 @@
 
 ## 待修复
 
-- [ ] **BUG-002（测试稳定性，用户界面无直接表现）`cargo xtask test` 默认并行跑全量时，`minicard-core --lib` 测试进程在 `ntdll.dll` 访问冲突退出（0xc0000005）。**
-  - **复现（2026-12-26）**：连续两次默认全量运行都在该进程崩溃，日志最后已完成的用例含 `recycle::tests::回收站空满双态图标都能取到高分辨率png`、`media::tests::local_clock_ticks_freezes_resets_and_resumes`，未打印出崩溃瞬间仍在跑的具体用例。
-  - **边界证据**：`cargo test -p minicard-core --lib --locked -- --test-threads=1` 129 passed；设置 `RUST_TEST_THREADS=1` 后全量 `cargo xtask test` 全绿（808 passed / 13 ignored）；单独默认并行跑一次 `minicard-core --lib` 也通过。疑似既有的并行测试竞态/FFI 用例偶发崩溃，尚未定位根因；与 BUG-001 只涉及 `minicard-mainui` 与文档的改动无交集。
-
 ## 已修复
 
+- [x] ~~**BUG-002（测试稳定性，用户界面无直接表现）`cargo xtask test` 默认并行跑全量时，`minicard-core --lib` 测试进程在 `ntdll.dll` 访问冲突退出（0xc0000005）。**~~
+  - **复现与现场（2026-12-26）**：默认并行全量连续两次在 `minicard-core --lib` 以 `0xc0000005` 退出；串行全绿，单独默认并行也可能通过。崩溃日志最后完成的用例只是输出顺序，不能指向正在执行的测试。复核 `%LOCALAPPDATA%\CrashDumps` 中 `minicard_core-48af23fe52e63aa8.exe.4704.dmp`、`.9696.dmp`：异常线程都停在 `recycle::tests::只读查询返回自洽的整机汇总` → `recycle::query()` → `SHQueryRecycleBinW`；读访问地址 `0x7ff87fd9e1d4`、`0x7ff87fd7d2b4` 都落在 dump 的已卸载模块 `urlmon.dll` 范围内，RIP 位于 `ntdll.dll` 的访问冲突处理路径。并发线程正在 `dock_backend::tests::resolve_lnk_refreshes_when_shortcut_is_replaced_and_reports_custom_icon` 中创建/解析 ShellLink，并执行 `CoUninitialize`（一份 dump 的栈明确在 `CoUninitialize`，另一份 RIP 在 `Windows.FileExplorer.Common.dll`）。
+  - **根因**：`SHQueryRecycleBinW` 查询线程没有初始化本线程的 COM 单线程套间，而并行的 ShellLink、Shell 图标入口各自反复 `CoInitializeEx` / `CoUninitialize`，短生命周期 STA 结束时把进程级 Shell/COM 组件卸载；未持有套间引用的查询线程仍在已卸载的 `urlmon`/`iertutil` 代码中执行，最终在原生层访问冲突。串行时没有别的线程在查询中途反初始化并卸载组件，所以只掩盖竞态。`recycle::open()` 与 `icon_cache::private_icon_bgra()` 也缺少同类套间守卫。
+  - **修复（2026-12-26）**：新增 `native/minicard-core/src/com_guard.rs`，把原先分散在 `dock_backend` 与 `recycle` 的两份守卫合并为统一的每线程 `ComSta`（成功初始化含 `S_FALSE` 才在同一线程配对 `CoUninitialize`；`RPC_E_CHANGED_MODE` 不反初始化，守卫不可跨线程发送）。`recycle::query()`、`recycle::open()`、`icon_cache::private_icon_bgra()` 均持有守卫覆盖整个 Shell 调用及 COM 对象生命周期；ShellLink 读写、快捷方式 fixture、Shell 图标回退、回收站清空/系统图标统一复用该守卫。保留已有的进程级 Shell 图像列表互斥，不用全局长锁跨过清空回收站的模态对话框。
+  - **验证（2026-12-26）**：新增回归 `com_guard::tests::concurrent_recycle_queries_and_icon_extraction_do_not_access_unloaded_shell_components`，并发混合回收站查询、ShellLink 解析与文件夹/文档/exe/默认及自定义快捷方式图标提取。仅撤掉 `query()` 的套间守卫时该回归复现原生崩溃（WER 记录 `ntdll.dll` `0xc0000005`）；修复后回归独立连续 8 次通过。默认并行 `cargo test -p minicard-core --lib --locked` 连续 8 次全绿（130 passed / 0 failed / 4 ignored）；默认并行 `cargo xtask test` 连续 6 次全绿（每次 809 passed / 0 failed / 12 ignored）；`cargo xtask check` 通过，改动文件 `rustfmt --check` 通过。
 - [x] ~~**BUG-001　主界面左上角的标志不是 Mini Card 的官方标志。**~~
   - **现象**：四个页面共用的 rail 顶部画的是一个白底、深色描边的单圆角方框，蓝色小方块居中缩在框里；看起来像通用的「方框 + 蓝点」，不是应用图标里的 Mini Card 标志。
   - **根因**：`native/minicard-mainui/src/desk/pages.rs` 把 logo 当成三段硬编码的 `fill` / `stroke` / `fill` 单独绘画，没有沿用 `src-tauri/icons/logo.svg`（与应用图标 `icon.ico` 同形）的官方双卡几何：大卡同色淡填充 + 外框描边，天蓝迷你卡压在右下角并探出大卡边界。旧的单色 `icons::Icon::Logo` 字形也不是官方形状，且实际没有页面在使用。

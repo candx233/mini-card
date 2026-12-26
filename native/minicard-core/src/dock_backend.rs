@@ -12,6 +12,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use crate::com_guard::ComSta;
+
 /// `C:/a/b` → `C:\a\b`（Win32/外壳 API 只吃反斜杠；不改变大小写与尾部）。
 pub fn win_path(p: &str) -> String {
     p.replace('/', "\\")
@@ -93,33 +95,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 一次成对的 COM 套间进入；`Drop` 只对本次成功初始化的引用计数做 `CoUninitialize`。
-pub(crate) struct ComGuard(bool);
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
-        }
-    }
-}
-
-/// 进入 STA。线程已是别的套间（`RPC_E_CHANGED_MODE`）时返回无配对的 guard（仍可读 ShellLink）；
-/// 其它失败返回 None，绝不把失败缓存成“已初始化”。
-pub(crate) fn enter_com() -> Option<ComGuard> {
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if hr.is_ok() {
-            Some(ComGuard(true))
-        } else if hr.0 == 0x8001_0106u32 as i32 {
-            Some(ComGuard(false))
-        } else {
-            None
-        }
-    }
-}
-
 struct LnkCacheEntry {
     modified: Option<std::time::SystemTime>,
     info: LnkInfo,
@@ -142,7 +117,7 @@ pub fn resolve_lnk(path: &str) -> Option<LnkInfo> {
             return Some(entry.info.clone());
         }
     }
-    let _com = enter_com()?;
+    let _com = ComSta::enter()?;
     let resolved = unsafe {
         use windows::core::{Interface, PCWSTR};
         use windows::Win32::System::Com::{
@@ -277,7 +252,7 @@ pub(crate) mod test_support {
         args: &str,
         icon: Option<(&str, i32)>,
     ) {
-        let _com = super::enter_com();
+        let _com = super::ComSta::enter().expect("COM 初始化失败");
         unsafe {
             use windows::core::{Interface, PCWSTR};
             use windows::Win32::System::Com::{

@@ -16,6 +16,7 @@
 //!   · `icon_cache` —— 图标缓存键、PNG 头校验、HICON → 预乘 BGRA、原子写与普通文件/`.lnk` 的唯一提取器
 //!   · `util`    —— base64 等小工具
 
+mod com_guard;
 pub mod config;
 pub mod data;
 pub mod dock_backend;

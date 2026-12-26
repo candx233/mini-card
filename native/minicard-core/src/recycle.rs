@@ -19,6 +19,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO};
 
+use crate::com_guard::ComSta;
 pub use crate::icon_cache::icons_dir;
 use crate::icon_cache::{cache_usable, icon_to_bgra, save_png_atomic};
 
@@ -47,32 +48,11 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 当前线程按 STA 初始化 COM 的 RAII 守卫：只有 `CoInitializeEx` 成功（含 S_FALSE 已初始化）才配对反初始化；
-/// 线程已是别的套间（RPC_E_CHANGED_MODE）时什么都不做，不改变既有状态。
-struct ComSta(bool);
-
-impl ComSta {
-    fn enter() -> Self {
-        let hr = unsafe {
-            windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-            )
-        };
-        Self(hr.is_ok())
-    }
-}
-
-impl Drop for ComSta {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
-        }
-    }
-}
-
 /// 只读查询整机回收站（`pszRootPath = NULL` = 所有驱动器）。失败返回 `None`（调用方按空处理）。
 pub fn query() -> Option<Info> {
+    // 查询背后会进入 Shell 命名空间并加载进程级 COM 组件；没有本线程的套间引用时，
+    // 其它线程的 CoUninitialize 可能在查询中途卸载它们（BUG-002）。
+    let _com = ComSta::enter()?;
     unsafe {
         let mut info = SHQUERYRBINFO {
             cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
@@ -102,7 +82,7 @@ pub fn is_full() -> bool {
 /// ⚠️ 同步阻塞到对话框关闭，**不要**在消息循环线程调用。`owner` 传 Dock 窗口句柄让对话框以它为 owner 显示。
 /// 工作线程入口会自行按 STA 初始化/反初始化 COM。
 pub fn empty(owner: Option<HWND>) -> Result<EmptyOutcome, String> {
-    let _com = ComSta::enter();
+    let _com = ComSta::enter().ok_or("COM 初始化失败")?;
     // 已经是空的：不弹任何 UI（也避免走 S_FALSE / E_UNEXPECTED 的歧义路径）
     if matches!(query(), Some(info) if info.items == 0) {
         return Ok(EmptyOutcome::AlreadyEmpty);
@@ -136,6 +116,7 @@ pub fn empty(owner: Option<HWND>) -> Result<EmptyOutcome, String> {
 pub fn open() -> Result<(), String> {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let _com = ComSta::enter().ok_or("COM 初始化失败")?;
     let op = wide("open");
     let file = wide(crate::config::RECYCLE_BIN_PATH);
     let r = unsafe {
@@ -198,9 +179,10 @@ fn extract_stock_icon(full: bool, out: &Path) -> Result<(), String> {
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    // 与通用文件/快捷方式的 shell 图标回退共用同一把进程级图像列表锁。
+    // 先持有本线程的 COM 套间引用，再与通用文件/快捷方式的 shell 图标回退共用进程级图像列表锁；
+    // 返回时先释放锁，再反初始化 COM，避免临界区内做套间清理。
+    let _com = ComSta::enter().ok_or("COM 初始化失败")?;
     let _shell_guard = crate::icon_cache::lock_shell_image_list();
-    let _com = ComSta::enter();
     unsafe {
         let id = if full {
             SIID_RECYCLERFULL

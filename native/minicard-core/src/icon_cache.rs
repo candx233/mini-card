@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use crate::com_guard::ComSta;
 pub use crate::dock_backend::normalize_path;
 use crate::dock_backend::{is_url, resolve_lnk, win_path};
 
@@ -286,6 +287,8 @@ fn wide(s: &str) -> Vec<u16> {
 /// 嵌入图标优先：`PrivateExtractIconsW` 直接要 256 档（无则系统自行退到能给的最高档）。
 fn private_icon_bgra(src: &str) -> Result<(u32, Vec<u8>), String> {
     use windows::Win32::UI::WindowsAndMessaging::PrivateExtractIconsW;
+    // 嵌入图标提取也会经 Shell 扩展加载进程级组件：调用线程必须持有自己的套间引用。
+    let _com = ComSta::enter().ok_or("COM 初始化失败")?;
     unsafe {
         // win_path 只统一反斜杠，保留原大小写（大小写敏感目录也能解析）；API 缓冲上限 260。
         let w = wide(&win_path(src));
@@ -325,8 +328,8 @@ fn shell_icon_bgra(path: &str) -> Result<(u32, Vec<u8>), String> {
     };
     use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
     const MIN_COVER: f32 = 8.0;
+    let _com = ComSta::enter().ok_or("COM 初始化失败")?;
     let _shell_guard = lock_shell_image_list();
-    let _com = crate::dock_backend::enter_com().ok_or("COM 初始化失败")?;
     unsafe {
         let mut sfi = SHFILEINFOW::default();
         let p = wide(&win_path(path));
