@@ -6,6 +6,7 @@
 pub mod anim;
 pub mod app_dialog;
 pub mod appearance;
+pub mod brand;
 pub mod data;
 pub mod desk;
 pub mod dock;

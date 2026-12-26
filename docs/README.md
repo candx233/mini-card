@@ -12,6 +12,10 @@
 - [开发与构建说明](development.md) — 前置条件、workspace/产物布局、`cargo xtask` 命令表、debug/release 开发循环、native 新鲜度失败、`legacy_config`、`dev-hooks` 边界与 `src-tauri/` 更名评估。
 - 用户首页与项目说明：[根 README](../README.md)；发版工具用法：[tools/verify/README.md](../tools/verify/README.md)。
 
+## 缺陷记录
+
+- [Mini Card Bug 记录](bugs.md) — 集中记录用户反馈/已复现的缺陷；修完并验证后打勾并划掉，保留根因、修复落点与验证摘要。
+
 ## 已实施定稿方案
 
 - [玻璃体感刻度调整方案：白纱淡霜起步、模糊低端细化（2026-12-19）](plans/2026-12-19-glass-feel-calibration.md) — **已实施，核心刻度/迁移/门禁与隔离实拍验收通过（2026-12-25）**，保留原定稿正文作实施依据；落地、实测与未实拍边界见[验收记录](glass-feel-calibration-acceptance.md)。

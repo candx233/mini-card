@@ -57,10 +57,9 @@ fn paint_pages(
     fill(g, 0.0, 0.0, Layout::RAIL, h, 0.0, theme::RAIL)?;
     fill(g, Layout::RAIL - 1.0, 0.0, 1.0, h, 0.0, theme::LINE)?;
 
-    // logo：白卡 + 深边 + 固定品牌蓝点（不跟随 accent）。
-    fill(g, 17.0, 17.0, 30.0, 30.0, 8.0, theme::PANEL)?;
-    stroke(g, 17.0, 17.0, 30.0, 30.0, 8.0, (39, 43, 51), 2.0)?;
-    fill(g, 26.0, 26.0, 12.0, 12.0, 3.0, (76, 154, 255))?;
+    // 品牌标志：按官方 logo.svg 画「大卡淡填充 + 同色描边 + 右下探出的天蓝迷你卡」，
+    // 不是单色线图标，也不跟随 accent 变色。几何与验收见 `crate::brand`。
+    crate::brand::paint_logo(g)?;
 
     let nav_y0 = 68.0;
     let nav_step = 45.0;

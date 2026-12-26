@@ -1,4 +1,4 @@
-//! 24×24 线图标：品牌 logo、rail 四页、窗口三键、按钮小图标。
+//! 24×24 单色线图标：rail 四页、窗口三键、按钮小图标。
 //!
 //! ## 形状口径
 //! 当前形状以本文件里的 Rust 绘制代码与几何常量为唯一真源；历史形状来源是旧 WebView 版（已删除）的 `web/index.html` 里 `viewBox="0 0 24 24"` 的 SVG。
@@ -29,8 +29,9 @@
 //! - 标题栏：`Minimize` 横线、`Maximize` 方框、`Restore` 双错位方框、`Close` 叉；
 //! - 按钮：`Plus` 十字、`ArrowUp`/`ArrowDown` 箭头、`More` 三点、
 //!   `Trash` 垃圾桶、`Check` 勾、`ChevronLeft`/`ChevronRight` 尖括号、`Diamond` 菱形、
-//!   `Music` 双音符、`Bell` 铃铛、`Folder` 文件夹、`Link` 链环、`App` 应用块；
-//! - 品牌：`Logo` 圆角方块 + 右下角内嵌实心圆角小方块。
+//!   `Music` 双音符、`Bell` 铃铛、`Folder` 文件夹、`Link` 链环、`App` 应用块。
+//!
+//! 品牌标志不是单色线图标（固定品牌蓝 + 8% 淡填充 + 描边两层叠放），单独住在 [`crate::brand`]。
 
 use minicard_draw::color::srgb8;
 use minicard_draw::paint::{fill_path, stroke_path};
@@ -46,8 +47,6 @@ const DEFAULT_STROKE: f32 = 1.6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
-    /// 品牌记号：圆角方块描边 + 右下角内嵌实心圆角小方块（不是字母）。
-    Logo,
     /// 桌面卡片：显示器圆角框 + 中间竖杆 + 底座横线。
     Desk,
     /// Dock：底部圆角长条 + 条内三个实心圆点。
@@ -96,8 +95,7 @@ pub enum Icon {
 
 impl Icon {
     /// 全部图标（顺序固定；测试与图集遍历用）。
-    pub const ALL: [Icon; 23] = [
-        Icon::Logo,
+    pub const ALL: [Icon; 22] = [
         Icon::Desk,
         Icon::Dock,
         Icon::Appearance,
@@ -124,7 +122,7 @@ impl Icon {
 }
 
 /// 图标的一层图元。按 SVG 的绘制顺序存放：先描边后填充还是反过来，由具体图标决定
-/// （Logo 先描外框再填内块；外观先描圆再填右半；Dock 先描条再点缀）。
+/// （外观先描圆再填右半；Dock 先描条再点缀）。
 #[derive(Clone, Debug)]
 enum Op {
     Stroke(Path),
@@ -167,12 +165,6 @@ fn line(d: &str) -> Path {
 /// 24×24 网格里的图标几何。`draw` 与测试共用，保证测试覆盖的就是实际绘制的形状。
 fn glyph(icon: Icon) -> Glyph {
     match icon {
-        // 64 网格 logo（历史形状来自旧 WebView 版（已删除）的 web/index.html：x=7 y=7 38×38 rx=10.5、内块 x=35 y=35 24×24 rx=7）
-        // 按 24/64 缩到 24 网格：外框 2.625 起、14.25 宽；内块 13.125 起、9 宽。
-        Icon::Logo => Glyph::new()
-            .stroke(rrect(2.625, 2.625, 14.25, 14.25, 3.94))
-            .fill(rrect(13.125, 13.125, 9.0, 9.0, 2.625)),
-
         // <rect x=3 y=4 w=18 h=13 rx=2/> + 底座 <path d="M8 21h8M12 17v4"/>
         Icon::Desk => Glyph::new()
             .stroke(rrect(3.0, 4.0, 18.0, 13.0, 2.0))
@@ -312,7 +304,7 @@ fn glyph(icon: Icon) -> Glyph {
 
 /// 在 `(x, y)` 为左上角、边长 `size` 的方框内画一个图标。
 ///
-/// - `color`：线色/填充色（单色图标；Logo 的内嵌块也用这个色）；
+/// - `color`：线色/填充色（单色图标）；
 /// - `stroke`：线宽，**设备像素**，页面传 `1.6` 左右；≤0 或非有限值时用 1.6；
 /// - `size` ≤ 0 / 非有限值时直接不画（返回 `Ok`，不 panic）。
 pub fn draw(
@@ -475,55 +467,10 @@ mod tests {
         }
     }
 
-    /// Logo 必须是「圆角方块描边 + 内部实心块」，而不是字母/单层框。
-    #[test]
-    fn logo_是圆角方块加内嵌实心块() {
-        let gl = glyph(Icon::Logo);
-        assert_eq!(gl.ops.len(), 2, "Logo 应是外框 + 内块两层");
-        assert!(matches!(gl.ops[0], Op::Stroke(_)), "第一层应是外框描边");
-        let Op::Fill(inner) = &gl.ops[1] else {
-            panic!("Logo 第二层应是实心块，不是描边");
-        };
-        assert!(
-            inner.cmds.iter().any(|c| *c == Cmd::Close),
-            "内块应是闭合实心路径"
-        );
-        // 内块在右下角：覆盖 13.125..22.125，外框 2.625..16.875，两者必须重叠。
-        let mut min_x = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        for cmd in &inner.cmds {
-            let mut track = |x: f32| {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-            };
-            match *cmd {
-                Cmd::Move(x, _) | Cmd::Line(x, _) => track(x),
-                Cmd::Arc {
-                    cx,
-                    cy,
-                    rx,
-                    ry,
-                    a0,
-                    sweep,
-                } => {
-                    let (sx, _) = Path::arc_start(cx, cy, rx, ry, a0);
-                    let (ex, _) = Path::arc_end(cx, cy, rx, ry, a0, sweep);
-                    track(sx);
-                    track(ex);
-                }
-                _ => {}
-            }
-        }
-        assert!(
-            min_x > 12.0 && max_x > 21.0,
-            "内块应在右下角：{min_x}..{max_x}"
-        );
-    }
-
     /// 枚举全覆盖 + 无重复，防止 ALL 漏项（页面按 ALL 遍历出图标集）。
     #[test]
     fn 枚举覆盖全部图标且无重复() {
-        assert_eq!(Icon::ALL.len(), 23);
+        assert_eq!(Icon::ALL.len(), 22);
         for (i, a) in Icon::ALL.iter().enumerate() {
             for b in &Icon::ALL[i + 1..] {
                 assert_ne!(a, b, "Icon::ALL 有重复项：{a:?}");
