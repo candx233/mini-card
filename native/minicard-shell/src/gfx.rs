@@ -23,13 +23,13 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Device1, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 #[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
@@ -91,6 +91,19 @@ fn flush_pending_text_raster() {
     });
 }
 
+/// 单个窗口的液态背景消费者：打开运行时给的 NT 共享纹理 → 拷贝到本设备本地纹理 →
+/// D2D 位图；只在有更新序号且不在回退时尝试 keyed mutex，超时复用上一帧、绝不阻塞 UI。
+struct LiquidConsumer {
+    channel: std::sync::Arc<crate::liquid::runtime::SurfaceChannel>,
+    opened: ID3D11Texture2D,
+    opened_mx: windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
+    local: ID3D11Texture2D,
+    bmp: ID2D1Bitmap1,
+    seen_serial: u64,
+    has_frame: bool,
+    failed: bool,
+}
+
 pub struct Gfx {
     /// 单调递增的实例代号：D2D/字形位图缓存用它区分「换了设备上下文」的新窗口。
     /// COM 对象地址会被复用，只按 d2d.as_raw() 做键可能在重建后命中旧设备的位图。
@@ -99,13 +112,17 @@ pub struct Gfx {
     pub hover: Option<(f32, f32)>,
     pub d2d: ID2D1DeviceContext,
     pub factory: ID2D1Factory1,
-    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    // Gate 3 起：液态外部背景消费者在 release 也需要本窗 D3D11 设备/上下文（原来只在探针构建保留）。
     device: ID3D11Device,
-    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     ctx11: ID3D11DeviceContext,
     pub brush: ID2D1SolidColorBrush,
     pub swap: IDXGISwapChain1,
     target: Option<ID2D1Bitmap1>,
+    /// 液态玻璃外部背景（Gate 3）：由 `LiquidGlassRuntime` 产出的共享纹理；None/回退时
+    /// 完全走经典 WUC 背板，不改变原绘制路径。
+    liquid: std::cell::RefCell<Option<LiquidConsumer>>,
+    /// 本帧 `begin()` 是否铺了液态背景（`card_chrome` 据此跳过经典 veil/描边）。
+    liquid_drawn: std::cell::Cell<bool>,
     /// 合成根：Windows.UI.Composition（唯一实现，见 `composition.rs`）
     comp: WucRoot,
     /// 层池：D2D 的 layer 资源**同一时刻只能用一个**，嵌套 push（圆角裁剪 + 不透明度）会报
@@ -151,6 +168,197 @@ impl Gfx {
     /// 本实例的代号：设备相关的缓存键必须带上它（见 dw.rs 的字形位图缓存）。
     pub fn generation(&self) -> u64 {
         self.gen
+    }
+
+    /// 台架（debug / dev-hooks）专用：借用本窗口 `Gfx` 自己的 D3D11 设备。
+    /// 跨设备共享纹理（液态玻璃 Gate 0/2 台架）要验证「中央设备 → 现有 Gfx 设备」，
+    /// 不能另建一个替身设备；正式代码不读它。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    pub fn d3d11_device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    /// 台架（debug / dev-hooks）专用：借用本窗口 `Gfx` 自己的 D3D11 立即上下文。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    pub fn d3d11_context(&self) -> &ID3D11DeviceContext {
+        &self.ctx11
+    }
+
+    /// 挂接液态玻璃外部背景（Gate 3）：打开运行时产出的 NT 共享纹理，建立本设备本地拷贝
+    /// 与 D2D 位图。失败不改变窗口行为（继续经典 WUC 背板）。
+    pub fn attach_liquid(
+        &mut self,
+        channel: std::sync::Arc<crate::liquid::runtime::SurfaceChannel>,
+    ) -> Result<()> {
+        let handle = windows::Win32::Foundation::HANDLE(channel.handle as *mut core::ffi::c_void);
+        let dev1: ID3D11Device1 = self.device.cast()?;
+        let opened: ID3D11Texture2D = unsafe { dev1.OpenSharedResource1(handle)? };
+        let opened_mx: windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex = opened.cast()?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: channel.width,
+            Height: channel.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut local: Option<ID3D11Texture2D> = None;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut local))? };
+        let local = local.ok_or_else(windows::core::Error::from_thread)?;
+        let surface: IDXGISurface = local.cast()?;
+        let bmp = unsafe {
+            self.d2d.CreateBitmapFromDxgiSurface(
+                &surface,
+                Some(&D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: Default::default(),
+                }),
+            )?
+        };
+        *self.liquid.borrow_mut() = Some(LiquidConsumer {
+            channel,
+            opened,
+            opened_mx,
+            local,
+            bmp,
+            seen_serial: 0,
+            has_frame: false,
+            failed: false,
+        });
+        Ok(())
+    }
+
+    /// 是否已经挂接液态外部背景（含已回退的通道；回退由 pump 内检查处理）。
+    pub fn liquid_attached(&self) -> bool {
+        self.liquid.borrow().is_some()
+    }
+
+    /// 当前挂接的液态通道身份（`Arc::as_ptr` 地址）；宿主用它判断是否仍挂着旧运行时
+    /// （classic→auto / 不健康重试后旧消费者不能阻塞新通道重挂）。
+    pub fn liquid_channel_id(&self) -> Option<usize> {
+        self.liquid
+            .borrow()
+            .as_ref()
+            .map(|l| std::sync::Arc::as_ptr(&l.channel) as usize)
+    }
+
+    /// 本窗 Gfx 所在 D3D11 适配器 LUID `(LowPart, HighPart)`：宿主拿它和液态运行时中央设备
+    /// 比对，不同 adapter 时共享纹理不可用 → 整类回退经典。
+    pub fn adapter_luid(&self) -> Option<(u32, i32)> {
+        unsafe {
+            let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice = self.device.cast().ok()?;
+            let adapter = dxgi.GetAdapter().ok()?;
+            let a1: windows::Win32::Graphics::Dxgi::IDXGIAdapter1 = adapter.cast().ok()?;
+            let desc = a1.GetDesc1().ok()?;
+            Some((desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart))
+        }
+    }
+
+    /// 摘掉当前液态消费者（回退/关闭时由宿主调用）：下一帧起 `begin()` 只画透明底，
+    /// 由下层经典 WUC 背板显示；之后可再 `attach_liquid` 挂新通道。
+    pub fn detach_liquid(&mut self) {
+        *self.liquid.borrow_mut() = None;
+        self.liquid_drawn.set(false);
+    }
+
+    /// 本帧是否真的铺了液态背景（前景经典 veil 应据此让位，见 `card_chrome`）。
+    pub fn liquid_frame_active(&self) -> bool {
+        self.liquid_drawn.get()
+    }
+
+    /// begin() 里调用：有更新且通道未回退时取共享纹理；超时复用上一帧；回退返回 false。
+    fn pump_liquid(&self) -> bool {
+        self.liquid_drawn.set(false);
+        let mut guard = self.liquid.borrow_mut();
+        let Some(l) = guard.as_mut() else {
+            return false;
+        };
+        if l.failed {
+            return false;
+        }
+        let serial = l.channel.serial.load(std::sync::atomic::Ordering::Acquire);
+        let fallback = l.channel.fallback.load(std::sync::atomic::Ordering::Acquire);
+        if serial > l.seen_serial {
+            // fallback（回到主屏外/运行时临时回退）时仍做一次非阻塞 acquire/release 归还 key，
+            // 否则「上一帧已产出但未消费（key=1）」叠加越界回退会让生产端永远拿不到 key=0
+            // （独立验收 R-3）；回退状态下不拷贝、不更新本地帧、不绘制。
+            let timeout_ms = if fallback { 0 } else { 2 };
+            let hr = unsafe {
+                (Interface::vtable(&l.opened_mx).AcquireSync)(
+                    Interface::as_raw(&l.opened_mx),
+                    1,
+                    timeout_ms,
+                )
+            };
+            if hr.0 == 0 {
+                if !fallback {
+                    unsafe {
+                        self.ctx11.CopyResource(&l.local, &l.opened);
+                    }
+                    l.has_frame = true;
+                }
+                let rel = unsafe {
+                    (Interface::vtable(&l.opened_mx).ReleaseSync)(
+                        Interface::as_raw(&l.opened_mx),
+                        0,
+                    )
+                };
+                if rel.0 != 0 {
+                    // keyed mutex 归还失败：消费者硬错误，宿主据 consumer_failed 重建运行时/通道。
+                    l.failed = true;
+                    l.channel
+                        .fallback
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    l.channel
+                        .consumer_failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return false;
+                }
+                l.seen_serial = serial;
+            } else if hr.0 != 0x102
+                && hr.0 != 1
+                && hr != windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAIT_TIMEOUT
+            {
+                // 硬错误：标记消费者失败 + 通道回退；宿主据 consumer_failed 3s 后重建运行时/通道。
+                l.failed = true;
+                l.channel
+                    .fallback
+                    .store(true, std::sync::atomic::Ordering::Release);
+                l.channel
+                    .consumer_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return false;
+            }
+        }
+        if fallback {
+            return false;
+        }
+        if l.has_frame {
+            let dst = D2D_RECT_F { left: 0.0, top: 0.0, right: self.w, bottom: self.h };
+            unsafe {
+                self.d2d.DrawBitmap(
+                    &l.bmp,
+                    Some(&dst),
+                    1.0,
+                    windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+            self.liquid_drawn.set(true);
+            return true;
+        }
+        false
     }
 
     pub fn new(hwnd: HWND, w_px: u32, h_px: u32, dpi: f32, radius_dip: f32) -> Result<Self> {
@@ -258,8 +466,6 @@ impl Gfx {
             )?;
             let device: ID3D11Device = device.unwrap();
             let ctx11: ID3D11DeviceContext = ctx11.unwrap();
-            #[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
-            let _ = &ctx11;
             let dxgi_dev: IDXGIDevice = device.cast()?;
             let adapter = dxgi_dev.GetAdapter()?;
             let factory2: IDXGIFactory2 = adapter.GetParent()?;
@@ -337,15 +543,15 @@ impl Gfx {
                 gen: NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 hover: None,
                 d2d,
-                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 device,
-                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
                 ctx11,
                 factory,
                 brush,
                 swap,
                 target: Some(target),
                 comp,
+                liquid: std::cell::RefCell::new(None),
+                liquid_drawn: std::cell::Cell::new(false),
                 layers: std::cell::RefCell::new(vec![first_layer]),
                 depth: std::cell::Cell::new(0),
                 clip,
@@ -375,6 +581,12 @@ impl Gfx {
     /// 重造整个 `Gfx` 会在同一 HWND 上重复建合成目标（P0 S2 实测），
     /// 所以主窗 resize 必须走这里。
     pub fn resize(&mut self, w_px: u32, h_px: u32, dpi: f32) -> Result<()> {
+        // 尺寸变了：液态共享纹理尺寸固定，整类回退经典背板（旧的消费者释放，通道置回退）。
+        if let Some(l) = self.liquid.borrow_mut().take() {
+            l.channel
+                .fallback
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         unsafe {
             // 先释放 D2D 对 back buffer 的引用，否则 ResizeBuffers 会失败
             self.d2d.SetTarget(None);
@@ -542,6 +754,9 @@ impl Gfx {
                 let m = Matrix3x2 { M11: self.scale, M22: self.scale, ..Default::default() };
                 self.d2d.SetTransform(&m);
             }
+            // Gate 3 液态背景：在基准变换（ss）下按 DIP 满窗绘制（MC_SS>1 时同样覆盖整窗）；
+            // 未挂接/回退/尚无帧时什么也不画 → 继续透出经典 WUC 背板。
+            self.pump_liquid();
             Ok(())
         }
     }

@@ -17,6 +17,13 @@ legacy_config = ["minicard-core/legacy_config"]
 name = "minicard-bin"
 path = "src/main.rs"
 
+# Gate 0 液态玻璃捕获/共享纹理台架：只在显式 `--features dev-hooks` 时构建，绝不进默认 release。
+# 运行：cargo run -p minicard-bin --features dev-hooks --bin liquid-bench -- gate0
+[[bin]]
+name = "liquid-bench"
+path = "src/bin/liquid_bench.rs"
+required-features = ["dev-hooks"]
+
 [dependencies]
 minicard-cards = { workspace = true }
 minicard-core = { workspace = true }
@@ -25,12 +32,27 @@ minicard-menu = { workspace = true }
 minicard-shell = { workspace = true }
 windows = { workspace = true, features = [
   "Foundation",
+  # liquid-bench（dev-hooks）台架：WGC 捕获 / WinRT D3D11 互操作 / 跨设备共享纹理。
+  # 这些类型只被 liquid-bench 使用，默认 release 的 minicard-bin.exe 不含捕获代码。
+  "Graphics",
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
   "Win32_Foundation",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Direct3D_Fxc",
   "Win32_Graphics_DirectWrite",
   "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
+  "Win32_System_Performance",
+  "Win32_System_ProcessStatus",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
   "Win32_Media",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",

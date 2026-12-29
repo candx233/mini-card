@@ -27,6 +27,14 @@ windows = { workspace = true, features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
+  # Gate 3 液态玻璃运行时：WGC 主屏采集 / WinRT D3D11 互操作 / COM 初始化。
+  "Graphics",
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_System_Com",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
   # 独立构建 minicard-shell（`cargo test -p` 本 crate）时必需：WNDCLASSW/RegisterClassW
   # 带 HBRUSH/HICON 字段，windows-rs 把这两个符号门在 Gdi feature 后面。
   # 以前只有通过 minicard-bin 构建时被 bin 的 Gdi feature 顺带打开，standalone 编不过。
@@ -36,11 +44,16 @@ windows = { workspace = true, features = [
   "Win32_System_Threading",
   "Win32_System_WinRT",
   "Win32_System_WinRT_Composition",
+  "Win32_UI_HiDpi",
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-numerics = { workspace = true }
 # `#[implement]` / `#[interface]` 展开时按字面量引用 windows_core，必须真有这个 crate 名
 windows-core = { workspace = true }
+
+[dev-dependencies]
+# Gate 2 golden 证据 PNG 编码（仅测试；不进入发布二进制）
+image = { workspace = true, features = ["png"] }
 
 [lints]
 workspace = true

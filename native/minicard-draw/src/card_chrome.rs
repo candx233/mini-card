@@ -98,6 +98,11 @@ pub fn paint_card_chrome_with_scrim(
             );
         }
     }
+    if g.liquid_frame_active() {
+        // 液态背景已是一整块玻璃材质（吸收/霜化/水线由 shader 产出）：经典 veil 与 1px 描边
+        // 不再叠加，避免把液态底洗回灰白纱；前景文字/图标/命中完全照旧。
+        return Ok(());
+    }
     set_color(g, pal.veil)?;
     fill_round(g, chrome.full, chrome.radius)?;
     if scrim > 0.001 {

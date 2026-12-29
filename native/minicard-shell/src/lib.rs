@@ -5,5 +5,6 @@
 pub mod composition;
 pub mod desktop;
 pub mod gfx;
+pub mod liquid;
 pub mod log;
 pub mod mem;

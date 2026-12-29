@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::{CardInstance, Config, Dock, PomoState, Settings};
+use crate::liquid_glass::LiquidGlassConfig;
 
 use super::role::Section;
 
@@ -91,6 +92,8 @@ pub(super) struct SettingsFile {
     dock_item_ids_version: u32,
     /// 壳的意图消费游标（壳拥有的文件里存壳自己的游标 —— 每个文件只有一个写者）。
     pub(super) intent_shell_seq: u64,
+    /// 液态玻璃独立配置节（settings.toml 顶层 `[liquid_glass]`）；缺省 Classic。
+    liquid_glass: LiquidGlassConfig,
 }
 
 impl Default for SettingsFile {
@@ -105,6 +108,7 @@ impl Default for SettingsFile {
             notify_dock_version: 0,
             dock_item_ids_version: 0,
             intent_shell_seq: 0,
+            liquid_glass: LiquidGlassConfig::default(),
         }
     }
 }
@@ -162,6 +166,7 @@ pub(super) fn section_table(cfg: &Config, sec: Section) -> Result<toml::Table, S
             notify_dock_version: cfg.notify_dock_version,
             dock_item_ids_version: cfg.dock_item_ids_version,
             intent_shell_seq: cfg.shell_applied_seq,
+            liquid_glass: cfg.liquid_glass.clone(),
         }),
         Section::Window => toml::to_string(&WindowFile {
             main_window: cfg.main_window,
@@ -200,6 +205,7 @@ pub(super) fn apply_section(cfg: &mut Config, sec: Section, t: &toml::Table) {
                 cfg.notify_dock_version = f.notify_dock_version;
                 cfg.dock_item_ids_version = f.dock_item_ids_version;
                 cfg.shell_applied_seq = f.intent_shell_seq;
+                cfg.liquid_glass = f.liquid_glass;
             }
         }
         Section::Window => {
@@ -237,6 +243,7 @@ pub(super) fn take_from_legacy(cfg: &mut Config, sec: Section, l: &Config) {
             cfg.notify_size_version = l.notify_size_version;
             cfg.notify_dock_version = l.notify_dock_version;
             cfg.dock_item_ids_version = l.dock_item_ids_version;
+            cfg.liquid_glass = l.liquid_glass.clone();
         }
         Section::Window => {
             cfg.main_window = l.main_window;

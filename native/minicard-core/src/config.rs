@@ -16,6 +16,7 @@ pub use crate::store::{
 use serde::{Deserialize, Serialize};
 
 use crate::glass::GlassProfile;
+use crate::liquid_glass::LiquidGlassConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CardKind {
@@ -734,6 +735,10 @@ pub struct Config {
     pub settings: Settings,
     /// Dock（玻璃启动栏，0.1.2）：单例，enabled=false 时窗口不建
     pub dock: Dock,
+    /// 液态玻璃独立配置节（`[liquid_glass]`，阶段 2.1）：缺省 = 经典磨砂（classic）；
+    /// 与经典 `GlassProfile` 完全独立，旧配置读取/保存语义不变。
+    #[serde(default)]
+    pub liquid_glass: LiquidGlassConfig,
     /// 番茄钟状态（0.1.3 起持久化）：native 卡进程重启 / 电脑重启后计时与剩余时间不丢
     #[serde(default)]
     pub pomodoro: Option<PomoState>,
@@ -888,6 +893,7 @@ impl Default for Config {
             ],
             settings: Settings::default(),
             dock: Dock::default(),
+            liquid_glass: LiquidGlassConfig::default(),
             pomodoro: None,
             main_window: [520.0, 250.0, MAIN_W, MAIN_H],
             main_maxed: false,

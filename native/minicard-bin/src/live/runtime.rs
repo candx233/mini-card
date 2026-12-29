@@ -4,11 +4,13 @@ use super::*;
 mod devhooks;
 mod dock_events;
 mod dock_tick;
+mod liquid_host;
 mod setup;
 #[cfg(any(debug_assertions, feature = "dev-hooks"))]
 use devhooks::*;
 use dock_events::*;
 use dock_tick::*;
+use liquid_host::*;
 use setup::*;
 
 pub fn run(
@@ -21,6 +23,8 @@ pub fn run(
 ) -> Result<()> {
     // 热载用：强调色/主题/玻璃厚度改完不必重启绘制进程
     let mut rt = LiveRuntime::new();
+    // Gate 3 液态玻璃（默认 classic 关闭；[liquid_glass] mode=auto + enabled_roles 含 card 才启用）
+    let mut liquid_host = LiquidHost::new();
     let mut pal = pal_in;
     let mut blur = blur_in;
     // 玻璃厚度 / 模糊的「当前值 → 目标值」补间：设置页滑块现在以 ~20Hz 流式写 config，
@@ -1234,6 +1238,8 @@ pub fn run(
                 );
             }
 
+            // Gate 3 液态玻璃：启停 / 注册 weather 表面 / 跟随主题 hover / 新帧触发重画 / 回退。
+            liquid_host.sync(&cfg, &mut wins, now);
             // 静置时也要 50ms 醒一次查 config 的 mtime —— 以前 250ms 才查一次，
             // 滑块动完最多要等 1/4 秒绘制进程才知道，观感上就是「隔很久才动一下」。
             let mut earliest = now + Duration::from_millis(50);
