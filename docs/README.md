@@ -18,7 +18,7 @@
 
 ## 当前执行路线
 
-- [Mini Card 执行路线图（2026-12-26）](plans/2026-12-26-execution-roadmap.md) — **已确认；2026-12-27 回填：阶段 0 已完成并收口（BUG-001/002 均已修复提交，默认并行全量测试可重复全绿），当前停在阶段 1 视觉样张门前，样张尚未开工。** 按「基线收尾 → 液态玻璃视觉样张 → 液态玻璃生产实现 → 音乐胶囊 A 部分 → 任务栏接管 B 部分」推进；只定顺序、边界与阶段门槛，具体规格仍以各专项方案为准。
+- [Mini Card 执行路线图（2026-12-26）](plans/2026-12-26-execution-roadmap.md) — **已确认；2026-12-29 回填：阶段 0、1 已收口；阶段 2「液态玻璃生产实现」已开工：Gate 0 捕获/共享纹理台架实测 GO（有条件）、Gate 1 `minicard-core::liquid_glass` 纯数学与配方、Gate 2 独立 HLSL + goldens 与 CPU 参考逐像素对齐（≤1 码值）已通过；Gate 3 运行时 + weather 卡首通完成，独立验收发现的阻塞/应修问题已修复（重挂恢复、主题霜化、intensity 双重应用、丢帧重试、LUID 校验、WDA 前置等），热切换复验通过；Gate 3 其余交互/动态/预算项与 Gate 4+ 角色铺开未完成。**
 
 ## 已实施定稿方案
 
@@ -26,7 +26,11 @@
 
 ## 已定稿待实施
 
-- [Mini Card 液态玻璃视觉效果标准（方案 3：真·边缘折射，2026-12-26）](plans/2026-12-26-liquid-glass-visual-standard.md) — **视觉标准已定稿，尚未开工**；锁定全产品统一的自动材质：柔光主体、真实边缘折射、逐通道色散、方向高光、自动适应与光感交互。先出视觉样张确认观感，再写实现方案，不表示已实现或已验收。
+- [Mini Card 液态玻璃视觉效果标准（方案 3：真·边缘折射，2026-12-26）](plans/2026-12-26-liquid-glass-visual-standard.md) — 原视觉讨论基准与约束背景；**用户最终观感以本地 `references/primary-control-center-olive.png` 与 `oss-prototype/` 为准**，旧白乳/手写波纹方案已作废。生产实现仍待阶段2.1计划批准，不表示已实现或已验收。
+
+## 生产实现计划（已开工，逐 Gate 验收）
+
+- [Mini Card 液态玻璃生产实现方案（阶段 2.1，2026-12-28）](plans/2026-12-28-liquid-glass-production-implementation.md) — **用户已授权开工（2026-12-28 晚）；2026-12-29 晚回填的进度、实施决定与下一步见方案 §10 与 [路线图当前进度](plans/2026-12-26-execution-roadmap.md#当前进度2026-12-29-晚回填)。** Gate 0（[GO 报告](evidence/liquid-glass-gate0/README.md)，有条件 GO）、Gate 1（`minicard-core::liquid_glass`，19 单测）、Gate 2（[HLSL+golden 报告](evidence/liquid-glass-gate2/README.md)，内部/边缘最大差 1 码值、0 超差）、Gate 3 运行时 + weather 卡首通（[Gate 3 记录](evidence/liquid-glass-gate3/README.md)：4 轮独立验收无阻塞级问题；静置 10s `239 到达 / 12 变化 / 12 渲染 / 227 跳过 / 0 busy / 0 回退 / 500ms`；`auto↔classic` 热切换、全屏遮挡 3.5s 后恢复均已复验；默认 classic 不变）均已通过/完成。**下一步：① Gate 3 收尾（拖拽/跨屏、Light↔Dark 实拍、hover/按压实拍、动态壁纸/视频、失败注入、30s 预算/30 分钟 soak、完整 `cargo xtask build-release` + release 运行时实拍）；② Gate 4 九卡全量；③ Gate 5 Dock；④ Gate 6 面板/菜单；⑤ Gate 7 主界面预览；⑥ Gate 8 收口发布。** Gate 3 尚未完全关门；Gate 4+ 未开始。全部改动未 commit，用户运行中的实例/配置未动。
 
 ## 讨论中的方案草案
 

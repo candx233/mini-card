@@ -80,6 +80,19 @@ debug 壳不内嵌 native：从 `target/debug/` 启动时，壳先找 sibling `t
 
   它不等同于整套产品级回退验证，也不能代替 `cargo xtask test`。默认门禁里的分段协议测试假定默认模式；不要用回退模式下跑整套测试的结果替换默认门禁。
 
+### 液态玻璃台架与着色器（dev-hooks）
+
+- Gate 0 捕获/共享纹理台架是独立 bin `liquid-bench`（`required-features = ["dev-hooks"]`，默认 release/全量 `cargo xtask test` 不编译它）：
+
+  ```powershell
+  cargo run -p minicard-bin --features dev-hooks --bin liquid-bench -- gate0 `
+      --static-secs 10 --anim-secs 6 --out docs\evidence\liquid-glass-gate0 --full-out .oil-ui\liquid-glass-gate0
+  ```
+
+  它会短暂创建置顶测试窗（静置测量时用全屏纯绿夹具盖住桌面约 `static-secs` 秒），仅用于本地台架；`--no-exclude` 是可捕获自身窗的正对照（预期 NO-GO），`--min-idle-ms 0` 复现不节流时 WGC 静置持续送帧。报告与 go/no-go 解读见 [Gate 0 证据报告](evidence/liquid-glass-gate0/README.md)。
+- Gate 3 起可选的液态运行时：`settings.toml` 顶层 `[liquid_glass]`（`mode = "auto" | "classic"`，默认 `classic`；`recipe_version = 1`；`intensity` 0.6–1.3；`enabled_roles = ["card"]` 等）。缺省或 `classic` 时不启动任何捕获/运行时，窗口行为与旧版完全一致。Gate 3 仅接入第一张启用的 weather 卡，其它窗口/Dock 仍走经典 WUC。`mode=auto` 时进程会创建 `LiquidGlassRuntime`（独立渲染线程 + WGC 主屏采集 + 对全部自有顶层窗设 `WDA_EXCLUDEFROMCAPTURE`）；任何失败自动整类回退经典背板。空闲门控依赖 `SetMinUpdateInterval` 500ms↔16ms 自适应与 64×36 派生摘要探针（只回读「有没有变」，不读回画面像素），详见 [Gate 3 首通记录](evidence/liquid-glass-gate3/README.md)。隔离调试可用 `MC_CONFIG_DIR` + `MC_LIVE_INSTANCE=<后缀>` 跑第二份 live，不会碰用户配置/正在运行的实例；`MC_LIQUID_DUMP_DIR`（仅 dev-hooks）可把捕获帧/液态纹理/呈现帧/统计落到指定目录。
+- 液态光学 HLSL 在 `native/minicard-shell/src/liquid/`。修改 `.hlsl` 后用 `pwsh -File tools/shaders/compile_liquid_glass.ps1`（Windows SDK `fxc.exe`）重新生成 `compiled/*.cso` 并提交——运行时只用 `include_bytes!` 嵌入的字节码，不依赖 SDK fxc 路径。Gate 2 golden 测试：`cargo test -p minicard-shell --lib liquid::tests --locked -- --nocapture --test-threads=1`（需硬件 D3D11；设 `MC_LIQUID_GATE2_OUT=<dir>` 可落盘 GPU/CPU/diff PNG 与 summary），说明见 [Gate 2 报告](evidence/liquid-glass-gate2/README.md)。
+
 ### `dev-hooks` 与正式产物边界
 
 - debug 构建自动带调试/取证能力；默认 release 不编译 probe、dump、demo、验收后门。`dev-hooks` 是 native 侧的按需台架 feature，只用于开发排查。

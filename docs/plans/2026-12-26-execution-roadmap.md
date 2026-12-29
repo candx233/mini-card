@@ -1,7 +1,7 @@
 # Mini Card 执行路线图
 
 > 日期：2026-12-26（Asia/Shanghai）  
-> 状态：**已确认；阶段 0 已于 2026-12-27 完成并收口，当前停在阶段 1「液态玻璃视觉样张」门前，样张尚未开工。**  
+> 状态：**已确认；阶段 0 已于 2026-12-27 完成并收口；阶段 1「液态玻璃视觉样张」经多轮用户否决/迭代后，最终以开源镜头原型与用户指定的有色磨砂控制中心参考获用户确认（“感觉差不多了，可以制作计划了”）；阶段 2 生产实现于 2026-12-28 晚获用户授权开工（“开工开工”）：Gate 0 捕获/共享纹理台架实测 GO（有条件，WGC 静置持续送帧等问题见证据报告）、Gate 1 core 纯数学与配方、Gate 2 独立 HLSL + CPU/GPU golden 已通过；2026-12-29 晚回填：Gate 3 运行时 + weather 卡首通完成，并经 4 轮独立验收/复验无阻塞级问题（修复项全部复验通过，证据见 [Gate 3 README](../evidence/liquid-glass-gate3/README.md)）；默认仍是 `classic`、未改用户配置/运行实例。Gate 3 尚未完全关门（拖拽/跨屏、主题切换视觉实拍、悬停按压视觉、动态壁纸/视频、失败注入实跑、30s 预算/soak、release 运行时实跑未做）；Gate 4（九卡全量）、Gate 5（Dock）、Gate 6（面板/菜单）、Gate 7（主界面预览）、Gate 8（收口发布）未开始。**
 > 定位：本文只定执行顺序、阶段产出与验收门槛，不替代各专项方案，也不表示任一后续阶段已经开工或通过验收。
 
 ## 1. 已确认的主线
@@ -30,7 +30,39 @@
 ### 当前进度（2026-12-27 回填）
 
 - **阶段 0 已完成。** BUG-001 已单独提交 `81a5a46`；BUG-002 已定位根因并修复，单独提交 `09b5335`，[缺陷账本](../bugs.md)中两条都已打勾并划掉。最终版默认并行 `cargo xtask test` 连续通过（每次 809 passed / 0 failed / 12 ignored），`cargo xtask check` 通过；修复也已通过 `cargo xtask build-release` 重建并重启应用验证。
-- **阶段 1 尚未开工。** 尚未制作视觉样张、未写生产实现方案或生产代码，下一步按阶段 1 制作覆盖 A/B/C/D 的样张并交独立评审与用户确认。阶段 0 完成不代表样张门已通过，不提前进入阶段 2。
+- **阶段 1 观感已获用户确认，进入阶段 2.1 计划。** 前几轮手写白乳/烟灰/透明强折射均被用户否定；用户建议直接学 GitHub，并给出 liquidglassdesign.com。主代理实际评估并试跑 `@samasante/liquid-glass@0.1.1`（MIT，仅本地原型）等开源项目，最终用户指定“有色磨砂控制中心”图为**主参考**并说“这个效果我感觉可能是最适合我们的”；参考图仅保存于本地 `.oil-ui/liquid-glass-samples/references/primary-control-center-olive.png`，不进发行。最终本地原型 `.oil-ui/liquid-glass-samples/oss-prototype/` 用真实开源 React 镜头渲染 Mini Card 中文卡片/Dock/面板，调成低色散、较深柔焦、轻微 dome/rim+柔和内亮边的安静灰绿/橄榄色玻璃；用户表示“感觉差不多了，可以制作计划了”。**该确认是观感方向/进入计划的批准，不等于生产实现、性能或独立验收通过；最终拟用 Rust 独立实现，不将 React/npm 运行时带入产品，也未改生产 Rust/打包或进入音乐胶囊。** 评估见 `OSS-EVALUATION.md`，阶段2.1方案见 [`2026-12-28-liquid-glass-production-implementation.md`](2026-12-28-liquid-glass-production-implementation.md)（草案待审、未开工）。
+
+### 当前进度（2026-12-29 晚回填）
+
+**一句话**：液态玻璃生产实现已完成 Gate 0–2（通过）与 Gate 3 首通（运行时 + 单张 weather 卡；独立验收 4 轮复验通过，无阻塞级问题）；Gate 3 还差交互/异常/预算实拍才能完全关门，**下一步是补 Gate 3 收尾清单，然后进入 Gate 4 九卡铺开**。
+
+| Gate | 状态 | 证据 |
+|---|---|---|
+| Gate 0 捕获/共享纹理台架 | **GO（有条件）**：WGC 主屏捕获 + WDA 排除自有 WUC 窗（正对照会递归）+ 中央 D3D11 → NT handle + keyed mutex → 现有 `Gfx`/D2D/WUC；静置自适应 500ms 节流下 10s CPU <0.5% 单核；发现 WGC 静置仍持续送帧、`DirtyRegions` 每帧整屏、keyed mutex 超时返回 `0x102` | [Gate 0 报告](../evidence/liquid-glass-gate0/README.md) |
+| Gate 1 `minicard-core::liquid_glass` | **通过**：纯 Rust 光学/配方/策略/质量档/`ShaderUniforms` 192B 契约/`[liquid_glass]` serde 配置（缺省 classic、版本不匹配回退）；19 个单测 | 测试 + [Gate 2/3 报告](../evidence/liquid-glass-gate2/README.md) |
+| Gate 2 独立 HLSL + golden | **通过**：自写 `surface_ps/blur_ps/fullscreen_vs/probe_ps` 经 SDK fxc 离线编译嵌入（5 个 CSO，18500B）；真实 RTX 4080 上 16 case 与 CPU 参考逐像素比对，内部/边缘最大差 1 码值、alpha 最大 1、0 超差 | [Gate 2 报告](../evidence/liquid-glass-gate2/README.md) |
+| Gate 3 运行时 + weather 卡 | **首通 + 修复复验通过；尚未完全关门**：`LiquidGlassRuntime`（WGC 采集→64×36 变化探针→高斯霜化→表面着色→共享纹理→`Gfx` D2D）、`LiquidHost` 配置灰度（`mode=auto` + `enabled_roles` 含 `card` 才启用，仅第一张 weather 卡）、经典背板保留与回退/重挂；隔离 debug 实例实测：静置 10s `239 到达 / 12 变化 / 12 渲染 / 227 跳过 / 0 busy / 0 回退 / 500ms`，独立复跑 `116 / 1 / 1 / 115 / 0 / 0 / 500ms`；`auto→classic→auto` 热切换恢复液态；遮挡 3.5s 仅 busy 重试 0 回退、露出后重绘；全量测试 832 passed / 0 failed / 12 ignored | [Gate 3 记录](../evidence/liquid-glass-gate3/README.md) |
+| Gate 4 九卡全量 / Gate 5 Dock / Gate 6 面板菜单 / Gate 7 主界面预览 / Gate 8 收口 | **未开始** | — |
+
+**2026-12-29 已修并复验的独立验收项**（细节见 Gate 3 README §4）：
+1. 旧 `Gfx` 液态消费者阻塞重挂（classic→auto / 失败重试后仍停经典）→ `detach_liquid`/通道身份重挂 + `stop_all` 强制重画；
+2. 主题 dirty-only 沿用旧 σ 霜化 / 多表面不同 σ → 霜化按 σ 复用与按需重算；
+3. `intensity` 被应用两次 → 只在 `ShaderUniforms::from_recipe` 应用一次；
+4. 被遮挡/未消费时 key=1 导致大量超时误回退（N-1）→ 非阻塞 try-lock + busy 保留 dirty，仅非超时硬错误才整类回退；
+5. changed 帧遇隐藏/尺寸不符后 dirty 被 `need` 挡死（R-1）→ `have_capture` 门控；
+6. 探针仅亮度均值漏色相/局部（R-2）→ 逐格 RGB 4×4 采样点、单格 >0.05 或全屏平均 >0.002（注明采样盲区与误报局限）；
+7. 越界 fallback + 待消费 key 环形等待 / 消费端硬错误不可恢复（R-3）→ fallback 态仍非阻塞归还 key；`consumer_failed` 与临时越界分开，仅硬错误 3s 后重建运行时/通道；
+8. LUID 校验 + 5s 退避、WDA 先于 `StartCapture` 且校验/失败回退、`register` WDA 失败拒绝、`SetMinUpdateInterval` 失败回退、`last_error` 成功清空等。
+
+**下一步（按顺序）**：
+1. **先补 Gate 3 收尾清单（不新增角色）**：① 实拍验证卡片拖拽/跨屏几何跟随、Light↔Dark 主题热切换（Clear 9.5 ↔ Deep 10.5 霜化）、hover 指针湿光与按压既有 D2D 反馈；② 实拍背后普通窗口移动/最小化、动态壁纸/视频；③ 注入回退（WGC 拒绝/捕获关闭/设备丢失/TDR/连续超时/越界）与恢复；④ `recover_card_gfx` 重建后重挂；⑤ 30s 静置 CPU/唤醒 + 交互帧时间/GPU pass 预算复测、30 分钟 soak；⑥ 用户退出正在运行的 `mini-card.exe` 后跑一次完整 `cargo xtask build-release`（当前被其进程锁 `os error 5` 阻塞；隔离目录 native+壳 release 构建已通过）并做 release 运行时实拍。通过后才算 Gate 3 完全关门。
+2. **Gate 4（桌面内容卡全部九类）**：按方案 §6 逐卡（TextFirst 密集中文小字为主）调 absorption/frost/edge、9 卡同开/重叠/主题切换/快速更新/对比度门禁；内容系统/D2D 契约不改。
+3. **Gate 5（Dock）**：IconFirst 更清透 + 明显水线/指针/拖动高光，底边锚定、邻图标沾光、宽 1000↔1056、命中/层级、整类回退。
+4. **Gate 6（通知/音频/网络/电量面板与菜单）**：动态尺寸逐帧跟随、输入法/滚动/滑条、菜单禁用项、弹层与 Dock 互不采样。
+5. **Gate 7（主界面玻璃预览）**：主窗保持实色/排版，只预览区同源接入。
+6. **Gate 8（收口/发布准备）**：清理 dev 配方/探针、用户文档、许可清单（独立实现无需第三方分发）、性能/回退报告与灰度策略、自动门禁；全部角色通过后才宣称生产液态完成，之后才进入音乐胶囊阶段 3。
+
+**工作树与运行状态（2026-12-29 晚）**：改动均未 commit/push；用户正在运行的 `mini-card.exe`/`minicard-bin.exe` 未被重启或改动，`%APPDATA%\mini-card` 配置未触碰；要预览液态效果需在用户自己的 `settings.toml` 顶层加 `[liquid_glass] mode="auto" recipe_version=1 intensity=1.0 enabled_roles=["card"]` 后重启应用（仅第一张启用的 weather 卡生效；改回 `mode="classic"` 或删除该节即整类回退经典）。接管后建议先 `git diff --check`/`cargo xtask test` 复核，再按上面收尾清单继续。
 
 ## 3. 分阶段执行
 
@@ -53,6 +85,8 @@
 4. 样张过程文件留在本地任务区，不当作产品代码或发版资产。
 
 **退出门槛**：用户明确确认样张观感，并有独立评审记录；随后才允许编写生产实现方案。观感未过就继续改样张，不得用「先写出来再看」跳过此门。
+
+**当前状态（2026-12-29 晚）**：阶段 1 已关闭；用户于 2026-12-28 晚授权开工，生产实现进度、证据与下一步见上文「当前进度（2026-12-29 晚回填）」（Gate 0–2 通过、Gate 3 首通并修复复验通过、Gate 3 收尾与 Gate 4+ 待做）。
 
 ### 阶段 2：液态玻璃生产实现（先计划 → 台架验证 → 再铺开）
 
