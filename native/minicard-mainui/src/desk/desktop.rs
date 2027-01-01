@@ -21,8 +21,9 @@ use crate::theme::{self, Rgb, TextRole};
 use super::{
     chip, chip_rect, d, deck_slide_alpha, deck_slide_center, fill, geometry, mix,
     paint_page_header, r, rgba, segmented, segmented_disabled, slider_thumb, slider_track, stroke,
-    stroke_a, switch_ex, text, text_aligned, text_aligned_ellipsis, SegItem, DECK_FADE_H, ID_CARD,
-    ID_CHIP0, ID_GAP, ID_LOCATE, ID_PIN, ID_RATE0, ID_SHOW, ID_X, ID_Y, RATE_SECS,
+    stroke_a, switch_ex, text, text_aligned, text_aligned_ellipsis, text_aligned_ink_y, SegItem,
+    DECK_FADE_H, ID_CARD, ID_CHIP0, ID_GAP, ID_LOCATE, ID_PIN, ID_RATE0, ID_SHOW, ID_X, ID_Y,
+    RATE_SECS,
 };
 
 #[allow(clippy::too_many_lines)]
@@ -319,7 +320,7 @@ pub(super) fn paint_desktop(
         theme::LINE,
         1.0,
     )?;
-    for sep in &geo.display_rules {
+    for sep in geo.display_rows.iter().filter_map(|r| r.separator) {
         fill(
             g,
             sep.rule.x,
@@ -330,36 +331,20 @@ pub(super) fn paint_desktop(
             theme::LINE_SOFT,
         )?;
     }
-    let display_copy = [
-        ("显示在桌面", "关掉后卡片从桌面消失，尺寸与位置保留"),
-        ("固定位置", "固定后拖动不会移动它"),
-        ("刷新间隔", "每秒读一次本机传感器"),
-        ("尺寸", "按卡片类型定死，不单独调"),
-    ];
-    for (i, (label, hint)) in display_copy.iter().enumerate() {
+    let display_copy = ["显示在桌面", "固定位置", "刷新间隔", "尺寸"];
+    for (i, label) in display_copy.iter().enumerate() {
         let s = geo.display_rows[i];
-        text(
+        text_aligned_ink_y(
             g,
             te,
             label,
             TextRole::Label,
+            0,
             s.label.x,
-            s.label.y,
+            s.center_y,
             s.label.w,
             theme::FG,
         )?;
-        if i != 2 {
-            text(
-                g,
-                te,
-                hint,
-                TextRole::Hint,
-                s.hint.x,
-                s.hint.y,
-                s.hint.w,
-                theme::MUTED2,
-            )?;
-        }
     }
     switch_ex(
         g,
@@ -418,21 +403,6 @@ pub(super) fn paint_desktop(
         },
     ];
     let seg = geo.refresh_segments[0];
-    let rate_hint = if template {
-        "显示到桌面后可调整"
-    } else {
-        display_copy[2].1
-    };
-    text(
-        g,
-        te,
-        rate_hint,
-        TextRole::Hint,
-        geo.display_rows[2].hint.x,
-        geo.display_rows[2].hint.y,
-        geo.display_rows[2].hint.w,
-        theme::MUTED2,
-    )?;
     if template {
         segmented_disabled(
             g,
@@ -465,14 +435,14 @@ pub(super) fn paint_desktop(
         .as_ref()
         .map(|c| format!("{} × {}", c.view.size[0] as i32, c.view.size[1] as i32))
         .unwrap_or_else(|| "—".into());
-    text_aligned(
+    text_aligned_ink_y(
         g,
         te,
         &size_text,
-        TextRole::Meta,
+        TextRole::Label,
         1,
         geo.size_value.x,
-        geo.size_value.y,
+        geo.display_rows[3].center_y,
         geo.size_value.w,
         if template {
             theme::MUTED2
@@ -509,16 +479,6 @@ pub(super) fn paint_desktop(
         geo.position_title.y,
         geo.position_title.w,
         theme::FG,
-    )?;
-    text(
-        g,
-        te,
-        "自由摆放",
-        TextRole::Hint,
-        geo.free_hint.x,
-        geo.free_hint.y,
-        geo.free_hint.w,
-        theme::MUTED2,
     )?;
 
     let locate_h = if on_desk {

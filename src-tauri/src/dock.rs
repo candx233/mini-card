@@ -47,6 +47,11 @@ pub fn ensure_icon(item: &DockItem) -> Option<PathBuf> {
     if item.is_recycle_bin() {
         return minicard_core::recycle::ensure_icon(minicard_core::recycle::is_full());
     }
+    // 打包/商店应用（Appx / MSIX，例如 OpenAI.Codex）：条目路径是 shell:AppsFolder\<AUMID>，
+    // 没有磁盘 exe 可提取，走 AUMID 专用缓存与 shell 图像工厂。
+    if let Some(aumid) = minicard_core::icon_cache::aumid_from_shell_path(&item.path) {
+        return minicard_core::icon_cache::ensure_aumid_icon(aumid).ok();
+    }
     if is_url(&item.path) || item.path.trim().is_empty() {
         return None;
     }

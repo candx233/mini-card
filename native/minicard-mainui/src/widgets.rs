@@ -110,6 +110,47 @@ pub fn text_aligned(
     )
 }
 
+/// 一行角色文字墨迹中心相对布局盒顶的距离（DIP）。
+///
+/// 主窗排版仍按 canonical v4 的行盒计算；只有需要把字形墨迹（而非含上下留白的行盒）
+/// 视觉对齐到控件/同排标题中心时，才用这个量反推绘制原点。宽度需与最终 `draw_text`
+/// 的布局盒一致，垂直偏差与文本内容/字面有关。
+pub fn ink_mid_y(te: &TextEngine, s: &str, role: TextRole, w: f32) -> f32 {
+    let spec = role.spec(s);
+    let h = role.line_h();
+    h * 0.5 + te.ink_center_bias_2d(&spec, w.max(1.0), h).1
+}
+
+/// 一行角色文字按 `align` 水平对齐，并让墨迹的垂直中心落在 `center_y`。
+#[allow(clippy::too_many_arguments)]
+pub fn text_aligned_ink_y(
+    g: &Gfx,
+    te: &TextEngine,
+    s: &str,
+    role: TextRole,
+    align: u8,
+    x: f32,
+    center_y: f32,
+    w: f32,
+    col: Rgb,
+) -> Result<()> {
+    let mut spec = role.spec(s);
+    spec.align = align;
+    let h = role.line_h();
+    let (_, by) = te.ink_center_bias_2d(&spec, w.max(1.0), h);
+    draw_text(
+        g,
+        &spec,
+        x,
+        center_y - h * 0.5 - by,
+        w,
+        h,
+        Mode::Clip,
+        theme::color(col),
+        te,
+    )
+}
+
 /// 左对齐的一行角色文字；行盒高度不可由调用方压缩。
 pub fn text(
     g: &Gfx,
@@ -510,21 +551,28 @@ pub fn chip(
         dot * 0.5,
         if enabled { accent } else { theme::LINE },
     )?;
-    text(
+    // 胶囊用字形墨迹（而非行盒）对齐视觉中心：水平消掉 advance 盒与墨迹的重心偏差，
+    // 垂直把墨迹中心压到胶囊中心线；行高与字号仍只取 TextRole::Body。
+    let line_h = TextRole::Body.line_h();
+    let box_w = tw + 1.0;
+    let (bx, by) = te.ink_center_bias_2d(&spec, box_w, line_h);
+    let ink = if on && enabled {
+        theme::accent_ink(accent)
+    } else if enabled {
+        theme::MUTED
+    } else {
+        theme::MUTED2
+    };
+    draw_text(
         g,
+        &spec,
+        sx + dot + gap - bx,
+        y + h * 0.5 - line_h * 0.5 - by,
+        box_w,
+        line_h,
+        Mode::Clip,
+        theme::color(ink),
         te,
-        label,
-        TextRole::Body,
-        sx + dot + gap,
-        y + (h - TextRole::Body.line_h()) * 0.5,
-        tw + 1.0,
-        if on && enabled {
-            theme::accent_ink(accent)
-        } else if enabled {
-            theme::MUTED
-        } else {
-            theme::MUTED2
-        },
     )?;
     Ok(())
 }

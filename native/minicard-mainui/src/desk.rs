@@ -12,13 +12,13 @@ use minicard_ui::Rect;
 
 use crate::anim;
 use crate::layout::{Layout, PageHeader};
-use crate::rows::{self, Separator, TextStack};
+use crate::rows::{self, Separator};
 use crate::state::MainState;
 use crate::theme::{self, TextRole};
 pub use crate::widgets::{
     chip, d, fill, mix, paint_page_header, r, rgba, segmented, segmented_disabled, slider_thumb,
     slider_thumb_top, slider_track, stroke, stroke_a, switch, switch_ex, text, text_aligned,
-    text_aligned_ellipsis, SegItem, SLIDER_TRACK_H,
+    text_aligned_ellipsis, text_aligned_ink_y, SegItem, SLIDER_TRACK_H,
 };
 
 pub use crate::widgets::{SWITCH_H, SWITCH_W, THUMB_MAX_R};
@@ -98,6 +98,15 @@ pub fn deck_stage(l: &Layout) -> (f32, f32, f32, f32) {
     (l.x, DECK_TOP, DECK_X_W, DESK_STAGE_H)
 }
 
+/// 桌面页右侧控制面板中的一条单行设置项（去掉说明后的标签行）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeskDisplayRow {
+    pub label: Rect,
+    pub center_y: f32,
+    /// 本行之后的居中分割线（最后一行没有）。
+    pub separator: Option<Separator>,
+}
+
 /// 桌面页右侧控制面板中的一条单行位置项。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PositionRowGeom {
@@ -118,14 +127,12 @@ pub struct DeskGeometry {
     pub caption: Rect,
     pub right_hint: Rect,
     pub display_panel: Rect,
-    pub display_rows: [TextStack; DESK_DISPLAY_ROWS],
-    pub display_rules: [Separator; DESK_DISPLAY_ROWS - 1],
+    pub display_rows: [DeskDisplayRow; DESK_DISPLAY_ROWS],
     pub display_switches: [Rect; 2],
     pub refresh_segments: [Rect; 3],
     pub size_value: Rect,
     pub position_panel: Rect,
     pub position_title: Rect,
-    pub free_hint: Rect,
     pub locate_button: Rect,
     pub position_rows: [PositionRowGeom; DESK_POSITION_ROWS],
 }
@@ -142,14 +149,16 @@ pub fn geometry(l: &Layout) -> DeskGeometry {
 
     let display_first = DESK_DISPLAY_TOP + rows::PANEL_PAD_Y;
     let display_rows = std::array::from_fn(|i| {
-        rows::stack(
-            inner_x,
-            display_first + i as f32 * rows::TWO_LINE_PITCH,
-            text_w,
-        )
+        let top = display_first + i as f32 * rows::ONE_LINE_PITCH;
+        let label = rows::line(TextRole::Label, inner_x, top, text_w);
+        let center_y = top + theme::LH_LABEL * 0.5;
+        let separator = if i + 1 < DESK_DISPLAY_ROWS {
+            Some(rows::separator(inner_x, label.bottom(), inner_w))
+        } else {
+            None
+        };
+        DeskDisplayRow { label, center_y, separator }
     });
-    let display_rules =
-        std::array::from_fn(|i| rows::separator(inner_x, display_rows[i].bottom, inner_w));
     let display_switches = std::array::from_fn(|i| {
         rows::centered(display_rows[i].center_y, SWITCH_W, SWITCH_H, switch_x)
     });
@@ -165,15 +174,15 @@ pub fn geometry(l: &Layout) -> DeskGeometry {
     });
     let size_value = Rect::new(
         inner_right - 100.0,
-        display_rows[3].label.y + 1.0,
+        display_rows[3].center_y - TextRole::Label.line_h() * 0.5,
         100.0,
-        TextRole::Meta.line_h(),
+        TextRole::Label.line_h(),
     );
     let display_panel = Rect::new(
         rx,
         DESK_DISPLAY_TOP,
         rw,
-        rows::panel_bottom(display_rows[DESK_DISPLAY_ROWS - 1].bottom) - DESK_DISPLAY_TOP,
+        rows::panel_bottom(display_rows[DESK_DISPLAY_ROWS - 1].label.bottom()) - DESK_DISPLAY_TOP,
     );
 
     let position_panel_top = display_panel.bottom() + theme::GAP_L;
@@ -185,12 +194,6 @@ pub fn geometry(l: &Layout) -> DeskGeometry {
     );
     let title_center = position_title.y + theme::LH_SECTION * 0.5;
     let locate_button = rows::button32(inner_right - 132.0, title_center, 132.0);
-    let free_hint = Rect::new(
-        locate_button.x - theme::GAP_L - 56.0,
-        title_center - theme::LH_HINT * 0.5,
-        56.0,
-        theme::LH_HINT,
-    );
     let position_first = position_title.bottom() + theme::GAP_S;
     let input_x = inner_x + POSITION_LABEL_W + theme::GAP_M;
     let track_x = input_x + POSITION_INPUT_W + theme::GAP_L;
@@ -247,13 +250,11 @@ pub fn geometry(l: &Layout) -> DeskGeometry {
         right_hint: Rect::new(rx, DESK_RIGHT_HINT_Y, rw, theme::LH_HINT),
         display_panel,
         display_rows,
-        display_rules,
         display_switches,
         refresh_segments,
         size_value,
         position_panel,
         position_title,
-        free_hint,
         locate_button,
         position_rows,
     }
@@ -321,7 +322,6 @@ pub fn position_slider_track(l: &Layout, row: usize) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rows::TWO_LINE_PITCH;
 
     #[test]
     fn titlebar_three_cells_fill_the_right_corner() {
@@ -363,26 +363,23 @@ mod tests {
         assert_eq!(g.display_panel.y, 214.0);
         assert_eq!(g.display_panel.x, 496.0);
         assert_eq!(g.display_panel.w, 480.0);
-        // 第一个面板首行上留白与末行下留白。
-        assert_eq!(g.display_rows[0].label.y - g.display_panel.y, 12.0);
-        assert_eq!(g.display_panel.bottom() - g.display_rows[3].bottom, 12.0);
+        // 去掉说明后为单行项：标签行高 20 + 16px 分隔带 = 36px 节奏，线居中。
+        assert_eq!(g.display_panel.bottom() - g.display_rows[3].label.bottom(), 12.0);
         assert_eq!(g.display_rows[0].label.x - g.display_panel.x, 16.0);
         assert_eq!(
             g.display_panel.right() - g.display_switches[0].right(),
             16.0
         );
-        // 两行项节奏 60，规则在 16px 带内居中。
         for i in 0..3 {
             let s = g.display_rows[i];
-            assert_eq!(s.hint.y - s.label.y, 24.0);
-            assert_eq!(g.display_rows[i + 1].label.y - s.label.y, TWO_LINE_PITCH);
-            assert_eq!(g.display_rules[i].prev_bottom, s.bottom);
-            assert_eq!(g.display_rules[i].rule.y - s.bottom, 8.0);
-            assert_eq!(
-                g.display_rows[i + 1].label.y - (g.display_rules[i].rule.y + 1.0),
-                7.0
-            );
+            assert_eq!(s.label.h, theme::LH_LABEL);
+            assert_eq!(g.display_rows[i + 1].label.y - s.label.y, rows::ONE_LINE_PITCH);
+            let sep = s.separator.expect("前三行必须有分割线");
+            assert_eq!(sep.prev_bottom, s.label.bottom());
+            assert_eq!(sep.rule.y - s.label.bottom(), 8.0);
+            assert_eq!(g.display_rows[i + 1].label.y - (sep.rule.y + 1.0), 7.0);
         }
+        assert!(g.display_rows[3].separator.is_none());
         assert_eq!(
             g.display_switches[0].y + g.display_switches[0].h * 0.5,
             g.display_rows[0].center_y
@@ -395,7 +392,8 @@ mod tests {
             assert_eq!(seg.y + seg.h * 0.5, g.display_rows[2].center_y);
             assert_eq!(seg.h, 32.0);
         }
-        assert_eq!(g.size_value.y, g.display_rows[3].label.y + 1.0);
+        assert_eq!(g.size_value.y + g.size_value.h * 0.5, g.display_rows[3].center_y);
+        assert_eq!(g.size_value.h, TextRole::Label.line_h());
         assert_eq!(g.size_value.right(), g.display_panel.right() - 16.0);
         // 面板间 16；位置面板 = SectionTitle + GAP_S + 三条单行项（含线节奏 36）。
         assert_eq!(g.position_panel.y - g.display_panel.bottom(), 16.0);
@@ -415,7 +413,9 @@ mod tests {
             assert_eq!(r.label.y + r.label.h * 0.5, r.center_y);
             assert!(r.track.right() + THUMB_MAX_R <= g.position_panel.right() - 16.0 + 0.001);
         }
-        assert_eq!(g.position_panel.bottom(), g.stage.bottom());
+        assert!(g.position_panel.bottom() <= g.stage.bottom());
+        assert_eq!(g.display_panel.bottom(), 366.0);
+        assert_eq!(g.position_panel.bottom(), 530.0);
         assert_eq!(g.caption.y - g.stage.bottom(), 8.0);
         assert_eq!(g.caption.bottom(), 654.0);
         assert!(g.caption.bottom() <= l.h);
@@ -426,7 +426,6 @@ mod tests {
             g.position_title.y + 12.0
         );
         assert_eq!(g.locate_button.right(), g.position_panel.right() - 16.0);
-        assert!(g.free_hint.right() + 16.0 <= g.locate_button.x);
         assert_eq!(
             g.position_panel.bottom(),
             g.position_rows[2].label.bottom() + 12.0
@@ -440,8 +439,8 @@ mod tests {
             let g = geometry(&l);
             assert_eq!(g.stage.right() + 16.0, g.right_hint.x);
             assert_eq!(g.caption.y, 634.0);
-            assert_eq!(g.display_panel.bottom(), 462.0);
-            assert_eq!(g.position_panel.bottom(), 626.0);
+            assert_eq!(g.display_panel.bottom(), 366.0);
+            assert_eq!(g.position_panel.bottom(), 530.0);
             assert!(g.refresh_segments[2].right() <= g.display_panel.right() - 16.0 + 0.01);
         }
     }
@@ -636,7 +635,6 @@ mod tests {
                 assert_eq!(row.hit.right(), g.position_panel.right() - theme::GAP_L);
                 assert!(row.hit.y <= row.track.y && row.track.bottom() <= row.hit.bottom());
             }
-            assert!(g.locate_button.x >= g.free_hint.right() + theme::GAP_L - 0.001);
             assert!(g.locate_button.right() <= g.position_panel.right() - theme::GAP_L + 0.001);
         }
     }

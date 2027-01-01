@@ -76,10 +76,8 @@ fn push_app_event(ev: AppBackendEvent) {
 fn spawn_installed_scan(generation: u64) {
     APP_ACTIVE_GEN.store(generation, Ordering::SeqCst);
     std::thread::spawn(move || {
-        let result = match crate::installed_apps::programs_roots() {
-            roots if roots.is_empty() => Err("未找到开始菜单 Programs 目录".to_string()),
-            roots => crate::installed_apps::scan_installed_apps(&roots),
-        };
+        let roots = crate::installed_apps::programs_roots();
+        let result = crate::installed_apps::scan_installed_apps(&roots);
         if APP_ACTIVE_GEN.load(Ordering::SeqCst) == generation {
             push_app_event(AppBackendEvent::Scanned { generation, result });
         }

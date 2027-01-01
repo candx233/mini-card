@@ -6,6 +6,11 @@
 
 ## 已修复
 
+- [x] ~~**BUG-003　主界面 Dock 页的「添加应用」按钮上沿紧贴标题栏最小化/最大化/关闭三键的下沿，两个区域看起来连在一起。**~~
+  - **现象（2027-01-01，用户反馈）**：Dock 页右上角「添加应用」按钮的顶边与窗口右上角三个标题栏按钮（最小化 / 最大化 / 关闭）的底边齐平、没有间隙；三个标题栏按钮悬停时底色正好铺到 y=30，与「添加应用」按钮的顶边直接相接。需要把「添加应用」按钮往下调一点。
+  - **根因**：`native/minicard-mainui/src/dock.rs` 的 `geometry()` 原先以 `header.title.y + theme::LH_PAGE_TITLE * 0.5` 作为按钮中心线；页面标题顶边 `header.title.y` 是 30（正好是 `Layout::TITLEBAR_H`），标题行高 32，居中后 32 高按钮顶边落回 30，于是按钮从页头带最顶端开始画，与标题栏三键底边零间距。
+  - **修复（2027-01-01）**：`dock.rs::geometry()` 给「添加应用」按钮中心线增加 `theme::GAP_S = 8`，按钮矩形由 `Rect(868, 30, 108, 32)` 下移为 `Rect(868, 38, 108, 32)`（992 宽）；横向位置、宽度、右缘贴 `l.right()` 与按钮内图标/文字居中均不变，标题栏三键和其他页头元素未动。
+  - **验证（2027-01-01）**：`header_is_fixed_and_uses_the_shared_template` 更新断言按钮顶边 `= Layout::TITLEBAR_H + GAP_S = 38` 且 `> TITLEBAR_H`；`cargo test --workspace --locked` 全绿（117 个 mainui 单测通过），按钮命中矩形独立由 `controls.add_button` 派生未受影响。未另做实机截图复验。
 - [x] ~~**BUG-002（测试稳定性，用户界面无直接表现）`cargo xtask test` 默认并行跑全量时，`minicard-core --lib` 测试进程在 `ntdll.dll` 访问冲突退出（0xc0000005）。**~~
   - **复现与现场（2026-12-26）**：默认并行全量连续两次在 `minicard-core --lib` 以 `0xc0000005` 退出；串行全绿，单独默认并行也可能通过。崩溃日志最后完成的用例只是输出顺序，不能指向正在执行的测试。复核 `%LOCALAPPDATA%\CrashDumps` 中 `minicard_core-48af23fe52e63aa8.exe.4704.dmp`、`.9696.dmp`：异常线程都停在 `recycle::tests::只读查询返回自洽的整机汇总` → `recycle::query()` → `SHQueryRecycleBinW`；读访问地址 `0x7ff87fd9e1d4`、`0x7ff87fd7d2b4` 都落在 dump 的已卸载模块 `urlmon.dll` 范围内，RIP 位于 `ntdll.dll` 的访问冲突处理路径。并发线程正在 `dock_backend::tests::resolve_lnk_refreshes_when_shortcut_is_replaced_and_reports_custom_icon` 中创建/解析 ShellLink，并执行 `CoUninitialize`（一份 dump 的栈明确在 `CoUninitialize`，另一份 RIP 在 `Windows.FileExplorer.Common.dll`）。
   - **根因**：`SHQueryRecycleBinW` 查询线程没有初始化本线程的 COM 单线程套间，而并行的 ShellLink、Shell 图标入口各自反复 `CoInitializeEx` / `CoUninitialize`，短生命周期 STA 结束时把进程级 Shell/COM 组件卸载；未持有套间引用的查询线程仍在已卸载的 `urlmon`/`iertutil` 代码中执行，最终在原生层访问冲突。串行时没有别的线程在查询中途反初始化并卸载组件，所以只掩盖竞态。`recycle::open()` 与 `icon_cache::private_icon_bgra()` 也缺少同类套间守卫。

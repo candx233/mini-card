@@ -11,7 +11,7 @@
 use std::marker::PhantomData;
 
 /// 当前线程本次成功进入 STA 的凭据；`Drop` 只对本次成功初始化的引用计数做 `CoUninitialize`。
-pub(crate) struct ComSta {
+pub struct ComSta {
     uninit: bool,
     /// 套间归属是线程本地的：守卫不得跨线程发送/释放。
     _thread_owned: PhantomData<*const ()>,
@@ -19,7 +19,7 @@ pub(crate) struct ComSta {
 
 impl ComSta {
     /// 进入 STA。`None` 仅表示 `CoInitializeEx` 以非 `RPC_E_CHANGED_MODE` 的方式失败。
-    pub(crate) fn enter() -> Option<Self> {
+    pub fn enter() -> Option<Self> {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_ok() {

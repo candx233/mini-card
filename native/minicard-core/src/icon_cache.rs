@@ -399,6 +399,150 @@ pub fn extract_file_icon(path: &str, out: &Path) -> Result<(), String> {
     save_png_atomic(out, size, size, &buf)
 }
 
+/// 从 `shell:AppsFolder\<AUMID>` 形式的路径里取出 AUMID（大小写不敏感，兼容正/反斜杠）。
+pub fn aumid_from_shell_path(path: &str) -> Option<&str> {
+    let p = path.trim();
+    let head = p.get(..16)?;
+    if !head.eq_ignore_ascii_case("shell:AppsFolder") {
+        return None;
+    }
+    let tail = &p[16..];
+    let rest = tail.strip_prefix('\\').or_else(|| tail.strip_prefix('/'))?;
+    let rest = rest.trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// 确保 AUMID 对应应用图标可用；返回缓存的 PNG 路径（`aumid2-` 键空间）。
+///
+/// 走 `shell:AppsFolder\<AUMID>` + `IShellItemImageFactory`，覆盖 MSIX/Store 打包应用与
+/// Win32 Start AppID；普通文件/`.lnk` 仍走 [`ensure_file_icon`]。
+pub fn ensure_aumid_icon(aumid: &str) -> Result<PathBuf, String> {
+    let aumid = aumid.trim();
+    if aumid.is_empty() {
+        return Err("AUMID 为空".into());
+    }
+    let out = aumid_cache_path(aumid);
+    if let Some(px) = png_side(&out) {
+        if px >= 96 && out.metadata().map(|m| m.len() > 1024).unwrap_or(false) {
+            return Ok(out);
+        }
+    }
+    extract_aumid_icon(aumid, &out)?;
+    Ok(out)
+}
+
+/// AUMID → shell 图标：`shell:AppsFolder\<AUMID>` 对打包应用和 Win32 Start AppID 都有效。
+fn extract_aumid_icon(aumid: &str, out: &Path) -> Result<(), String> {
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    };
+
+    let _com = ComSta::enter().ok_or("COM 初始化失败")?;
+    if let Some(d) = out.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    unsafe {
+        let shell_path = format!("shell:AppsFolder\\{aumid}");
+        let w = wide(&shell_path);
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(windows::core::PCWSTR(w.as_ptr()), None)
+                .map_err(|e| format!("SHCreateItemFromParsingName: {e}"))?;
+        let flags = windows::Win32::UI::Shell::SIIGBF(
+            SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0,
+        );
+        let hbmp: HBITMAP = factory
+            .GetImage(
+                SIZE {
+                    cx: ICON_TARGET as i32,
+                    cy: ICON_TARGET as i32,
+                },
+                flags,
+            )
+            .map_err(|e| format!("GetImage: {e}"))?;
+        let (w, h, buf) = hbmp_to_bgra(hbmp);
+        let _ = DeleteObject(hbmp.into());
+        if w == 0 || h == 0 || buf.is_empty() {
+            return Err("AUMID 图标位图取不到像素".into());
+        }
+        if looks_generic(&buf) {
+            return Err("通用文件图标".into());
+        }
+        save_png_atomic(out, w, h, &buf)
+    }
+}
+
+/// shell 对没注册图标的 AppID 会返回一张白纸/空文档；这种图不如首字母块，直接拒绝。
+fn looks_generic(bgra: &[u8]) -> bool {
+    let mut n = 0u64;
+    let mut sat = 0u64;
+    let mut lum = 0u64;
+    for px in bgra.chunks_exact(4) {
+        if px[3] < 128 {
+            continue;
+        }
+        let (b, g, r) = (px[0] as u32, px[1] as u32, px[2] as u32);
+        let mx = b.max(g).max(r);
+        let mn = b.min(g).min(r);
+        sat += (mx - mn) as u64;
+        lum += ((r * 299 + g * 587 + b * 114) / 1000) as u64;
+        n += 1;
+    }
+    n > 0 && sat / n < 18 && lum / n > 170
+}
+
+/// HBITMAP → (宽, 高, 预乘 BGRA)。`IShellItemImageFactory` 给的是 32bpp 位图。
+unsafe fn hbmp_to_bgra(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> (u32, u32, Vec<u8>) {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPV5HEADER,
+        BI_BITFIELDS, DIB_RGB_COLORS,
+    };
+
+    let mut bm = BITMAP::default();
+    if GetObjectW(
+        hbmp.into(),
+        std::mem::size_of::<BITMAP>() as i32,
+        Some(&mut bm as *mut _ as *mut std::ffi::c_void),
+    ) == 0
+    {
+        return (0, 0, Vec::new());
+    }
+    let w = bm.bmWidth.max(0) as u32;
+    let h = bm.bmHeight.max(0) as u32;
+    if w == 0 || h == 0 {
+        return (0, 0, Vec::new());
+    }
+    let mut bmi = BITMAPV5HEADER::default();
+    bmi.bV5Size = std::mem::size_of::<BITMAPV5HEADER>() as u32;
+    bmi.bV5Width = w as i32;
+    bmi.bV5Height = -(h as i32);
+    bmi.bV5Planes = 1;
+    bmi.bV5BitCount = 32;
+    bmi.bV5Compression = BI_BITFIELDS;
+    bmi.bV5RedMask = 0x00FF_0000;
+    bmi.bV5GreenMask = 0x0000_FF00;
+    bmi.bV5BlueMask = 0x0000_00FF;
+    bmi.bV5AlphaMask = 0xFF00_0000;
+
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let hdc = CreateCompatibleDC(None);
+    let got = GetDIBits(
+        hdc,
+        hbmp,
+        0,
+        h,
+        Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+        &mut bmi as *mut _ as *mut BITMAPINFO,
+        DIB_RGB_COLORS,
+    );
+    let _ = DeleteDC(hdc);
+    if got == 0 {
+        return (0, 0, Vec::new());
+    }
+    (w, h, buf)
+}
+
 /// 确保路径键（普通文件/`.lnk`）的图标缓存已可用，返回缓存 PNG 路径。
 ///
 /// 统一的缓存规则：[`cached_path_icon_usable`]（新鲜 + ≥96px + >4096 字节）命中即复用，
@@ -441,6 +585,25 @@ mod tests {
         );
         assert_eq!(normalize_path("C:\\Windows\\"), "c:\\windows");
         assert_eq!(normalize_path("C:\\Windows\\\\\\"), "c:\\windows");
+    }
+
+    #[test]
+    fn aumid_from_shell_path_parses_appsfolder_entries() {
+        assert_eq!(
+            aumid_from_shell_path(r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App"),
+            Some("OpenAI.Codex_2p2nqsd0c76g0!App")
+        );
+        assert_eq!(
+            aumid_from_shell_path("SHELL:APPSFOLDER/QQ"),
+            Some("QQ")
+        );
+        assert_eq!(
+            aumid_from_shell_path("  shell:appsFolder\\Microsoft.Paint_8wekyb3d8bbwe!App  "),
+            Some("Microsoft.Paint_8wekyb3d8bbwe!App")
+        );
+        for p in ["", "C:\\Apps\\Demo.exe", "shell:AppsFolder", "shell:AppsFolder\\"] {
+            assert_eq!(aumid_from_shell_path(p), None, "{p:?}");
+        }
     }
 
     #[test]

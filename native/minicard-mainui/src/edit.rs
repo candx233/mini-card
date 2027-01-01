@@ -269,9 +269,9 @@ mod tests {
         let l = Layout::new(992.0, 670.0);
         let st = state(Page::Desk);
         for (t, y) in [
-            (EditTarget::DeskX, 517.0),
-            (EditTarget::DeskY, 553.0),
-            (EditTarget::DeskGap, 589.0),
+            (EditTarget::DeskX, 421.0),
+            (EditTarget::DeskY, 457.0),
+            (EditTarget::DeskGap, 493.0),
         ] {
             let s = spec_at(&l, &st, t, 3.0, 999.0).unwrap();
             assert_eq!(s.shown_rect, Rect::new(552.0, y + 3.0, 82.0, 30.0));

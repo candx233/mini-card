@@ -1,16 +1,14 @@
-//! 自绘进程的图标入口：普通文件/`.lnk` 委托 `minicard_core::icon_cache` 的唯一共享提取器
-//! （`PrivateExtractIconsW`，缓存到 `%APPDATA%\mini-card\icons\<fnv1a>.png`），与外壳
-//! `src-tauri/src/dock.rs::ensure_icon` 共用同一缓存键、提取器、新鲜度/最小尺寸规则与原子写；
-//! 自绘进程自己也能生成（拖入新条目时不必等外壳）。
+//! 自绘进程的图标入口：普通文件/`.lnk` 与 `shell:AppsFolder\<AUMID>` 都委托
+//! `minicard_core::icon_cache` 的共享提取器，与外壳 `src-tauri/src/dock.rs::ensure_icon`
+//! 共用同一缓存键、新鲜度/最小尺寸规则与原子写；自绘进程自己也能生成（拖入新条目时不必等外壳）。
 //!
-//! AUMID 通知图标走独立键空间（`aumid2-` 前缀）与 shell:AppsFolder 提取器，保留在本模块；
-//! 其 HICON/HBITMAP 转换与原子 PNG 落盘同样复用 `minicard_core::icon_cache`。
+//! AUMID 通知图标与打包应用到 Dock 的图标共用 `aumid2-` 键空间与 shell:AppsFolder 提取器。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use minicard_core::dock_backend::is_url;
 use minicard_core::icon_cache::{
-    aumid_cache_path, ensure_file_icon, png_side, save_png_atomic as save_png,
+    aumid_from_shell_path, ensure_aumid_icon, ensure_file_icon,
 };
 #[cfg(test)]
 use minicard_core::icon_cache::{cache_path, normalize_path as normalize};
@@ -22,14 +20,8 @@ pub fn ensure_aumid(aumid: &str) -> Option<PathBuf> {
     if aumid.is_empty() {
         return None;
     }
-    let out = aumid_cache_path(aumid);
-    if let Some(px) = png_side(&out) {
-        if px >= 96 && out.metadata().map(|m| m.len() > 1024).unwrap_or(false) {
-            return Some(out);
-        }
-    }
-    match extract_aumid(aumid, &out) {
-        Ok(()) => Some(out),
+    match ensure_aumid_icon(aumid) {
+        Ok(out) => Some(out),
         Err(e) => {
             if e != "通用文件图标" {
                 minicard_shell::mlog!("AUMID 图标提取失败（{aumid}）：{e}");
@@ -39,16 +31,15 @@ pub fn ensure_aumid(aumid: &str) -> Option<PathBuf> {
     }
 }
 
-/// 目标边长（逻辑 48px 图标 × 2 倍屏也够；运行时还会再降到 96 画）。
-/// 与共享提取器同一常量。
-pub use minicard_core::icon_cache::ICON_TARGET as TARGET;
-
-/// 确保有条目（普通文件/`.lnk`）图标；返回可直接加载的 PNG 路径。
-/// 缓存复用/重提规则完全由 `minicard_core::icon_cache::ensure_file_icon` 决定：
-/// 缓存须新鲜且 ≥96px、>4096 字节，否则用共享 `PrivateExtractIconsW` 提取器原子重写。
+/// 确保有条目图标；返回可直接加载的 PNG 路径。
+/// `shell:AppsFolder\<AUMID>` 走 AUMID 提取器，其余普通文件/`.lnk` 走共享
+/// `minicard_core::icon_cache::ensure_file_icon`（缓存新鲜且 ≥96px、>4096 字节复用）。
 pub fn ensure(path: &str) -> Option<PathBuf> {
     if path.trim().is_empty() || is_url(path) {
         return None;
+    }
+    if let Some(aumid) = aumid_from_shell_path(path) {
+        return ensure_aumid(aumid);
     }
     match ensure_file_icon(path) {
         Ok(out) => Some(out),
@@ -57,125 +48,6 @@ pub fn ensure(path: &str) -> Option<PathBuf> {
             None
         }
     }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// AUMID → shell 图标：`shell:AppsFolder\<AUMID>` 对打包应用和 Win32 Start AppID 都有效。
-fn extract_aumid(aumid: &str, out: &Path) -> Result<(), String> {
-    use windows::Win32::Foundation::SIZE;
-    use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
-    use windows::Win32::UI::Shell::{
-        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    };
-
-    if let Some(d) = out.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-        );
-        let shell_path = format!("shell:AppsFolder\\{aumid}");
-        let w = wide(&shell_path);
-        let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(windows::core::PCWSTR(w.as_ptr()), None)
-                .map_err(|e| format!("SHCreateItemFromParsingName: {e}"))?;
-        let flags = windows::Win32::UI::Shell::SIIGBF(
-            SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0,
-        );
-        let hbmp: HBITMAP = factory
-            .GetImage(
-                SIZE {
-                    cx: TARGET as i32,
-                    cy: TARGET as i32,
-                },
-                flags,
-            )
-            .map_err(|e| format!("GetImage: {e}"))?;
-        let (w, h, buf) = hbmp_to_bgra(hbmp);
-        let _ = DeleteObject(hbmp.into());
-        if w == 0 || h == 0 || buf.is_empty() {
-            return Err("AUMID 图标位图取不到像素".into());
-        }
-        if looks_generic(&buf) {
-            return Err("通用文件图标".into());
-        }
-        save_png(out, w, h, &buf)
-    }
-}
-
-/// shell 对没注册图标的 AppID 会返回一张白纸/空文档；这种图不如首字母块，直接拒绝。
-fn looks_generic(bgra: &[u8]) -> bool {
-    let mut n = 0u64;
-    let mut sat = 0u64;
-    let mut lum = 0u64;
-    for px in bgra.chunks_exact(4) {
-        if px[3] < 128 {
-            continue;
-        }
-        let (b, g, r) = (px[0] as u32, px[1] as u32, px[2] as u32);
-        let mx = b.max(g).max(r);
-        let mn = b.min(g).min(r);
-        sat += (mx - mn) as u64;
-        lum += ((r * 299 + g * 587 + b * 114) / 1000) as u64;
-        n += 1;
-    }
-    n > 0 && sat / n < 18 && lum / n > 170
-}
-
-/// HBITMAP → (宽, 高, 预乘 BGRA)。`IShellItemImageFactory` 给的是 32bpp 位图。
-unsafe fn hbmp_to_bgra(hbmp: windows::Win32::Graphics::Gdi::HBITMAP) -> (u32, u32, Vec<u8>) {
-    use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPV5HEADER,
-        BI_BITFIELDS, DIB_RGB_COLORS,
-    };
-
-    let mut bm = BITMAP::default();
-    if GetObjectW(
-        hbmp.into(),
-        std::mem::size_of::<BITMAP>() as i32,
-        Some(&mut bm as *mut _ as *mut std::ffi::c_void),
-    ) == 0
-    {
-        return (0, 0, Vec::new());
-    }
-    let w = bm.bmWidth.max(0) as u32;
-    let h = bm.bmHeight.max(0) as u32;
-    if w == 0 || h == 0 {
-        return (0, 0, Vec::new());
-    }
-    let mut bmi = BITMAPV5HEADER::default();
-    bmi.bV5Size = std::mem::size_of::<BITMAPV5HEADER>() as u32;
-    bmi.bV5Width = w as i32;
-    bmi.bV5Height = -(h as i32);
-    bmi.bV5Planes = 1;
-    bmi.bV5BitCount = 32;
-    bmi.bV5Compression = BI_BITFIELDS;
-    bmi.bV5RedMask = 0x00FF_0000;
-    bmi.bV5GreenMask = 0x0000_FF00;
-    bmi.bV5BlueMask = 0x0000_00FF;
-    bmi.bV5AlphaMask = 0xFF00_0000;
-
-    let mut buf = vec![0u8; (w * h * 4) as usize];
-    let hdc = CreateCompatibleDC(None);
-    let got = GetDIBits(
-        hdc,
-        hbmp,
-        0,
-        h,
-        Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
-        &mut bmi as *mut _ as *mut BITMAPINFO,
-        DIB_RGB_COLORS,
-    );
-    let _ = DeleteDC(hdc);
-    if got == 0 {
-        return (0, 0, Vec::new());
-    }
-    (w, h, buf)
 }
 
 #[cfg(test)]
@@ -202,7 +74,8 @@ mod tests {
 #[cfg(test)]
 mod probe_tests {
     use super::*;
-    use minicard_core::icon_cache::extract_file_icon;
+    use minicard_core::icon_cache::{extract_file_icon, png_side};
+    use std::path::Path;
 
     /// 系统自带的 exe 一定带 256 帧；取到的 PNG 不能是小图（否则 Dock 里会被放大糊掉）
     #[test]
@@ -242,6 +115,7 @@ mod probe_tests {
             "Microsoft.Paint_8wekyb3d8bbwe!App",
             "QQ",
             "Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!App",
+            "OpenAI.Codex_2p2nqsd0c76g0!App",
         ] {
             if let Some(p) = ensure_aumid(aumid) {
                 let px = png_side(&p).expect("不是 PNG");

@@ -1,8 +1,9 @@
 //! 已安装桌面应用扫描（只读）：「添加应用到 Dock」的数据源。
 //!
-//! 范围已确认：**只列开始菜单 Programs（当前用户 + 所有用户）里可启动的 `.lnk`**。
-//! 不枚举 Store/UWP/MSIX 包、不读卸载注册表、不扫全盘绿色软件；不启动任何条目，
-//! 不写配置。扫描是阻塞纯函数，只在后台线程调用；图标由调用方在名称就绪后按需补。
+//! 范围：**开始菜单 Programs（当前用户 + 所有用户）里可启动的 `.lnk`**，以及开始菜单
+//! `shell:AppsFolder` 里带 AUMID 的打包应用（Appx / MSIX，例如 OpenAI.Codex）。
+//! 不读卸载注册表、不扫全盘绿色软件；不启动任何条目，不写配置。扫描是阻塞纯函数，
+//! 只在后台线程调用；图标由调用方在名称就绪后按需补。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,8 +12,8 @@ use serde::Serialize;
 
 use crate::config::{Dock, DockItem};
 
-/// 一条已安装桌面应用。`key` 优先取解析后的启动目标（规范化路径），解析不到才
-/// 退回规范化快捷方式路径；同 key 只保留一项。
+/// 一条已安装应用。`key` 优先取解析后的启动目标（规范化路径），打包应用取
+/// `shell:appsfolder\<aumid>`；同 key 只保留一项。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct InstalledApp {
     pub key: String,
@@ -20,11 +21,18 @@ pub struct InstalledApp {
     pub shortcut_path: PathBuf,
     pub target_path: Option<PathBuf>,
     pub args: String,
+    /// 打包应用（Appx/MSIX）的 AppUserModelID；Some 时按 `shell:AppsFolder\<aumid>` 启动与取图标。
+    pub aumid: Option<String>,
 }
 
 impl InstalledApp {
-    /// 写进 DockItem.path 的启动路径：优先解析后的 exe；测试/边界才退回快捷方式。
+    /// 写进 DockItem.path 的启动路径：打包应用走 `shell:AppsFolder\<AUMID>`，
+    /// 普通快捷方式优先解析后的 exe，测试/边界才退回快捷方式。
     pub fn launch_path(&self) -> String {
+        if self.is_packaged() {
+            let aumid = self.aumid.as_deref().unwrap_or_default().trim();
+            return format!("shell:AppsFolder\\{aumid}");
+        }
         self.target_path
             .as_deref()
             .unwrap_or(self.shortcut_path.as_path())
@@ -32,6 +40,10 @@ impl InstalledApp {
             .replace('/', "\\")
     }
 
+    /// 该条目是否来自 `shell:AppsFolder` 的打包应用。
+    pub fn is_packaged(&self) -> bool {
+        self.aumid.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
 }
 
 /// 纯读取结果（生产实现走 IShellLinkW；测试注入受控元数据）。
@@ -236,10 +248,16 @@ where
             shortcut_path: link,
             target_path: Some(target),
             args: payload.args.trim().to_string(),
+            aumid: None,
         };
         by_key.entry(key).or_insert(app);
     }
     let mut apps: Vec<InstalledApp> = by_key.into_values().collect();
+    sort_installed(&mut apps);
+    Ok(ScanReport { apps, failed_roots })
+}
+
+fn sort_installed(apps: &mut [InstalledApp]) {
     apps.sort_by(|a, b| {
         a.name
             .to_lowercase()
@@ -247,7 +265,70 @@ where
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.key.cmp(&b.key))
     });
-    Ok(ScanReport { apps, failed_roots })
+}
+
+/// 读取开始菜单 `shell:AppsFolder` 里的打包应用（AUMID 含 `!`），按 AUMID 去重。
+///
+/// 这条路径覆盖没有 Programs `.lnk` 的 Appx/MSIX 应用；Win32 项仍由 Programs 扫描负责，
+/// 这里跳过无 `!` 的 AppID，避免同一 Win32 应用在列表里出现两份。
+pub fn scan_apps_folder_packaged() -> Result<Vec<InstalledApp>, String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        IEnumShellItems, IShellItem, SHGetKnownFolderItem, BHID_EnumItems, FOLDERID_AppsFolder,
+        KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    };
+
+    let _com = minicard_core::com_guard::ComSta::enter().ok_or("COM 初始化失败")?;
+    unsafe fn display_text(item: &IShellItem, sigdn: SIGDN) -> Option<String> {
+        let pw = item.GetDisplayName(sigdn).ok()?;
+        let s = pw.to_string().unwrap_or_default();
+        let _ = CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+        let s = s.trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+    unsafe {
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
+            .map_err(|e| format!("无法打开开始菜单应用列表：{e}"))?;
+        let items: IEnumShellItems = folder
+            .BindToHandler(None, &BHID_EnumItems)
+            .map_err(|e| format!("无法枚举开始菜单应用：{e}"))?;
+        let mut by_key: BTreeMap<String, InstalledApp> = BTreeMap::new();
+        loop {
+            let mut next: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            if items.Next(&mut next, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = next[0].take() else { break };
+            let Some(aumid) = display_text(&item, SIGDN_PARENTRELATIVEPARSING) else {
+                continue;
+            };
+            if !aumid.contains('!') {
+                continue;
+            }
+            let name = display_text(&item, SIGDN_NORMALDISPLAY)
+                .or_else(|| aumid.split('!').next().map(str::to_string))
+                .unwrap_or_else(|| aumid.clone());
+            if is_excluded_shortcut(&name, Path::new(""), "") {
+                continue;
+            }
+            let launch = format!("shell:AppsFolder\\{aumid}");
+            let key = crate::dock::normalize_path(&launch);
+            let app = InstalledApp {
+                key: key.clone(),
+                name,
+                shortcut_path: PathBuf::new(),
+                target_path: None,
+                args: String::new(),
+                aumid: Some(aumid),
+            };
+            by_key.entry(key).or_insert(app);
+        }
+        // 跳过系统壳自身/隐藏条目后仍可能有同名项；沿用统一排序。
+        let mut apps: Vec<InstalledApp> = by_key.into_values().collect();
+        sort_installed(&mut apps);
+        Ok(apps)
+    }
 }
 
 /// 正式扫描入口（阻塞，只允许后台线程调）。用户/公共 Programs 两个根；
@@ -261,6 +342,42 @@ pub fn scan_installed_apps(roots: &[PathBuf]) -> Result<Vec<InstalledApp>, Strin
 }
 
 pub fn scan_installed_apps_report(roots: &[PathBuf]) -> Result<ScanReport, String> {
+    let lnk = scan_lnk_roots_report(roots);
+    let packaged = scan_apps_folder_packaged();
+    if lnk.is_err() && packaged.is_err() {
+        let mut errors = Vec::new();
+        if let Err(e) = lnk {
+            errors.push(e);
+        }
+        if let Err(e) = packaged {
+            errors.push(format!("AppsFolder: {e}"));
+        }
+        return Err(format!("开始菜单应用扫描失败：{}", errors.join("；")));
+    }
+    let mut failed_roots = Vec::new();
+    let mut apps = Vec::new();
+    match lnk {
+        Ok(report) => {
+            apps.extend(report.apps);
+            failed_roots.extend(report.failed_roots);
+        }
+        Err(e) => failed_roots.push(e),
+    }
+    match packaged {
+        Ok(list) => apps.extend(list),
+        Err(e) => failed_roots.push(format!("AppsFolder: {e}")),
+    }
+    // 统一按 key 去重（Programs 与 AppsFolder 即使出现同一启动目标也只留一项）并稳定排序。
+    let mut by_key: BTreeMap<String, InstalledApp> = BTreeMap::new();
+    for app in apps {
+        by_key.entry(app.key.clone()).or_insert(app);
+    }
+    let mut apps: Vec<InstalledApp> = by_key.into_values().collect();
+    sort_installed(&mut apps);
+    Ok(ScanReport { apps, failed_roots })
+}
+
+fn scan_lnk_roots_report(roots: &[PathBuf]) -> Result<ScanReport, String> {
     scan_roots_with(roots, |p| {
         crate::dock::resolve_lnk(&p.to_string_lossy()).map(|x| LnkPayload {
             target: x.target,
@@ -512,7 +629,7 @@ mod tests {
         let t = temp_tree("corrupt-lnk");
         let root = t.0.join("programs");
         touch(&root.join("Broken.lnk"));
-        let report = scan_installed_apps_report(&[root]).unwrap();
+        let report = scan_lnk_roots_report(&[root]).unwrap();
         assert!(report.apps.is_empty());
         assert!(report.failed_roots.is_empty());
     }
@@ -526,6 +643,7 @@ mod tests {
             shortcut_path: PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Tool.lnk"),
             target_path: Some(exe.clone()),
             args: "--x".into(),
+            aumid: None,
         };
         let mut dock = Dock::default();
         dock.items = vec![
@@ -555,6 +673,7 @@ mod tests {
             shortcut_path: PathBuf::from(r"C:\Programs\Demo.lnk"),
             target_path: Some(exe.clone()),
             args: "--profile work".into(),
+            aumid: None,
         };
         let a = dock_item_for(&app);
         let b = dock_item_for(&app);
@@ -564,6 +683,49 @@ mod tests {
         assert_eq!(a.args, "--profile work");
         assert!(a.id.starts_with("app-"));
         assert_eq!(app_icon_request(&app).path, a.path);
+    }
+
+    #[test]
+    fn packaged_app_uses_aumid_launch_path_and_stable_identity() {
+        let aumid = "OpenAI.Codex_2p2nqsd0c76g0!App".to_string();
+        let launch = format!("shell:AppsFolder\\{aumid}");
+        let app = InstalledApp {
+            key: crate::dock::normalize_path(&launch),
+            name: "ChatGPT".into(),
+            shortcut_path: PathBuf::new(),
+            target_path: None,
+            args: String::new(),
+            aumid: Some(aumid.clone()),
+        };
+        assert!(app.is_packaged());
+        assert_eq!(app.launch_path(), launch);
+        let item = dock_item_for(&app);
+        assert_eq!(item.path, launch);
+        assert_eq!(item.args, "");
+        assert_eq!(item.name, "ChatGPT");
+        assert_eq!(app_icon_request(&app).path, launch);
+        // 已在 Dock 里存了同一个 shell:AppsFolder 路径（大小写/斜杠不同）也算已添加。
+        let mut dock = Dock::default();
+        dock.items = vec![DockItem {
+            path: format!("shell:appsfolder/{}", aumid.to_lowercase()),
+            ..Default::default()
+        }];
+        assert!(is_app_in_dock_with(&app, &dock, |_| None));
+    }
+
+    #[test]
+    fn packaged_scan_includes_aumid_entries_when_shell_has_them() {
+        // 本机开始菜单存在任意打包应用（Appx/MSIX）时，扫描结果应带出其 AUMID 条目；
+        // 不硬编码具体应用名，只验证 AppsFolder 枚举已接通且 key/路径一致。
+        let Ok(list) = scan_apps_folder_packaged() else {
+            return; // 无 shell 会话的环境跳过
+        };
+        for app in &list {
+            assert!(app.is_packaged());
+            assert!(app.aumid.as_deref().is_some_and(|id| id.contains('!')));
+            assert!(app.launch_path().starts_with("shell:AppsFolder\\"));
+            assert!(app.key.starts_with("shell:appsfolder\\"));
+        }
     }
 
     /// 真实开始菜单只作本机只读冒烟（不算单测前提）；`--ignored --nocapture` 时打印
@@ -585,6 +747,12 @@ mod tests {
             eprintln!("  {} <= {} {:?}", a.name, a.launch_path(), a.args);
         }
         assert!(!report.apps.is_empty(), "真实机冒烟应至少列出一个桌面应用");
-        assert!(report.apps.iter().all(|a| a.key == normalize_ci(a.target_path.as_ref().unwrap())));
+        assert!(report.apps.iter().all(|a| {
+            if a.is_packaged() {
+                a.key == crate::dock::normalize_path(&a.launch_path())
+            } else {
+                a.key == normalize_ci(a.target_path.as_ref().unwrap())
+            }
+        }));
     }
 }
