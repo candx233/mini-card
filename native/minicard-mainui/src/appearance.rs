@@ -20,6 +20,8 @@ use crate::widgets::{
 pub const ID_RESET_GLASS: u32 = 400;
 pub const ID_THICKNESS: u32 = 401;
 pub const ID_BLUR: u32 = 402;
+pub const ID_LIQUID_CLASSIC: u32 = 403;
+pub const ID_LIQUID_AUTO: u32 = 404;
 pub const ID_THEME_LIGHT: u32 = 410;
 pub const ID_THEME_DARK: u32 = 411;
 pub const ID_TEXT_LIGHT: u32 = 412;
@@ -73,6 +75,9 @@ pub struct AppearanceGeometry {
     pub glass_title: Rect,
     pub glass_title_rule: Separator,
     pub glass_reset: Rect,
+    /// 玻璃面板首行：液态玻璃开关（经典 / 液态两段），下接一条分隔线。
+    pub liquid_row: SingleRow,
+    pub liquid_segments: [Rect; 2],
     /// 两条滑杆行的文字堆栈：label / hint / center_y / bottom。
     pub glass_rows: [TextStack; 2],
     /// 滑杆轨道：位于堆栈中心线 T+22，宽 300。
@@ -125,9 +130,29 @@ pub fn geometry(l: &Layout) -> AppearanceGeometry {
     let track_x = inner_right - SLIDER_TRACK_W - theme::GAP_L - SLIDER_VALUE_W;
     // 右栏最左伸到轨道心之外 hover 半径 8.5；文本可用宽度为它再留 GAP_L 纯净距。
     let text_w = (track_x - THUMB_MAX_R - theme::GAP_L - inner_x).max(120.0);
+    // 首行单行项：液态玻璃 [经典 | 液态]，右侧分段控件与行盒中心对齐。
+    let liquid_label = rows::line(TextRole::Label, inner_x, glass_title_rule.next_top, inner_w);
+    let liquid_center = liquid_label.y + theme::LH_LABEL * 0.5;
+    let liquid_separator = rows::separator(inner_x, liquid_label.bottom(), inner_w);
+    let liquid_row = SingleRow {
+        label: liquid_label,
+        center_y: liquid_center,
+        separator: Some(liquid_separator),
+    };
+    let seg_total = SEG_W * 2.0;
+    let seg_x = inner_right - seg_total;
+    let liquid_segments = std::array::from_fn(|i| {
+        rows::centered(
+            liquid_center,
+            SEG_W,
+            STANDARD_BUTTON_H,
+            seg_x + i as f32 * SEG_W,
+        )
+    });
+    let sliders_top = liquid_separator.next_top;
     let glass_rows = [
-        rows::stack(inner_x, glass_title_rule.next_top, text_w),
-        rows::stack(inner_x, glass_title_rule.next_top + rows::TWO_LINE_PITCH, text_w),
+        rows::stack(inner_x, sliders_top, text_w),
+        rows::stack(inner_x, sliders_top + rows::TWO_LINE_PITCH, text_w),
     ];
     let glass_tracks = std::array::from_fn(|i| {
         Rect::new(
@@ -220,6 +245,8 @@ pub fn geometry(l: &Layout) -> AppearanceGeometry {
         glass_title,
         glass_title_rule,
         glass_reset,
+        liquid_row,
+        liquid_segments,
         glass_rows,
         glass_tracks,
         glass_values,
@@ -283,7 +310,7 @@ pub fn paint_content(
     let geo = geometry(l);
     let accent = (st.accent[0], st.accent[1], st.accent[2]);
     let title = "外观";
-    let subtitle = "玻璃厚度、卡片深浅与强调色";
+    let subtitle = "液态玻璃、玻璃厚度、卡片深浅与强调色";
     let header_title = l.header();
     text(g, te, title, TextRole::PageTitle, header_title.title.x, header_title.title.y, header_title.title.w, theme::FG)?;
     text(g, te, subtitle, TextRole::Hint, header_title.subtitle.x, header_title.subtitle.y, header_title.subtitle.w, theme::MUTED2)?;
@@ -298,6 +325,22 @@ pub fn paint_content(
     reset_action(g, te, st, ID_RESET_GLASS, geo.glass_reset, accent)?;
     hits.push(Hit { id: ID_RESET_GLASS, rect: geo.glass_reset, clip: None, z: 90 });
     fill(g, geo.glass_title_rule.rule.x, geo.glass_title_rule.rule.y, geo.glass_title_rule.rule.w, geo.glass_title_rule.rule.h, 0.0, theme::LINE_SOFT)?;
+
+    // 液态玻璃开关（经典 / 液态）：放在玻璃面板首行，沿用单行项 + 右侧分段控件。
+    let lr = geo.liquid_row.label;
+    text(g, te, "液态玻璃", TextRole::Label, lr.x, lr.y, lr.w, theme::FG)?;
+    if let Some(sep) = geo.liquid_row.separator {
+        fill(g, sep.rule.x, sep.rule.y, sep.rule.w, sep.rule.h, 0.0, theme::LINE_SOFT)?;
+    }
+    let seg = geo.liquid_segments[0];
+    segmented(
+        g, te, st, accent, theme::MUTED, ID_LIQUID_CLASSIC, seg.x, seg.y, seg.h,
+        &[
+            SegItem { id: ID_LIQUID_CLASSIC, label: "经典", on: !st.liquid_glass, w: SEG_W },
+            SegItem { id: ID_LIQUID_AUTO, label: "液态", on: st.liquid_glass, w: SEG_W },
+        ],
+        hits,
+    )?;
 
     let glass_copy = [
         ("白纱厚度", GLASS_THICKNESS_HINT, st.glass_thickness.to_string(), (st.glass_thickness as f32 / 100.0).clamp(0.0, 1.0), ID_THICKNESS),
@@ -404,13 +447,26 @@ mod tests {
             assert_eq!(g.glass_panel.x, l.x);
             assert_eq!(g.glass_panel.w, l.cw);
 
-            // 面板 1：上下 12、左右 16；标题→线→首行；两行项节奏 60。
+            // 面板 1：上下 12、左右 16；标题→线→单行开关→线→两条两行滑杆项（节奏 60）。
             assert_eq!(g.glass_title.y - g.glass_panel.y, 12.0);
             assert_eq!(g.glass_title.x - g.glass_panel.x, 16.0);
             assert_eq!(g.glass_title_rule.prev_bottom, g.glass_title.bottom());
             assert_eq!(g.glass_title_rule.gap_above, 8.0);
             assert_eq!(g.glass_title_rule.gap_below, 7.0);
-            assert_eq!(g.glass_rows[0].label.y - g.glass_title_rule.next_top, 0.0);
+            assert_eq!(g.liquid_row.label.y, g.glass_title_rule.next_top);
+            assert_eq!(g.liquid_row.label.h, 20.0);
+            let liquid_sep = g.liquid_row.separator.expect("开关行下方必须有居中分隔线");
+            assert_eq!(liquid_sep.prev_bottom, g.liquid_row.label.bottom());
+            assert_eq!(liquid_sep.rule.y, g.liquid_row.label.bottom() + 8.0);
+            assert_eq!(liquid_sep.next_top, g.liquid_row.label.bottom() + 16.0);
+            for seg in g.liquid_segments {
+                assert_eq!(seg.h, 32.0);
+                assert_eq!(seg.y + seg.h * 0.5, g.liquid_row.center_y);
+            }
+            assert_eq!(g.liquid_segments[0].x, g.liquid_segments[1].x - SEG_W);
+            assert_eq!(g.liquid_segments[1].right(), g.glass_panel.right() - 16.0);
+            assert_eq!(g.glass_rows[0].label.y, liquid_sep.next_top);
+            assert_eq!(g.glass_rows[0].label.y - g.glass_title_rule.next_top, 36.0);
             assert_two_line_row(g.glass_rows[0], "白纱厚度");
             assert_two_line_row(g.glass_rows[1], "毛玻璃模糊强度");
             assert_eq!(g.glass_rows[1].label.y - g.glass_rows[0].label.y, 60.0);
@@ -468,10 +524,14 @@ mod tests {
         }
         // 992 的固定值对账。
         let g = geometry(&Layout::new(992.0, 672.0));
-        assert_eq!(g.glass_panel, Rect::new(80.0, 98.0, 896.0, 168.0));
-        assert_eq!(g.tone_panel, Rect::new(80.0, 282.0, 896.0, 120.0));
-        assert_eq!(g.accent_panel, Rect::new(80.0, 418.0, 896.0, 116.0));
+        assert_eq!(g.glass_panel, Rect::new(80.0, 98.0, 896.0, 204.0));
+        assert_eq!(g.tone_panel, Rect::new(80.0, 318.0, 896.0, 120.0));
+        assert_eq!(g.accent_panel, Rect::new(80.0, 454.0, 896.0, 116.0));
         assert_eq!(g.swatches[8].right(), 448.0);
+        assert!(
+            g.accent_panel.bottom() <= Layout::new(992.0, 672.0).h,
+            "外观页全部面板仍须放进最小主窗，不依赖滚动"
+        );
     }
 
     #[test]

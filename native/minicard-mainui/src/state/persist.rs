@@ -11,6 +11,7 @@
 
 use minicard_core::config::{Config, Theme, ZOrder};
 use minicard_core::glass::GlassProfile;
+use minicard_core::liquid_glass::{LiquidGlassMode, SurfaceRole, RECIPE_VERSION};
 
 use super::MainState;
 
@@ -77,6 +78,20 @@ const PERSIST_FIELDS: &[PersistField] = &[
                 s.glass_thickness.min(u8::MAX as u32) as u8,
                 s.glass_blur.min(u8::MAX as u32) as u8,
             ));
+        },
+    ),
+    PersistField::new(
+        |s, b| s.liquid_glass != b.liquid_glass,
+        |s, cfg| {
+            if s.liquid_glass {
+                cfg.liquid_glass.mode = LiquidGlassMode::Auto;
+                cfg.liquid_glass.recipe_version = RECIPE_VERSION;
+                if cfg.liquid_glass.enabled_roles.is_empty() {
+                    cfg.liquid_glass.enabled_roles = SurfaceRole::ALL.to_vec();
+                }
+            } else {
+                cfg.liquid_glass.mode = LiquidGlassMode::Classic;
+            }
         },
     ),
     PersistField::new(
@@ -262,6 +277,8 @@ impl MainState {
         let glass = cfg.settings.effective_glass_profile();
         s.glass_thickness = glass.thickness as u32;
         s.glass_blur = glass.blur as u32;
+        s.liquid_glass = cfg.liquid_glass.effective_mode() == LiquidGlassMode::Auto
+            && !cfg.liquid_glass.enabled_roles.is_empty();
         s.theme_dark = cfg.settings.theme != Theme::Light;
         s.text_light = cfg.settings.text_light;
         s.autostart = cfg.settings.autostart;
@@ -628,6 +645,47 @@ mod tests {
     }
 
     #[test]
+    fn liquid_glass_toggle_writes_mode_and_keeps_roles_and_intensity() {
+        use minicard_core::liquid_glass::{LiquidGlassMode, SurfaceRole, RECIPE_VERSION};
+
+        // auto + 有角色 = UI 开启；关闭只写 classic，不动角色/强度/配方版本。
+        let mut cfg = Config::default();
+        cfg.liquid_glass.mode = LiquidGlassMode::Auto;
+        cfg.liquid_glass.intensity = 1.2;
+        cfg.liquid_glass.enabled_roles = vec![SurfaceRole::Card, SurfaceRole::Dock];
+        let base = MainState::from_config(&cfg);
+        assert!(base.liquid_glass, "mode=auto 且 enabled_roles 非空应显示开启");
+        let mut off = base.clone();
+        off.liquid_glass = false;
+        let mut out = cfg.clone();
+        off.apply_diff_to_config(&base, &mut out);
+        assert_eq!(out.liquid_glass.mode, LiquidGlassMode::Classic);
+        assert_eq!(out.liquid_glass.enabled_roles, cfg.liquid_glass.enabled_roles);
+        assert_eq!(out.liquid_glass.intensity, 1.2);
+        assert_eq!(out.liquid_glass.recipe_version, RECIPE_VERSION);
+        assert!(!MainState::from_config(&out).liquid_glass);
+
+        // 默认 classic（角色为空）开启：补全所有角色并采用当前配方版本。
+        let mut empty = Config::default();
+        empty.liquid_glass.recipe_version = 99;
+        empty.liquid_glass.enabled_roles.clear();
+        let base_off = MainState::from_config(&empty);
+        assert!(!base_off.liquid_glass);
+        let mut on = base_off.clone();
+        on.liquid_glass = true;
+        let mut out_on = empty.clone();
+        on.apply_diff_to_config(&base_off, &mut out_on);
+        assert_eq!(out_on.liquid_glass.mode, LiquidGlassMode::Auto);
+        assert_eq!(out_on.liquid_glass.recipe_version, RECIPE_VERSION);
+        assert_eq!(
+            out_on.liquid_glass.enabled_roles,
+            SurfaceRole::ALL.to_vec(),
+            "空角色列表开启时补全所有角色"
+        );
+        assert!(MainState::from_config(&out_on).liquid_glass);
+    }
+
+    #[test]
     fn diff_writes_card_position_when_ui_changed() {
         let mut cfg = Config::default();
         if cfg.cards.is_empty() {
@@ -664,6 +722,15 @@ mod persist_equivalence_tests {
                 self.glass_thickness.min(100) as u8,
                 self.glass_blur.min(100) as u8,
             ));
+            if self.liquid_glass {
+                cfg.liquid_glass.mode = LiquidGlassMode::Auto;
+                cfg.liquid_glass.recipe_version = RECIPE_VERSION;
+                if cfg.liquid_glass.enabled_roles.is_empty() {
+                    cfg.liquid_glass.enabled_roles = SurfaceRole::ALL.to_vec();
+                }
+            } else {
+                cfg.liquid_glass.mode = LiquidGlassMode::Classic;
+            }
             cfg.settings.theme = if self.theme_dark {
                 Theme::Dark
             } else {
@@ -726,6 +793,17 @@ mod persist_equivalence_tests {
                     self.glass_thickness.min(100) as u8,
                     self.glass_blur.min(100) as u8,
                 ));
+            }
+            if self.liquid_glass != base.liquid_glass {
+                if self.liquid_glass {
+                    cfg.liquid_glass.mode = LiquidGlassMode::Auto;
+                    cfg.liquid_glass.recipe_version = RECIPE_VERSION;
+                    if cfg.liquid_glass.enabled_roles.is_empty() {
+                        cfg.liquid_glass.enabled_roles = SurfaceRole::ALL.to_vec();
+                    }
+                } else {
+                    cfg.liquid_glass.mode = LiquidGlassMode::Classic;
+                }
             }
             if self.theme_dark != base.theme_dark {
                 cfg.settings.theme = if self.theme_dark {
@@ -837,6 +915,7 @@ mod persist_equivalence_tests {
             self.accent != base.accent
                 || self.glass_thickness != base.glass_thickness
                 || self.glass_blur != base.glass_blur
+                || self.liquid_glass != base.liquid_glass
                 || self.theme_dark != base.theme_dark
                 || self.text_light != base.text_light
                 || self.autostart != base.autostart
@@ -947,6 +1026,7 @@ mod persist_equivalence_tests {
         glass_profile: Option<GlassProfile>,
         glass_alpha: u8,
         glass_blur: u8,
+        liquid_glass: minicard_core::liquid_glass::LiquidGlassConfig,
         theme: Theme,
         text_light: bool,
         autostart: bool,
@@ -978,6 +1058,7 @@ mod persist_equivalence_tests {
             glass_profile: cfg.settings.glass_profile,
             glass_alpha: cfg.settings.glass_alpha,
             glass_blur: cfg.settings.glass_blur,
+            liquid_glass: cfg.liquid_glass.clone(),
             theme: cfg.settings.theme,
             text_light: cfg.settings.text_light,
             autostart: cfg.settings.autostart,
@@ -1058,12 +1139,13 @@ mod persist_equivalence_tests {
 
     type Mutation = (&'static str, fn(&mut MainState));
 
-    /// 与 `PERSIST_FIELDS` 逐项同序的 28 个字段变更（每个只改一个 UI 字段）。
-    const FIELD_MUTATIONS: [Mutation; 28] = [
-        // settings（15）
+    /// 与 `PERSIST_FIELDS` 逐项同序的 29 个字段变更（每个只改一个 UI 字段）。
+    const FIELD_MUTATIONS: [Mutation; 29] = [
+        // settings（16）
         ("accent", |s| s.accent = [1, 2, 3]),
         ("glass_thickness", |s| s.glass_thickness = 30),
         ("glass_blur", |s| s.glass_blur = 12),
+        ("liquid_glass", |s| s.liquid_glass = true),
         ("theme_dark", |s| s.theme_dark = true),
         ("text_light", |s| s.text_light = false),
         ("autostart", |s| s.autostart = true),
@@ -1103,9 +1185,9 @@ mod persist_equivalence_tests {
         assert_eq!(
             PERSIST_FIELDS.len(),
             FIELD_MUTATIONS.len(),
-            "字段表与逐字段用例数量必须同为 28；增删映射字段时同步本用例"
+            "字段表与逐字段用例数量必须同为 29；增删映射字段时同步本用例"
         );
-        assert_eq!(PERSIST_FIELDS.len(), 28);
+        assert_eq!(PERSIST_FIELDS.len(), 29);
 
         for (idx, (name, mutate)) in FIELD_MUTATIONS.iter().enumerate() {
             let mut state = base.clone();

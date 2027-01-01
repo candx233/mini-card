@@ -438,6 +438,8 @@ impl NativeMain {
             dock::ID_SYS_AUDIO => self.state.dock_sys_audio = !self.state.dock_sys_audio,
             dock::ID_SYS_NETWORK => self.state.dock_sys_network = !self.state.dock_sys_network,
             dock::ID_SYS_BATTERY => self.state.dock_sys_battery = !self.state.dock_sys_battery,
+            appearance::ID_LIQUID_CLASSIC => self.state.liquid_glass = false,
+            appearance::ID_LIQUID_AUTO => self.state.liquid_glass = true,
             appearance::ID_THEME_LIGHT => self.state.theme_dark = false,
             appearance::ID_THEME_DARK => self.state.theme_dark = true,
             appearance::ID_TEXT_LIGHT => self.state.text_light = true,
@@ -522,8 +524,10 @@ fn glass_profile_for_ui(thickness: u32, blur: u32) -> minicard_core::glass::Glas
     )
 }
 
-/// 「恢复默认」只归位玻璃两档（30/30）；写盘与重绘由普通改动路径接手。
+/// 「恢复默认」归位玻璃面板：液态玻璃关闭（经典）且白纱/模糊两档回 30/30；
+/// 写盘与重绘由普通改动路径接手。
 fn reset_glass_defaults(state: &mut minicard_mainui::MainState) {
+    state.liquid_glass = false;
     state.glass_thickness = minicard_core::glass::GLASS_DEFAULT_THICKNESS as u32;
     state.glass_blur = minicard_core::glass::GLASS_DEFAULT_BLUR as u32;
 }
@@ -547,10 +551,12 @@ mod glass_input_tests {
         cfg.settings.glass_alpha = 123;
         cfg.settings.glass_blur = 77;
         cfg.settings.glass_profile = Some(minicard_core::glass::GlassProfile::new(80, 20));
+        cfg.liquid_glass.mode = minicard_core::liquid_glass::LiquidGlassMode::Auto;
         let base = minicard_mainui::MainState::from_config(&cfg);
         let mut state = base.clone();
         reset_glass_defaults(&mut state);
         assert_eq!((state.glass_thickness, state.glass_blur), (30, 30));
+        assert!(!state.liquid_glass, "恢复默认同时关回经典 WUC");
         assert!(state.persisted_diff(&base));
         state.apply_diff_to_config(&base, &mut cfg);
         assert_eq!(
@@ -558,6 +564,10 @@ mod glass_input_tests {
             minicard_core::glass::GlassProfile::default()
         );
         assert_eq!((cfg.settings.glass_alpha, cfg.settings.glass_blur), (123, 77));
+        assert_eq!(
+            cfg.liquid_glass.mode,
+            minicard_core::liquid_glass::LiquidGlassMode::Classic
+        );
     }
 
     #[test]

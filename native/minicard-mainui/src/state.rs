@@ -52,6 +52,8 @@ pub struct MainState {
     pub glass_thickness: u32,
     /// 毛玻璃模糊档位 0–100（新刻度；实际 σ 由 `minicard_core::glass::blur_sigma_dip` 换算）。
     pub glass_blur: u32,
+    /// 液态玻璃开关：true=`[liquid_glass] mode=auto` 且至少启用一个角色；false=经典 WUC。
+    pub liquid_glass: bool,
     /// 玻璃深浅：true=深玻璃（黑纱）/ false=浅玻璃（白纱）。对应 settings.theme
     /// 的 Dark / Light（System 按深算）。
     pub theme_dark: bool,
@@ -129,6 +131,7 @@ impl Default for MainState {
             dock_mag: 50,
             glass_thickness: minicard_core::glass::GLASS_DEFAULT_THICKNESS as u32,
             glass_blur: minicard_core::glass::GLASS_DEFAULT_BLUR as u32,
+            liquid_glass: false,
             theme_dark: false,
             text_light: true,
             autostart: true,
@@ -200,6 +203,7 @@ mod tests {
             "新装/测试默认与恢复默认统一为新刻度 30/30"
         );
         assert_eq!(s.page, Page::Desk);
+        assert!(!s.liquid_glass, "新装默认液态玻璃关闭（经典 WUC）");
         assert_eq!((s.theme_dark, s.text_light), (false, true));
         assert_eq!((s.accent, s.cards_on_desk), ([241, 151, 194], 9));
     }

@@ -18,7 +18,7 @@
 
 ## 可选：液态玻璃（开发/灰度，默认关闭）
 
-本仓库包含自研的液态玻璃管线（D3D11/WGC/HLSL，无 WebView/npm 运行时）。**默认 `mode = "classic"` 时完全不启用**，外观与经典磨砂一致；如需试用，在配置目录的 `settings.toml` 顶层加：
+本仓库包含自研的液态玻璃管线（D3D11/WGC/HLSL，无 WebView/npm 运行时）。**默认 `mode = "classic"` 时完全不启用**，外观与经典磨砂一致；可直接在主界面「外观」页的「液态玻璃」行选择「经典 / 液态」即时切换，也可在配置目录的 `settings.toml` 顶层加：
 
 ```toml
 [liquid_glass]
