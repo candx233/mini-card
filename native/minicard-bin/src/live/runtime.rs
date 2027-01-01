@@ -1238,11 +1238,23 @@ pub fn run(
                 );
             }
 
-            // Gate 3 液态玻璃：启停 / 注册 weather 表面 / 跟随主题 hover / 新帧触发重画 / 回退。
-            liquid_host.sync(&cfg, &mut wins, now);
+            // Gate 3–6 液态玻璃：启停 / 注册卡片、Dock、面板表面 / 跟随主题与动态高度 / 菜单桥接 /
+            // 新帧触发重画 / 回退。返回值 = 音频/网络/电量面板是否要立刻补画一拍（把 earliest 设 now）。
+            let liquid_panel_repaint = liquid_host.sync(
+                &cfg,
+                &mut wins,
+                dock_win.as_mut(),
+                audio_panel.as_mut(),
+                aux_panel.as_mut(),
+                now,
+            );
             // 静置时也要 50ms 醒一次查 config 的 mtime —— 以前 250ms 才查一次，
             // 滑块动完最多要等 1/4 秒绘制进程才知道，观感上就是「隔很久才动一下」。
-            let mut earliest = now + Duration::from_millis(50);
+            let mut earliest = if liquid_panel_repaint {
+                now
+            } else {
+                now + Duration::from_millis(50)
+            };
             // Dock 通知面板的开合动画：推进进度，收起跑完才真正 SW_HIDE。
             // 记住推进前是否正在动画：完成帧 panel_anim 已清空，但背板仍须在该拍回正 σ。
             let mut panel_was_animating = false;

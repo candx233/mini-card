@@ -909,6 +909,67 @@ fn sync_cards(cfg: &Config) {
 /// 不存在「窗口没打开」的状态，所以不需要按需重建。
 /// 外壳日志（%TEMP%\minicard-mainwin.log）：只记关键事件与错误。
 /// 主窗建窗 / 托盘菜单 / Dock 等出支持问题时先看这里（原生主窗另有 minicard-native-main.log）。
+/// 仅隔离 debug 壳的验收钩子（正式 release 不编译）：
+/// - `MC_TRAY_MENU_DEMO="<delay_ms>[,<hold_ms>]"`：延时向壳窗投递一次与托盘右键回调
+///   完全相同的 `WM_APP_TRAY`（NOTIFYICON_VERSION_4 的 `WM_CONTEXTMENU`+uID），
+///   走真实的 `on_tray_callback → tray_icon_rect → tray_menu_native::toggle → run_blocking`
+///   整条壳进程托盘菜单路径（不移动真实鼠标）；菜单窗出现 hold_ms 后自动 Esc 收起。
+/// - `MC_SHELL_EXIT_AFTER_MS=<ms>`：到点调 `shell::request_exit()` 走正常落盘退出。
+/// 两者都要求 `MC_ALLOW_MULTI=1` 起隔离壳（debug），不干扰用户正在运行的 release 实例。
+#[cfg(debug_assertions)]
+fn shell_dev_hooks() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_KEYDOWN};
+    if let Ok(spec) = std::env::var("MC_TRAY_MENU_DEMO") {
+        let mut parts = spec.split(',');
+        let delay = parts
+            .next()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(1200);
+        let hold = parts
+            .next()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(800);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            let h = shell::shell_hwnd();
+            if h.is_null() {
+                mlog("托盘菜单台架：壳窗不存在，放弃");
+                return;
+            }
+            // NOTIFYICON_VERSION_4：LOWORD = WM_CONTEXTMENU(0x7B)，HIWORD = TRAY_ID(1)。
+            let lp = ((1u32 << 16) | 0x007Bu32) as isize;
+            unsafe {
+                PostMessageW(h, shell::WM_APP_TRAY, 0, lp);
+            }
+            mlog(&format!("托盘菜单台架：派发托盘右键回调 delay={delay}ms hold={hold}ms"));
+            let class = "MiniCardNativeMenu\0".encode_utf16().collect::<Vec<_>>();
+            for _ in 0..600 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let menu = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+                if !menu.is_null() {
+                    mlog(&format!("托盘菜单台架：菜单窗已出现 {menu:?}，hold {hold}ms"));
+                    std::thread::sleep(std::time::Duration::from_millis(hold));
+                    unsafe {
+                        PostMessageW(menu, WM_KEYDOWN, 0x1B, 0);
+                    }
+                    mlog("托盘菜单台架：已派发 Esc 收起");
+                    return;
+                }
+            }
+            mlog("托盘菜单台架：6s 内没有等到菜单窗");
+        });
+    }
+    if let Ok(ms) = std::env::var("MC_SHELL_EXIT_AFTER_MS") {
+        if let Ok(ms) = ms.trim().parse::<u64>() {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                mlog(&format!("壳台架：到点请求正常退出（{ms}ms）"));
+                shell::request_exit();
+            });
+        }
+    }
+}
+
 pub(crate) fn mlog(s: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -925,6 +986,9 @@ pub(crate) fn mlog(s: &str) {
 }
 
 fn main() {
+    // 壳进程也把 `minicard_shell::mlog!`（托盘菜单/液态桥接等共用日志）落到 native 日志文件：
+    // 不初始化时 SINK 为空，release 下这些日志会静默消失。
+    minicard_shell::log::init(&std::env::temp_dir().join("minicard-native.log"));
     // 从终端 / IDE 启动时，壳进程会带 `ELECTRON_RUN_AS_NODE=1`（VS Code、DSH 把 Electron
     // 当 node 用的开关），子进程（minicard-bin）会继承 → 被点开的 Electron 应用会安静秒退。
     // 原生 Dock 那条路在 minicard-bin 的 main 里也清了一遍。
@@ -990,6 +1054,8 @@ fn main() {
     if mailbox_ok {
         shell::install_tray();
     }
+    #[cfg(debug_assertions)]
+    shell_dev_hooks();
 
     // ⑧ 按 config 拉起已启用的卡片 / Dock（minicard-bin --live 一个进程画全部；懒检保留，不新增监护线程）。
     sync_cards(&cfg);

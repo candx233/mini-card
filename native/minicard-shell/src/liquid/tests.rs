@@ -10,8 +10,8 @@
 
 use super::*;
 use minicard_core::liquid_glass::{
-    self as lg, MaterialMode, OpticsRecipe, QualityTier, ShaderUniforms, SurfaceFrame,
-    SurfacePolicy, SurfaceRole,
+    self as lg, CardDensity, MaterialMode, OpticsRecipe, QualityTier, ShaderUniforms,
+    SurfaceFrame, SurfacePolicy, SurfaceRole,
 };
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -23,11 +23,12 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    ID3D11Query, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP,
+    D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -540,6 +541,10 @@ struct Case {
     mode: MaterialMode,
     policy: SurfacePolicy,
     tier: QualityTier,
+    /// `role == Card` 时的 Gate 4 密度分档；`None` 走角色基准配方。
+    density: Option<CardDensity>,
+    /// Gate 5：固定纹理内的活动表面矩形（纹理物理 px）；`None` = 整纹理。
+    active_rect_px: Option<[f32; 4]>,
     w_dip: f32,
     h_dip: f32,
     radius_dip: f32,
@@ -567,6 +572,8 @@ impl Case {
             mode,
             policy,
             tier: QualityTier::Balanced,
+            density: None,
+            active_rect_px: None,
             w_dip,
             h_dip,
             radius_dip,
@@ -610,7 +617,12 @@ impl CaseStats {
 }
 
 fn run_case(gpu: &Gpu, case: &Case) -> CaseStats {
-    let recipe: OpticsRecipe = lg::recipe(case.role, case.mode, case.policy, case.tier);
+    let recipe: OpticsRecipe = match (case.role, case.density) {
+        (SurfaceRole::Card, Some(density)) => {
+            lg::recipe_for_card_density(density, case.mode, case.policy, case.tier)
+        }
+        _ => lg::recipe(case.role, case.mode, case.policy, case.tier),
+    };
     let w_px = (case.w_dip * case.scale).round().max(8.0) as u32;
     let h_px = (case.h_dip * case.scale).round().max(8.0) as u32;
     let radius_px = case.radius_dip * case.scale;
@@ -621,6 +633,7 @@ fn run_case(gpu: &Gpu, case: &Case) -> CaseStats {
         [BG_W as f32, BG_H as f32],
         case.scale,
     );
+    frame.active_rect_px = case.active_rect_px;
     if let Some((pos, hover, press)) = case.pointer {
         frame.pointer_px = [pos[0] * w_px as f32, pos[1] * h_px as f32];
         frame.pointer_on = 1.0;
@@ -956,6 +969,107 @@ fn golden_dpr_sweep_scales_geometry_and_blur() {
 }
 
 #[test]
+fn golden_card_density_variants_match_cpu_reference() {
+    let Some(gpu) = try_gpu() else {
+        eprintln!("跳过：D3D11 硬件设备不可用");
+        return;
+    };
+    // Gate 4：九卡密度分档（Dense/Regular/Compact × Clear/Deep）在真实 GPU 上仍与
+    // CPU 参考逐像素对齐；尺寸取各档卡片的实际 DIP 几何。
+    let cases = vec![
+        Case {
+            density: Some(CardDensity::Dense),
+            ..Case::new("card_dense_clear_text", SurfaceRole::Card, MaterialMode::Clear, SurfacePolicy::TextFirst, 160.0, 120.0, 18.0, 1.0, Bg::Text)
+        },
+        Case {
+            density: Some(CardDensity::Dense),
+            ..Case::new("card_dense_deep_photo", SurfaceRole::Card, MaterialMode::Deep, SurfacePolicy::TextFirst, 160.0, 120.0, 18.0, 1.0, Bg::Photo)
+        },
+        Case {
+            density: Some(CardDensity::Dense),
+            ..Case::new("card_dense_clear_green", SurfaceRole::Card, MaterialMode::Clear, SurfacePolicy::TextFirst, 160.0, 120.0, 18.0, 1.0, Bg::Green)
+        },
+        Case {
+            density: Some(CardDensity::Regular),
+            ..Case::new("card_regular_deep_smalltext", SurfaceRole::Card, MaterialMode::Deep, SurfacePolicy::TextFirst, 160.0, 80.0, 16.0, 1.0, Bg::Text)
+        },
+        Case {
+            density: Some(CardDensity::Compact),
+            ..Case::new("card_compact_clear_green", SurfaceRole::Card, MaterialMode::Clear, SurfacePolicy::TextFirst, 80.0, 80.0, 16.0, 1.0, Bg::Green)
+        },
+        Case {
+            density: Some(CardDensity::Compact),
+            ..Case::new("card_compact_deep_photo", SurfaceRole::Card, MaterialMode::Deep, SurfacePolicy::TextFirst, 80.0, 80.0, 16.0, 1.0, Bg::Photo)
+        },
+    ];
+    run_suite(&gpu, &cases, "card_density");
+}
+
+#[test]
+fn golden_dock_active_rect_variants_match_cpu_reference() {
+    let Some(gpu) = try_gpu() else {
+        eprintln!("跳过：D3D11 硬件设备不可用");
+        return;
+    };
+    // Gate 5：Dock 固定最大宽度纹理 + 活动条矩形（静止 1000 / 半展开 / 全展开，Clear/Deep）。
+    // 纹理比活动条宽，活动矩形外必须透明；SDF/球冠/液唇/水线全部按活动矩形几何走。
+    let cases = vec![
+        Case {
+            active_rect_px: Some([30.0, 0.0, 210.0, 64.0]),
+            ..Case::new("dock_active_rest_clear", SurfaceRole::Dock, MaterialMode::Clear, SurfacePolicy::IconFirst, 240.0, 64.0, 20.0, 1.0, Bg::Stripes)
+        },
+        Case {
+            active_rect_px: Some([15.0, 0.0, 225.0, 64.0]),
+            pointer: Some(([0.55, 0.5], 0.8, 0.0)),
+            ..Case::new("dock_active_mid_clear_pointer", SurfaceRole::Dock, MaterialMode::Clear, SurfacePolicy::IconFirst, 240.0, 64.0, 20.0, 1.0, Bg::Green)
+        },
+        Case {
+            active_rect_px: Some([0.0, 0.0, 240.0, 64.0]),
+            pointer: Some(([0.42, 0.5], 1.0, 1.0)),
+            ..Case::new("dock_active_wide_deep_drag", SurfaceRole::Dock, MaterialMode::Deep, SurfacePolicy::IconFirst, 240.0, 64.0, 20.0, 1.0, Bg::Photo)
+        },
+        Case {
+            active_rect_px: Some([25.0, 0.0, 275.0, 80.0]),
+            ..Case::new("dock_active_rest_clear_dpr125", SurfaceRole::Dock, MaterialMode::Clear, SurfacePolicy::IconFirst, 240.0, 64.0, 20.0, 1.25, Bg::Blue)
+        },
+    ];
+    run_suite(&gpu, &cases, "dock_active_rect");
+}
+
+#[test]
+fn golden_panel_and_menu_gate6_variants_match_cpu_reference() {
+    let Some(gpu) = try_gpu() else {
+        eprintln!("跳过：D3D11 硬件设备不可用");
+        return;
+    };
+    // Gate 6：面板（通知整窗 360×460；音频/网络固定最大高度 340×360 + 底部活动矩形；
+    // 电量固定 108 高）与 Dock 菜单（208×108 / 140×76）在真实 GPU 上与 CPU 参考逐像素对齐。
+    let cases = vec![
+        Case::new("panel_notify_clear_text", SurfaceRole::Panel, MaterialMode::Clear, SurfacePolicy::TextFirst, 360.0, 460.0, 22.0, 1.0, Bg::Text),
+        Case {
+            active_rect_px: Some([0.0, 60.0, 340.0, 360.0]),
+            ..Case::new("panel_audio_fixed_clear_text", SurfaceRole::Panel, MaterialMode::Clear, SurfacePolicy::TextFirst, 340.0, 360.0, 18.0, 1.0, Bg::Text)
+        },
+        Case {
+            active_rect_px: Some([0.0, 42.0, 340.0, 360.0]),
+            ..Case::new("panel_network_fixed_deep_photo", SurfaceRole::Panel, MaterialMode::Deep, SurfacePolicy::TextFirst, 340.0, 360.0, 18.0, 1.0, Bg::Photo)
+        },
+        Case {
+            active_rect_px: Some([0.0, 75.0, 425.0, 450.0]),
+            ..Case::new("panel_network_fixed_clear_dpr125", SurfaceRole::Panel, MaterialMode::Clear, SurfacePolicy::TextFirst, 340.0, 360.0, 18.0, 1.25, Bg::Stripes)
+        },
+        Case {
+            active_rect_px: Some([0.0, 32.0, 300.0, 140.0]),
+            ..Case::new("panel_battery_fixed_clear_green", SurfaceRole::Panel, MaterialMode::Clear, SurfacePolicy::TextFirst, 300.0, 140.0, 18.0, 1.0, Bg::Green)
+        },
+        Case::new("menu_dock_clear_text_208x108", SurfaceRole::Menu, MaterialMode::Clear, SurfacePolicy::TextFirst, 208.0, 108.0, 12.0, 1.0, Bg::Gray),
+        Case::new("menu_dock_deep_text_140x76", SurfaceRole::Menu, MaterialMode::Deep, SurfacePolicy::TextFirst, 140.0, 76.0, 12.0, 1.0, Bg::Photo),
+        Case::new("menu_dock_clear_text_dpr150", SurfaceRole::Menu, MaterialMode::Clear, SurfacePolicy::TextFirst, 140.0, 76.0, 12.0, 1.5, Bg::Stripes),
+    ];
+    run_suite(&gpu, &cases, "gate6_panel_menu");
+}
+
+#[test]
 fn bgra_output_variant_is_channel_swapped_rgba() {
     let Some(gpu) = try_gpu() else {
         eprintln!("跳过：D3D11 硬件设备不可用");
@@ -996,6 +1110,236 @@ fn bgra_output_variant_is_channel_swapped_rgba() {
         }
     }
     assert_eq!(mismatches, 0, "BGRA 变体应与 RGBA 变体逐通道互换（不一致 {mismatches} 像素）");
+}
+
+/// 性能探针（手动 `--ignored --nocapture`）：纯 D3D11 离屏测 Dock 尺寸（1325×170）surface_ps
+/// 与 1920×1080 两次高斯霜化的 GPU 稳态耗时（timestamp query，连续提交 80 帧避免 idle 降频）。
+fn make_query(device: &ID3D11Device, kind: windows::Win32::Graphics::Direct3D11::D3D11_QUERY) -> ID3D11Query {
+    let desc = D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 };
+    let mut q: Option<ID3D11Query> = None;
+    unsafe { device.CreateQuery(&desc, Some(&mut q)).expect("CreateQuery") };
+    q.expect("query")
+}
+
+fn query_u64(gpu: &Gpu, q: &ID3D11Query) -> u64 {
+    let mut v = 0u64;
+    unsafe {
+        gpu.ctx
+            .GetData(q, Some(&mut v as *mut _ as *mut c_void), 8, 0)
+            .expect("GetData timestamp");
+    }
+    v
+}
+
+fn query_disjoint(gpu: &Gpu, q: &ID3D11Query) -> (u64, bool) {
+    let mut d: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT = unsafe { std::mem::zeroed() };
+    unsafe {
+        gpu.ctx
+            .GetData(
+                q,
+                Some(&mut d as *mut _ as *mut c_void),
+                std::mem::size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>() as u32,
+                0,
+            )
+            .expect("GetData disjoint");
+    }
+    (d.Frequency, d.Disjoint.as_bool())
+}
+
+fn pct(v: &[f32], q: f32) -> f32 {
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    s[((s.len() - 1) as f32 * q) as usize]
+}
+
+#[test]
+#[ignore = "性能探针：需硬件 D3D11，手动 --ignored --nocapture"]
+fn perf_probe_surface_and_blur_gpu_time() {
+    let Some(gpu) = try_gpu() else {
+        println!("跳过：无硬件 D3D11");
+        return;
+    };
+    let (cw, ch) = (1920u32, 1080u32);
+    // 不透明中灰背景（避免 NaN/全零特殊值干扰 pow 耗时）
+    let sharp_tex = make_tex(
+        &gpu.device,
+        cw,
+        ch,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+    )
+    .unwrap();
+    let sharp_rtv = make_rtv(&gpu.device, &sharp_tex).unwrap();
+    unsafe { gpu.ctx.ClearRenderTargetView(&sharp_rtv, &[0.45, 0.5, 0.42, 1.0]) };
+    let sharp_srv = make_srv(&gpu.device, &sharp_tex).unwrap();
+    let frost_tex = make_tex(
+        &gpu.device,
+        cw,
+        ch,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+    )
+    .unwrap();
+    let frost_rtv = make_rtv(&gpu.device, &frost_tex).unwrap();
+    unsafe { gpu.ctx.ClearRenderTargetView(&frost_rtv, &[0.45, 0.5, 0.42, 1.0]) };
+    let frost_srv = make_srv(&gpu.device, &frost_tex).unwrap();
+
+    // Dock Clear 配方，1325×170（固定最大宽纹理 1:1）
+    let (w, h) = (1325u32, 170u32);
+    let recipe = lg::recipe(
+        SurfaceRole::Dock,
+        MaterialMode::Clear,
+        SurfacePolicy::IconFirst,
+        QualityTier::Balanced,
+    );
+    let frame = SurfaceFrame::new(
+        [w as f32, h as f32],
+        20.0,
+        [100.0, 100.0],
+        [cw as f32, ch as f32],
+        1.0,
+    );
+    let uniforms = ShaderUniforms::from_recipe(&recipe, &frame, SurfacePolicy::IconFirst, 1.0);
+    let mut ub = [0u8; 192];
+    for (gi, g) in [
+        uniforms.g0, uniforms.g1, uniforms.g2, uniforms.g3, uniforms.g4, uniforms.g5,
+        uniforms.g6, uniforms.g7, uniforms.g8, uniforms.g9, uniforms.g10, uniforms.g11,
+    ]
+    .iter()
+    .enumerate()
+    {
+        for i in 0..4 {
+            ub[gi * 16 + i * 4..gi * 16 + i * 4 + 4].copy_from_slice(&g[i].to_le_bytes());
+        }
+    }
+    let surf_cb = make_cb_bytes(&gpu.device, &ub).unwrap();
+    upload_cb(&gpu.ctx, &surf_cb, &ub);
+    let out_tex = make_tex(
+        &gpu.device,
+        w,
+        h,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+    )
+    .unwrap();
+    let out_rtv = make_rtv(&gpu.device, &out_tex).unwrap();
+
+    // 先预热若干帧（让 GPU 升频）
+    for _ in 0..30 {
+        draw_fullscreen(
+            &gpu,
+            &gpu.surface_bgra,
+            &surf_cb,
+            &out_rtv,
+            &[sharp_srv.clone(), frost_srv.clone()],
+            w,
+            h,
+        );
+    }
+    unsafe { gpu.ctx.Flush() };
+
+    let n = 80usize;
+    let make3 = |kind: windows::Win32::Graphics::Direct3D11::D3D11_QUERY| -> Vec<ID3D11Query> {
+        (0..n).map(|_| make_query(&gpu.device, kind)).collect()
+    };
+    let (disj, t0, t1) = (
+        make3(D3D11_QUERY_TIMESTAMP_DISJOINT),
+        make3(D3D11_QUERY_TIMESTAMP),
+        make3(D3D11_QUERY_TIMESTAMP),
+    );
+    for i in 0..n {
+        unsafe {
+            gpu.ctx.Begin(&disj[i]);
+            gpu.ctx.End(&t0[i]);
+        }
+        draw_fullscreen(
+            &gpu,
+            &gpu.surface_bgra,
+            &surf_cb,
+            &out_rtv,
+            &[sharp_srv.clone(), frost_srv.clone()],
+            w,
+            h,
+        );
+        unsafe {
+            gpu.ctx.Flush();
+            gpu.ctx.End(&t1[i]);
+            gpu.ctx.End(&disj[i]);
+        }
+    }
+    unsafe { gpu.ctx.Flush() };
+    let mut samples = Vec::with_capacity(n);
+    for i in 0..n {
+        let (freq, disjoint) = query_disjoint(&gpu, &disj[i]);
+        let a = query_u64(&gpu, &t0[i]);
+        let b = query_u64(&gpu, &t1[i]);
+        if !disjoint && freq > 0 && b >= a {
+            samples.push((b - a) as f32 * 1000.0 / freq as f32);
+        }
+    }
+    println!(
+        "surface_ps Dock 1325x170 steady state: n={} p50={:.3}ms p95={:.3}ms max={:.3}ms",
+        samples.len(),
+        pct(&samples, 0.5),
+        pct(&samples, 0.95),
+        samples.iter().copied().fold(0.0f32, f32::max)
+    );
+
+    // 1920×1080 高斯霜化 2 passes（σ=8 Clear）
+    let sigma = recipe.frost_sigma_dip;
+    let radius = gaussian_radius(sigma);
+    let blur_cb = make_cb_bytes(&gpu.device, &[0u8; 32]).unwrap();
+    let temp_tex = make_tex(
+        &gpu.device,
+        cw,
+        ch,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+    )
+    .unwrap();
+    let temp_rtv = make_rtv(&gpu.device, &temp_tex).unwrap();
+    let temp_srv = make_srv(&gpu.device, &temp_tex).unwrap();
+    let mut blur_params = [0u8; 32];
+    let (bdisj, bt0, bt1) = (
+        make3(D3D11_QUERY_TIMESTAMP_DISJOINT),
+        make3(D3D11_QUERY_TIMESTAMP),
+        make3(D3D11_QUERY_TIMESTAMP),
+    );
+    for i in 0..n {
+        unsafe {
+            gpu.ctx.Begin(&bdisj[i]);
+            gpu.ctx.End(&bt0[i]);
+        }
+        put4(&mut blur_params, 0, [1.0, 0.0, sigma.max(0.5), radius as f32]);
+        put4(&mut blur_params, 16, [cw as f32, ch as f32, 0.0, 0.0]);
+        upload_cb(&gpu.ctx, &blur_cb, &blur_params);
+        draw_fullscreen(&gpu, &gpu.blur_ps, &blur_cb, &temp_rtv, &[sharp_srv.clone()], cw, ch);
+        put4(&mut blur_params, 0, [0.0, 1.0, sigma.max(0.5), radius as f32]);
+        upload_cb(&gpu.ctx, &blur_cb, &blur_params);
+        draw_fullscreen(&gpu, &gpu.blur_ps, &blur_cb, &frost_rtv, &[temp_srv.clone()], cw, ch);
+        unsafe {
+            gpu.ctx.Flush();
+            gpu.ctx.End(&bt1[i]);
+            gpu.ctx.End(&bdisj[i]);
+        }
+    }
+    unsafe { gpu.ctx.Flush() };
+    let mut blur_samples = Vec::with_capacity(n);
+    for i in 0..n {
+        let (freq, disjoint) = query_disjoint(&gpu, &bdisj[i]);
+        let a = query_u64(&gpu, &bt0[i]);
+        let b = query_u64(&gpu, &bt1[i]);
+        if !disjoint && freq > 0 && b >= a {
+            blur_samples.push((b - a) as f32 * 1000.0 / freq as f32);
+        }
+    }
+    println!(
+        "blur 2x 1920x1080 sigma={sigma:.2}: n={} p50={:.3}ms p95={:.3}ms max={:.3}ms",
+        blur_samples.len(),
+        pct(&blur_samples, 0.5),
+        pct(&blur_samples, 0.95),
+        blur_samples.iter().copied().fold(0.0f32, f32::max)
+    );
 }
 
 #[test]

@@ -92,6 +92,9 @@ impl NativeMain {
             .last_scroll
             .is_some_and(|t| t.elapsed().as_secs_f32() < SCROLLBAR_HOT_SECS)
             || self.is_scroll_strip(self.mouse.0, self.mouse.1);
+        // Gate 7：绘制前对齐主界面预览液态表面（Desk 卡堆 / Dock 预览条）。不满足条件/回退时
+        // 预览仍走下方原经典 WUC 透底路径；成功铺上的预览表由 draw_preview_liquid 逐卡置位。
+        self.preview_liquid_sync();
         self.gfx.begin()?;
         // 整窗 18px 圆角：透明窗没有 DWM 圆角可借，四角由整窗几何遮罩裁出来
         // （最大化时 WM_SIZE 会把半径设成 0，见 `set_radius`）。
@@ -119,6 +122,8 @@ impl NativeMain {
         }
         // begin() 成功后无论绘制成败都要 end()：否则 swapchain 停在 BeginDraw 里，之后每帧都黑。
         let end_res = self.gfx.end();
+        self.preview_liquid_after_paint();
+        self.update_preview_timer();
         paint_res?;
         end_res?;
         // 绘制变换与命中变换共用同一显示偏移；滚动/补间后指针即使没动也要按新命中重算

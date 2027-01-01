@@ -121,8 +121,21 @@ pub struct Gfx {
     /// 液态玻璃外部背景（Gate 3）：由 `LiquidGlassRuntime` 产出的共享纹理；None/回退时
     /// 完全走经典 WUC 背板，不改变原绘制路径。
     liquid: std::cell::RefCell<Option<LiquidConsumer>>,
-    /// 本帧 `begin()` 是否铺了液态背景（`card_chrome` 据此跳过经典 veil/描边）。
+    /// Gate 7：主界面预览用的多个液态表面（key = 主界面预览槽位）。与 base `liquid` 分开：
+    /// 主窗自身实色/面板不变，只在预览绘制点按 key 取纹理画到当前 clip/transform 内。
+    preview_liquid: std::cell::RefCell<Vec<(u64, LiquidConsumer)>>,
+    /// 本帧是否铺了液态背景（`card_chrome` / Dock `paint_inner` 据此跳过经典 veil/描边）。
+    /// base 液态在 `begin()` 置位；预览液态在每次 `draw_preview_liquid` 时按该表面实际是否
+    /// 画出更新（单卡回退时该卡仍走经典 veil，不拖累其它卡）。
     liquid_drawn: std::cell::Cell<bool>,
+    /// 液态纹理在窗内 DIP 坐标里的目标矩形 `[left, top, right, bottom]`；`None` = 铺满整窗。
+    /// Dock 用：纹理只盖玻璃条（窗口顶部还有气泡/菜单预留），且纹理是固定的最大条宽。
+    liquid_dst: std::cell::Cell<Option<[f32; 4]>>,
+    /// Gate 6 动态高度面板：液态纹理是固定最大高度，每帧按「底边对齐窗口底边」自动摆放，
+    /// 窗口原地 resize 时仍保留消费者（不重建共享纹理）。
+    liquid_bottom_anchored: std::cell::Cell<bool>,
+    /// `resize()` 是否保留当前液态消费者（仅配合固定尺寸纹理的底部对齐面板）。
+    liquid_keep_on_resize: std::cell::Cell<bool>,
     /// 合成根：Windows.UI.Composition（唯一实现，见 `composition.rs`）
     comp: WucRoot,
     /// 层池：D2D 的 layer 资源**同一时刻只能用一个**，嵌套 push（圆角裁剪 + 不透明度）会报
@@ -164,6 +177,72 @@ pub struct Gfx {
 /// 每建一个 Gfx 领一个代号（进程内单调递增，不复用）。
 static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// 消费一个液态共享纹理通道：有新 serial 时非阻塞取 key=1、拷到本地纹理、归还 key=0；
+/// 回退/超时沿用上一帧；可绘制返回 true。base 液态与 Gate 7 预览液态共用同一套健壮性逻辑。
+fn pump_liquid_consumer(l: &mut LiquidConsumer, ctx11: &ID3D11DeviceContext) -> bool {
+    if l.failed {
+        return false;
+    }
+    let serial = l.channel.serial.load(std::sync::atomic::Ordering::Acquire);
+    let fallback = l.channel.fallback.load(std::sync::atomic::Ordering::Acquire);
+    if serial > l.seen_serial {
+        // fallback（回到主屏外/运行时临时回退）时仍做一次非阻塞 acquire/release 归还 key；
+        // 否则「上一帧已产出但未消费（key=1）」叠加越界回退会让生产端永远拿不到 key=0
+        // （独立验收 R-3）；回退状态下不拷贝、不更新本地帧、不绘制。
+        let timeout_ms = if fallback { 0 } else { 2 };
+        let hr = unsafe {
+            (Interface::vtable(&l.opened_mx).AcquireSync)(
+                Interface::as_raw(&l.opened_mx),
+                1,
+                timeout_ms,
+            )
+        };
+        if hr.0 == 0 {
+            if !fallback {
+                unsafe {
+                    ctx11.CopyResource(&l.local, &l.opened);
+                }
+                l.has_frame = true;
+            }
+            let rel = unsafe {
+                (Interface::vtable(&l.opened_mx).ReleaseSync)(
+                    Interface::as_raw(&l.opened_mx),
+                    0,
+                )
+            };
+            if rel.0 != 0 {
+                // keyed mutex 归还失败：消费者硬错误，宿主据 consumer_failed 重建运行时/通道。
+                l.failed = true;
+                l.channel
+                    .fallback
+                    .store(true, std::sync::atomic::Ordering::Release);
+                l.channel
+                    .consumer_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return false;
+            }
+            l.seen_serial = serial;
+        } else if hr.0 != 0x102
+            && hr.0 != 1
+            && hr != windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAIT_TIMEOUT
+        {
+            // 硬错误：标记消费者失败 + 通道回退；宿主据 consumer_failed 3s 后重建运行时/通道。
+            l.failed = true;
+            l.channel
+                .fallback
+                .store(true, std::sync::atomic::Ordering::Release);
+            l.channel
+                .consumer_failed
+                .store(true, std::sync::atomic::Ordering::Release);
+            return false;
+        }
+    }
+    if fallback {
+        return false;
+    }
+    l.has_frame
+}
+
 impl Gfx {
     /// 本实例的代号：设备相关的缓存键必须带上它（见 dw.rs 的字形位图缓存）。
     pub fn generation(&self) -> u64 {
@@ -186,10 +265,10 @@ impl Gfx {
 
     /// 挂接液态玻璃外部背景（Gate 3）：打开运行时产出的 NT 共享纹理，建立本设备本地拷贝
     /// 与 D2D 位图。失败不改变窗口行为（继续经典 WUC 背板）。
-    pub fn attach_liquid(
-        &mut self,
+    fn open_liquid_consumer(
+        &self,
         channel: std::sync::Arc<crate::liquid::runtime::SurfaceChannel>,
-    ) -> Result<()> {
+    ) -> Result<LiquidConsumer> {
         let handle = windows::Win32::Foundation::HANDLE(channel.handle as *mut core::ffi::c_void);
         let dev1: ID3D11Device1 = self.device.cast()?;
         let opened: ID3D11Texture2D = unsafe { dev1.OpenSharedResource1(handle)? };
@@ -225,7 +304,7 @@ impl Gfx {
                 }),
             )?
         };
-        *self.liquid.borrow_mut() = Some(LiquidConsumer {
+        Ok(LiquidConsumer {
             channel,
             opened,
             opened_mx,
@@ -234,8 +313,75 @@ impl Gfx {
             seen_serial: 0,
             has_frame: false,
             failed: false,
-        });
+        })
+    }
+
+    pub fn attach_liquid(
+        &mut self,
+        channel: std::sync::Arc<crate::liquid::runtime::SurfaceChannel>,
+    ) -> Result<()> {
+        let consumer = self.open_liquid_consumer(channel)?;
+        *self.liquid.borrow_mut() = Some(consumer);
+        // 新通道默认整窗、精确尺寸纹理；宿主在 attach 后按角色设置下面两个开关。
+        self.liquid_dst.set(None);
+        self.liquid_bottom_anchored.set(false);
+        self.liquid_keep_on_resize.set(false);
         Ok(())
+    }
+
+    /// Gate 7：把一个预览液态表面绑到本窗 Gfx（key = 主界面预览槽位）。同一 key 再次绑定
+    /// 会替换旧消费者（几何/通道变化时宿主重新 bind）；失败返回 Err，该预览槽位继续走经典路径。
+    pub fn bind_preview_liquid(
+        &self,
+        key: u64,
+        channel: std::sync::Arc<crate::liquid::runtime::SurfaceChannel>,
+    ) -> Result<()> {
+        let consumer = self.open_liquid_consumer(channel)?;
+        let mut v = self.preview_liquid.borrow_mut();
+        if let Some(slot) = v.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = consumer;
+        } else {
+            v.push((key, consumer));
+        }
+        Ok(())
+    }
+
+    pub fn unbind_preview_liquid(&self, key: u64) {
+        self.preview_liquid.borrow_mut().retain(|(k, _)| *k != key);
+    }
+
+    pub fn clear_preview_liquids(&self) {
+        self.preview_liquid.borrow_mut().clear();
+    }
+
+    pub fn preview_liquid_keys(&self) -> Vec<u64> {
+        self.preview_liquid.borrow().iter().map(|(k, _)| *k).collect()
+    }
+
+    /// Gate 7：在当前 D2D clip/transform 内画一个预览液态表面。成功铺上返回 true 并把
+    /// `liquid_frame_active()` 置 true（对应预览卡的 `paint_card_chrome` / Dock `paint_inner`
+    /// 据此跳过经典 veil/描边）；未绑定/通道回退/尚无帧返回 false（调用方保持经典路径）。
+    pub fn draw_preview_liquid(&self, key: u64, dst: D2D_RECT_F) -> bool {
+        self.liquid_drawn.set(false);
+        let mut v = self.preview_liquid.borrow_mut();
+        let Some((_, l)) = v.iter_mut().find(|(k, _)| *k == key) else {
+            return false;
+        };
+        if !pump_liquid_consumer(l, &self.ctx11) {
+            return false;
+        }
+        unsafe {
+            self.d2d.DrawBitmap(
+                &l.bmp,
+                Some(&dst),
+                1.0,
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+        }
+        self.liquid_drawn.set(true);
+        true
     }
 
     /// 是否已经挂接液态外部背景（含已回退的通道；回退由 pump 内检查处理）。
@@ -269,6 +415,32 @@ impl Gfx {
     pub fn detach_liquid(&mut self) {
         *self.liquid.borrow_mut() = None;
         self.liquid_drawn.set(false);
+        self.liquid_dst.set(None);
+        self.liquid_bottom_anchored.set(false);
+        self.liquid_keep_on_resize.set(false);
+    }
+
+    /// Gate 6 动态高度面板：液态纹理固定最大高度、底边对齐窗口底边（窗内 DIP 自动随
+    /// `resize` 重算，覆盖目标窗当前高度）。`false` 恢复整窗/显式目标矩形。
+    pub fn set_liquid_bottom_anchored(&self, on: bool) {
+        self.liquid_bottom_anchored.set(on);
+    }
+
+    /// Gate 6：窗口 `resize()` 时保留液态消费者（固定尺寸纹理的底部对齐面板），
+    /// 不把旧通道置回退、不丢本地纹理；下一次 `pump_liquid` 按新窗口高度铺底。
+    pub fn set_liquid_keep_on_resize(&self, keep: bool) {
+        self.liquid_keep_on_resize.set(keep);
+    }
+
+    /// 液态纹理在窗内 DIP 坐标里的目标矩形（`x, y, w, h`）。Dock 专用：纹理是固定的
+    /// 最大条宽，玻璃实际宽度由着色器里的活动矩形决定；卡片不调用 = 铺满整窗。
+    /// 挂接/重挂后由宿主重新设置（`detach_liquid` 会清回整窗默认）。
+    pub fn set_liquid_destination_dip(&self, x: f32, y: f32, w: f32, h: f32) {
+        if [x, y, w, h].iter().all(|v| v.is_finite()) && w > 0.0 && h > 0.0 {
+            self.liquid_dst.set(Some([x, y, x + w, y + h]));
+        } else {
+            self.liquid_dst.set(None);
+        }
     }
 
     /// 本帧是否真的铺了液态背景（前景经典 veil 应据此让位，见 `card_chrome`）。
@@ -283,82 +455,39 @@ impl Gfx {
         let Some(l) = guard.as_mut() else {
             return false;
         };
-        if l.failed {
+        if !pump_liquid_consumer(l, &self.ctx11) {
             return false;
         }
-        let serial = l.channel.serial.load(std::sync::atomic::Ordering::Acquire);
-        let fallback = l.channel.fallback.load(std::sync::atomic::Ordering::Acquire);
-        if serial > l.seen_serial {
-            // fallback（回到主屏外/运行时临时回退）时仍做一次非阻塞 acquire/release 归还 key，
-            // 否则「上一帧已产出但未消费（key=1）」叠加越界回退会让生产端永远拿不到 key=0
-            // （独立验收 R-3）；回退状态下不拷贝、不更新本地帧、不绘制。
-            let timeout_ms = if fallback { 0 } else { 2 };
-            let hr = unsafe {
-                (Interface::vtable(&l.opened_mx).AcquireSync)(
-                    Interface::as_raw(&l.opened_mx),
-                    1,
-                    timeout_ms,
-                )
-            };
-            if hr.0 == 0 {
-                if !fallback {
-                    unsafe {
-                        self.ctx11.CopyResource(&l.local, &l.opened);
-                    }
-                    l.has_frame = true;
-                }
-                let rel = unsafe {
-                    (Interface::vtable(&l.opened_mx).ReleaseSync)(
-                        Interface::as_raw(&l.opened_mx),
-                        0,
-                    )
-                };
-                if rel.0 != 0 {
-                    // keyed mutex 归还失败：消费者硬错误，宿主据 consumer_failed 重建运行时/通道。
-                    l.failed = true;
-                    l.channel
-                        .fallback
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    l.channel
-                        .consumer_failed
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    return false;
-                }
-                l.seen_serial = serial;
-            } else if hr.0 != 0x102
-                && hr.0 != 1
-                && hr != windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAIT_TIMEOUT
-            {
-                // 硬错误：标记消费者失败 + 通道回退；宿主据 consumer_failed 3s 后重建运行时/通道。
-                l.failed = true;
-                l.channel
-                    .fallback
-                    .store(true, std::sync::atomic::Ordering::Release);
-                l.channel
-                    .consumer_failed
-                    .store(true, std::sync::atomic::Ordering::Release);
-                return false;
+        // 默认整窗铺满；Dock 等「玻璃只是窗口一部分」的表面用宿主设的目标矩形；
+        // 动态高度面板用「固定最大高度纹理底边对齐窗口底边」（窗口变高/变矮都贴底）。
+        // 纹理本身由活动矩形 SDF 生成透明边（圆角 AA），超出活动矩形的像素 alpha=0。
+        let dst = if self.liquid_bottom_anchored.get() {
+            let dpi = if self.dpi.is_finite() && self.dpi > 0.0 { self.dpi } else { 96.0 };
+            let tex_h_dip = l.channel.height as f32 * 96.0 / dpi;
+            D2D_RECT_F {
+                left: 0.0,
+                top: self.h - tex_h_dip,
+                right: self.w,
+                bottom: self.h,
             }
-        }
-        if fallback {
-            return false;
-        }
-        if l.has_frame {
-            let dst = D2D_RECT_F { left: 0.0, top: 0.0, right: self.w, bottom: self.h };
-            unsafe {
-                self.d2d.DrawBitmap(
-                    &l.bmp,
-                    Some(&dst),
-                    1.0,
-                    windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
-                );
+        } else {
+            match self.liquid_dst.get() {
+                Some([left, top, right, bottom]) => D2D_RECT_F { left, top, right, bottom },
+                None => D2D_RECT_F { left: 0.0, top: 0.0, right: self.w, bottom: self.h },
             }
-            self.liquid_drawn.set(true);
-            return true;
+        };
+        unsafe {
+            self.d2d.DrawBitmap(
+                &l.bmp,
+                Some(&dst),
+                1.0,
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
         }
-        false
+        self.liquid_drawn.set(true);
+        true
     }
 
     pub fn new(hwnd: HWND, w_px: u32, h_px: u32, dpi: f32, radius_dip: f32) -> Result<Self> {
@@ -551,7 +680,11 @@ impl Gfx {
                 target: Some(target),
                 comp,
                 liquid: std::cell::RefCell::new(None),
+                preview_liquid: std::cell::RefCell::new(Vec::new()),
                 liquid_drawn: std::cell::Cell::new(false),
+                liquid_dst: std::cell::Cell::new(None),
+                liquid_bottom_anchored: std::cell::Cell::new(false),
+                liquid_keep_on_resize: std::cell::Cell::new(false),
                 layers: std::cell::RefCell::new(vec![first_layer]),
                 depth: std::cell::Cell::new(0),
                 clip,
@@ -581,11 +714,16 @@ impl Gfx {
     /// 重造整个 `Gfx` 会在同一 HWND 上重复建合成目标（P0 S2 实测），
     /// 所以主窗 resize 必须走这里。
     pub fn resize(&mut self, w_px: u32, h_px: u32, dpi: f32) -> Result<()> {
-        // 尺寸变了：液态共享纹理尺寸固定，整类回退经典背板（旧的消费者释放，通道置回退）。
-        if let Some(l) = self.liquid.borrow_mut().take() {
-            l.channel
-                .fallback
-                .store(true, std::sync::atomic::Ordering::Release);
+        // 尺寸变了：普通表面（纹理尺寸=窗口尺寸）整类回退经典背板（旧的消费者释放，通道置回退）；
+        // Gate 6 底部对齐面板的纹理是固定最大高度，窗口原地变高/变矮仍可继续消费，保留消费者。
+        if !self.liquid_keep_on_resize.get() {
+            if let Some(l) = self.liquid.borrow_mut().take() {
+                l.channel
+                    .fallback
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            self.liquid_dst.set(None);
+            self.liquid_bottom_anchored.set(false);
         }
         unsafe {
             // 先释放 D2D 对 back buffer 的引用，否则 ResizeBuffers 会失败

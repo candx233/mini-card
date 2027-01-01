@@ -376,6 +376,8 @@ pub(super) fn create_initial_dock(
                     input_interactive: false,
                     drop_registered: false,
                     needs_clean_paint: true,
+                    liquid_ptr_dip: None,
+                    liquid_press: false,
                 };
                 DOCK_HWND.store(dw.hwnd.0 as isize, Ordering::Relaxed);
                 dock_note_recycle_idx(&d.items);

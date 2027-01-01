@@ -105,11 +105,16 @@ pub fn paint_sheet(
     };
     unsafe {
         g.begin()?;
-        // 暗纱压在 WUC 背板上，裁成菜单盒圆角
-        g.push_clip_round(full, RADIUS)?;
-        set_color(g, c.scrim)?;
-        g.d2d.FillRectangle(&full, &g.brush);
-        g.pop_clip();
+        // Gate 6：液态帧已铺整块菜单玻璃（吸收/霜化/水线/倒角由 surface shader 产出），
+        // 经典暗纱与 1px 描边必须让位，否则会把液态底盖成灰板；未挂接/回退时逐像素不变。
+        let liquid = g.liquid_frame_active();
+        if !liquid {
+            // 暗纱压在 WUC 背板上，裁成菜单盒圆角
+            g.push_clip_round(full, RADIUS)?;
+            set_color(g, c.scrim)?;
+            g.d2d.FillRectangle(&full, &g.brush);
+            g.pop_clip();
+        }
 
         // 每个 hover 项垫一层底色（禁用项不亮）
         if let Some(i) = hover.filter(|i| items.get(*i).is_some_and(|it| !it.disabled)) {
@@ -154,9 +159,11 @@ pub fn paint_sheet(
             )?;
         }
 
-        // 1px 描边画在最上面，压住圆角外沿的亚像素
-        set_color(g, c.border)?;
-        stroke_round(g, full, RADIUS, BORDER)?;
+        // 1px 描边画在最上面，压住圆角外沿的亚像素；液态帧由 shader 水线替代。
+        if !liquid {
+            set_color(g, c.border)?;
+            stroke_round(g, full, RADIUS, BORDER)?;
+        }
         g.end()?;
     }
     Ok(())

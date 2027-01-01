@@ -1051,8 +1051,14 @@ pub fn paint_inner(
             );
             g.pop_clip_round();
         }
-        set_color(g, pal.veil)?;
-        fill_round(g, bar, t.radius)?;
+        // Gate 5：液态帧激活时 `begin()` 已铺好整条液态玻璃（吸收/霜化/水线/内倒角由
+        // surface shader 产出）；经典 veil 与末尾 1px 描边必须让位，否则会把液态底盖回
+        // 灰白纱/旧描边。未挂接/回退/尚无帧时保持原经典外观逐像素不变。
+        let liquid = g.liquid_frame_active();
+        if !liquid {
+            set_color(g, pal.veil)?;
+            fill_round(g, bar, t.radius)?;
+        }
 
         // 空态：条心一行提示（条宽已由 `Tokens::dock` 兜到 `EMPTY_MIN_W`）
         if d.items.is_empty() {
@@ -1361,19 +1367,21 @@ pub fn paint_inner(
             }
         }
 
-        // 描边：1px 落整像素，跟着条一起宽
-        set_color(g, pal.border)?;
-        stroke_round(
-            g,
-            D2D_RECT_F {
-                left: bar.left + 0.5,
-                top: bar.top + 0.5,
-                right: bar.right - 0.5,
-                bottom: bar.bottom - 0.5,
-            },
-            (t.radius - 0.5).max(0.0),
-            1.0,
-        )?;
+        // 描边：1px 落整像素，跟着条一起宽（液态帧的水线/倒角由 shader 负责，跳过经典描边）
+        if !liquid {
+            set_color(g, pal.border)?;
+            stroke_round(
+                g,
+                D2D_RECT_F {
+                    left: bar.left + 0.5,
+                    top: bar.top + 0.5,
+                    right: bar.right - 0.5,
+                    bottom: bar.bottom - 0.5,
+                },
+                (t.radius - 0.5).max(0.0),
+                1.0,
+            )?;
+        }
     }
     Ok(())
 }

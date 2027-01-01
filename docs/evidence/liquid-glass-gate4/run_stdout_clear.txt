@@ -1,0 +1,12 @@
+── run ── "C:\\Users\\22088\\AppData\\Local\\Temp\\minicard-native.log"
+live：强调色 rgb[76, 154, 255] / 白纱 30档（m=0.405，纱 α=0.122）/ 模糊 30档（σ=2.595 DIP，启动 σ=2.595）/ 玻璃深浅 Light / 文字白字
+live：层级 Top
+显示同步：200 Hz（dwm）→ 帧 5.00ms / 连续补间 15.00ms（3 帧）
+显示同步：201 Hz（dwm）→ 帧 4.98ms / 连续补间 14.93ms（3 帧）
+dock 配置：enabled=false items=1 配置目录="F:\\mini-card\\.oil-ui\\gate4-config"
+live：9 张卡窗口（磁吸 开，固定间距 0px）
+通知面板已建（默认隐藏）：360×460 @ (0,32)
+液态玻璃运行时已启动：主屏 1920x1080，WDA 已排除全部自有顶层窗（先于 StartCapture）
+液态玻璃运行时启动（Gate 4：9 张受管桌面卡共享采集；WGC + 共享纹理）
+天气已刷新：Hangzhou 11.3° 预报 3 天
+台架 --exit-after 到点：已落盘（卡片 9 项 / Dock 1 项）

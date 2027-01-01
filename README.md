@@ -16,6 +16,22 @@
 - **主界面管理**：所有你想调整的功能，都在这里
 - **托盘、单实例、开机自启、位置持久化**：一次设置即可，享受懒人生活
 
+## 可选：液态玻璃（开发/灰度，默认关闭）
+
+本仓库包含自研的液态玻璃管线（D3D11/WGC/HLSL，无 WebView/npm 运行时）。**默认 `mode = "classic"` 时完全不启用**，外观与经典磨砂一致；如需试用，在配置目录的 `settings.toml` 顶层加：
+
+```toml
+[liquid_glass]
+mode = "auto"                 # 改回 "classic" 或删除本节 = 立即回退经典 WUC
+recipe_version = 1
+intensity = 1.0               # 安全范围 0.6–1.3
+enabled_roles = ["card", "dock", "panel", "menu", "preview"]
+# 可按角色灰度：card 九卡 / dock / panel 四面板 / menu 菜单 / preview 主界面预览
+```
+
+- 采集与中间纹理仅在 GPU/进程内使用，不落盘、不进日志；WGC 不可用/设备丢失/挂接失败等会自动整角色回退经典背板（并 5s 退避重试）。
+- 当前限制：`preview`（主界面预览）开启时主窗会临时被系统排除出屏幕捕获（防自采样），主窗隐藏/离开预览页即恢复；真实壁纸/视频观感、30 分钟长稳与多屏/高 DPI 仍待最终验收。详细状态见 [docs/liquid-glass-progress-summary.md](docs/liquid-glass-progress-summary.md)。
+
 ## 其他
 
 欢迎访问我的BLOG：candx.cn

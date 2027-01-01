@@ -16,7 +16,7 @@ cbuffer LiquidParams : register(b0)
     float4 g8;   // light_dir.x, light_dir.y, pointer_px.x, pointer_px.y
     float4 g9;   // pointer_on, hover, press, effective_intensity
     float4 g10;  // text_first, specular, tier_low, reserved
-    float4 g11;  // reserved
+    float4 g11;  // active_center_px.x, active_center_px.y, reserved, reserved
 };
 
 Texture2D<float4> SharpTex : register(t0); // 捕获原图（sRGB/BGRA8 或 RGBA8；SRV 读出 RGBA 顺序）
@@ -80,8 +80,9 @@ float smooth01(float lo, float hi, float x)
 float4 main(VSOut input) : SV_Target
 {
     float2 px = input.pos.xy; // 输出像素中心 (ix+0.5, iy+0.5)
-    float2 half_size = g1.xy;
-    float2 rel = px - half_size;
+    float2 half_size = g1.xy;        // 活动矩形半宽高（整纹理时 = size/2）
+    float2 center = g11.xy;          // 活动矩形中心（纹理局部 px；整纹理时 = half_size）
+    float2 rel = px - center;
     float radius_px = g0.z;
     float aa_px = max(g0.w, 1e-3);
     float sd = sd_round_box(rel, half_size, radius_px);

@@ -1,7 +1,7 @@
 # Mini Card 执行路线图
 
 > 日期：2026-12-26（Asia/Shanghai）  
-> 状态：**已确认；阶段 0 已于 2026-12-27 完成并收口；阶段 1「液态玻璃视觉样张」经多轮用户否决/迭代后，最终以开源镜头原型与用户指定的有色磨砂控制中心参考获用户确认（“感觉差不多了，可以制作计划了”）；阶段 2 生产实现于 2026-12-28 晚获用户授权开工（“开工开工”）：Gate 0 捕获/共享纹理台架实测 GO（有条件，WGC 静置持续送帧等问题见证据报告）、Gate 1 core 纯数学与配方、Gate 2 独立 HLSL + CPU/GPU golden 已通过；2026-12-29 晚回填：Gate 3 运行时 + weather 卡首通完成，并经 4 轮独立验收/复验无阻塞级问题（修复项全部复验通过，证据见 [Gate 3 README](../evidence/liquid-glass-gate3/README.md)）；默认仍是 `classic`、未改用户配置/运行实例。Gate 3 尚未完全关门（拖拽/跨屏、主题切换视觉实拍、悬停按压视觉、动态壁纸/视频、失败注入实跑、30s 预算/soak、release 运行时实跑未做）；Gate 4（九卡全量）、Gate 5（Dock）、Gate 6（面板/菜单）、Gate 7（主界面预览）、Gate 8（收口发布）未开始。**
+> 状态：**已确认；阶段 0 已于 2026-12-27 完成并收口；阶段 1「液态玻璃视觉样张」经多轮用户否决/迭代后，最终以开源镜头原型与用户指定的有色磨砂控制中心参考获用户确认（“感觉差不多了，可以制作计划了”）；阶段 2 生产实现于 2026-12-28 晚获用户授权开工（“开工开工”）：Gate 0 捕获/共享纹理台架实测 GO（有条件，WGC 静置持续送帧等问题见证据报告）、Gate 1 core 纯数学与配方、Gate 2 独立 HLSL + CPU/GPU golden 已通过；2026-12-29 晚回填：Gate 3 运行时 + weather 卡首通完成，并经 4 轮独立验收/复验无阻塞级问题（修复项全部复验通过，证据见 [Gate 3 README](../evidence/liquid-glass-gate3/README.md)）；默认仍是 `classic`、未改用户配置/运行实例。Gate 3 尚未完全关门（拖拽/跨屏、主题切换视觉实拍、悬停按压视觉、动态壁纸/视频、失败注入实跑、30s 预算/soak、release 运行时实跑未做）；Gate 4（九卡全量，第一轮已首通）、Gate 5（Dock，第一轮已首通）、Gate 6（面板/菜单，第一轮 live 面板 + Dock 菜单已首通、壳托盘菜单桥接代码落地未真机实跑）均尚未关门，Gate 7（主界面预览）、Gate 8（收口发布）未开始。**
 > 定位：本文只定执行顺序、阶段产出与验收门槛，不替代各专项方案，也不表示任一后续阶段已经开工或通过验收。
 
 ## 1. 已确认的主线
@@ -63,6 +63,66 @@
 6. **Gate 8（收口/发布准备）**：清理 dev 配方/探针、用户文档、许可清单（独立实现无需第三方分发）、性能/回退报告与灰度策略、自动门禁；全部角色通过后才宣称生产液态完成，之后才进入音乐胶囊阶段 3。
 
 **工作树与运行状态（2026-12-29 晚）**：改动均未 commit/push；用户正在运行的 `mini-card.exe`/`minicard-bin.exe` 未被重启或改动，`%APPDATA%\mini-card` 配置未触碰；要预览液态效果需在用户自己的 `settings.toml` 顶层加 `[liquid_glass] mode="auto" recipe_version=1 intensity=1.0 enabled_roles=["card"]` 后重启应用（仅第一张启用的 weather 卡生效；改回 `mode="classic"` 或删除该节即整类回退经典）。接管后建议先 `git diff --check`/`cargo xtask test` 复核，再按上面收尾清单继续。
+
+### 当前进度（2026-12-31 续做回填）
+
+**一句话**：按用户「继续做液态玻璃方案」推进 **Gate 4 第一轮：九类受管桌面卡接入 + 受控合成底首通**；Gate 4 尚未关门，Gate 3 其余收尾项仍未清零；默认配置仍是 `classic`，用户运行中的 release 实例/`%APPDATA%` 未动。
+
+- **九卡接入**：`LiquidHost` 由「仅第一张 Weather」扩为九类受管桌面卡（`MANAGED_CARD_KINDS`，不含独立 `Notify`/Dock 面板）共用单个 `LiquidGlassRuntime`；卡增删/尺寸缩放变化重注册，主题/密度/强度变化走 `update_style`，`Gfx` 重建后立即重挂重画；整卡空态/异常态（`paint_status`）液态帧跳过经典 veil/描边。
+- **九卡密度分档**：`minicard-core::liquid_glass::CardDensity::{Dense,Regular,Compact}`（Dense：Disks/Weather/Calendar；Regular：Performance/Clock/Music/Todo；Compact：NetRate/Pomodoro）；九卡全部保持 `TextFirst`，仅对吸收/清晰权重/护栏/边光做有界微调，三档同 `frost_sigma_dip` 共用一次 GPU 霜化。
+- **用户指示**：2026-12-31「鼠标移上去不用加高光」→ 卡片不再向液态 shader 传指针/悬停强度（不调用 `set_interaction`，无液态湿润光斑/指针高光）；`Gfx.hover` 仅保留既有 D2D 前景控件态。
+- **实跑**：真实交互桌面会话，隔离 debug live + 非产品合成色块底（避免把用户私有桌面画面入库）九卡同开：Clear 10s `106 到达 / 1 变化 / 9 渲染 / 9 注册表面 / 105 跳过 / 0 busy / healthy / 0 回退 / 500ms`；Deep 8s `114 / 1 / 9 / 9 / 113 / 0 / healthy / 0 / 500ms`；9 张卡面均落盘、四角 alpha=0、白字清晰、色相随背景；WGC 捕获帧无自有窗。详见 [Gate 4 第一轮记录](../evidence/liquid-glass-gate4/README.md)（含 Light/Clear、Dark/Deep 九卡总览与逐卡帧）。
+- **验证**：core `liquid_glass` 20 passed（新增九卡分档/九卡亮底护栏）；shell GPU golden 新增六例密度分档 Clear/Deep 与 CPU 参考比对通过（max RGB 差 1、alpha 0、超差 0）；bin `liquid_host` 3 passed；`card_chrome` 4 passed；release `cargo check` 0 warning。`cargo xtask test` 受测试桌面固有环境探针阻塞（`minicard-bin` 2 项：可见 explorer 窗口集合、AUMID 图标缓存 `os error 183`；`minicard-core` 回收站图标提取失败），其余已跑包通过；这些失败与本轮液态改动无关，但 **本轮不能宣称全量 `cargo xtask test` 全绿**。
+- **Gate 4 未关门**：真实壁纸/照片/文档/动态视频的九卡实拍与最差可读性测量、拖拽/跨屏/混合 DPI/重叠遮挡、主题运行中热切换、`recover_card_gfx` 实跑、30s 预算/交互帧预算/30 分钟 soak、release 运行时实拍、独立复验均待做；Gate 5 Dock / Gate 6 面板菜单 / Gate 7 主界面预览 / Gate 8 收口仍未开始。下一步先在真实桌面复核九卡观感与可读性，再补上述门槛。
+
+### 当前进度（2026-12-31 续做回填 · Gate 5 Dock 第一轮）
+
+**一句话**：按用户「继续做液态玻璃的下一步」推进 **Gate 5 第一轮：Dock 玻璃条以 `SurfaceRole::Dock`（IconFirst）接入现有运行时 + 受控合成底 10 表面（九卡 + Dock）首通**；Gate 5 尚未关门，Gate 4/Gate 3 其余收尾项仍未清零；默认配置仍是 `classic`，用户运行中的 release 实例/`%APPDATA%` 未动，改动未 commit。
+
+- **Dock 接入**：`enabled_roles = ["card","dock"]` 时九卡 + Dock 10 表面同开；`["card"]` 时 Dock 保持经典 WUC（已隔离验证）；`["dock"]` 仅 Dock 走液态。Dock 用固定最大条宽纹理（`bar_w_max × bar_h`）+ 活动条矩形（`active_rect_px`，随悬停 `ease` 居中展开）；`ShaderUniforms` `g1.xy`=活动半宽高、`g11.xy`=活动中心、`g0.xy`=纹理尺寸，HLSL 重编嵌入；`LiquidSurfaceSpec` 新增 `offset_px / active_rect_px / capture_shift_px`；`Gfx::set_liquid_destination_dip` 只把纹理铺到窗口底部玻璃条；Dock 液态激活时跳过经典 veil/描边。
+- **指针/拖拽高光**：卡片仍不驱动液态高光；Dock 在指针压在条内或拖拽排序时把窗内 DIP 指针/`press` 转为纹理物理 px 送 `set_interaction`，驱动 Dock 配方已有的水线/倒角 boost 与指针湿润光斑/镜面；交互值不变不调用/不 signal。
+- **运行时修复**：Dock σ（8.0/9.0）与九卡 σ（9.5/10.5）按 σ 排序分组共享霜化（10 表面每变化帧 2 次 blur）；先 Acquire 成功再 blur；Dock 完全下潜（`slide≈1` 且不可交互）撤销表面、回浮重新注册；`stats.txt` 新增 `frost_blur_passes / style_updates / interaction_updates`。
+- **实跑**：隔离 debug + 受控合成底（安全裁切，不含真实桌面）10 表面：Clear 8s `145 到达 / 2 变化 / 20 渲染 / 10 注册表面 / 143 跳过 / 4 霜化 pass / 0 样式更新 / 0 交互更新 / 0 busy / healthy / 0 回退 / 500ms`；Deep 7s `134 / 2 / 20 / 10 / 132 / 4 / 0 / 0 / 0 / healthy / 0 / 16（末次变化后退出未落回 500）`；10 份呈现帧落盘。悬停 `MC_DOCK_DEMO=820` 活动条实测 1273→1325 px（+52 px 居中，固定纹理满宽 1325），纹理 y 0..170 全透明；`surface_renders=54 / frost_blur_passes=3 / producer_timeouts=31`（动画期 busy 重试，0 回退）；拖拽 `MC_DOCK_DRAG=2:600` 呈现帧显示图标抬起，`surface_renders=31 / producer_timeouts=17`；全屏前台触发 AutoHide 后静置 9 表面 / 1 次霜化 / 0 busy。详见 [Gate 5 第一轮记录](../evidence/liquid-glass-gate5/README.md)。
+- **验证**：core `liquid_glass` 22 passed（新增活动矩形 uniforms/等价小表面逐像素测试）；shell `liquid::tests` 6 passed（新增 4 例 Dock 活动矩形 GPU golden：静止/半展开+指针/全展开+拖拽/Clear×Deep×DPR1.25，原 5 项保持通过）；bin `liquid_host` 5 passed（新增 Dock 布局/规格/交互/回退单测）；`minicard-cards dock` 35 passed；release `cargo check` 0 warning；`cargo check -p minicard-bin --features dev-hooks` 通过。未重跑全量 `cargo xtask test`。
+- **Gate 5 未关门**：真实壁纸/照片/视频观感与参数标定（沿用 Gate 1 Dock 配方，指针光斑半径约 17.6px 是否加大待实拍）、真实鼠标悬停/拖拽/点击/弹层锚点逐帧实拍、四档图标尺寸与 100%–200% DPI/多屏/混合 DPI、Dock 重建首帧、自动避让滑入滑出逐帧视觉、性能预算（30s 静置/交互帧/GPU p95/动态背景/30 分钟 soak）、Dock 失败注入、release 运行时实拍与独立复验未完成。Gate 3/4 其余收尾项与 Gate 6–8 仍未完成；下一步在真实桌面复核 Dock/九卡观感与可读性，补真实鼠标/DPI/多屏/性能门槛与独立复验后再进入 Gate 6。
+
+### 当前进度（2026-12-31 续做回填 · Gate 6 面板与菜单第一轮）
+
+**一句话**：推进 **Gate 6 第一轮：live 通知/音频/网络/电量面板（`SurfaceRole::Panel`）与 Dock 右键菜单（`SurfaceRole::Menu`）接入同一运行时 + 壳托盘菜单桥接代码**；受控合成底 Clear/Deep 实拍与 GPU golden 通过；Gate 6 尚未关门，Gate 3/4/5 其余收尾项仍未清零；默认配置仍是 `classic`，用户运行中的 release 实例/`%APPDATA%` 未动，改动未 commit。
+
+- **面板接入**：`enabled_roles` 新增 `panel`（通知/音频/网络/电量，`Panel / TextFirst`，Light→Clear、其它→Deep），只在面板可见/开合动画中注册。通知面板用整窗 360×460；音频/网络/电量用**固定最大高度纹理（360/360/140 DIP）+ 底部活动矩形**：当前窗口高映射到纹理底部，高度变化走 `update_style`（`offset_px` 也变成样式项），运行时越界只检查活动矩形；`Gfx::set_liquid_bottom_anchored` 底边对齐、`Gfx::set_liquid_keep_on_resize` 让面板原地 `resize` 保留液态消费者；`liquid_host.sync` 返回 `need_push` 让面板新帧到达后立即补画。音频/网络/电量 `paint_inner` 液态帧跳过经典 veil/外描边（通知面板经 `card_chrome`）。
+- **Dock 右键菜单**：`minicard-menu` 新增 `MenuLiquidHost / MenuLiquidSession / set_liquid_host` 桥接；`show_with_size` 建窗 → 挂接 → Show → 等首帧（≤60ms）→ 模态 → 关闭注销；`paint_sheet` 液态帧跳过 62% 暗纱与 1px 描边，hover/禁用项降权/danger 红字/排版不变。live 用 `LiveMenuLiquidHost` + 每拍发布共享状态（`menu` 角色启用才生效）。
+- **壳托盘菜单**：`LiquidGlassRuntime::start_for_menus()`（不批量设全进程 WDA，只对 `register()` 的新表面设 WDA）+ `tray_menu_native::prepare_for_config` 幂等启停 + `ShellMenuLiquidHost`；每次右键前按配置检查，首次启用才创建运行时（不占默认/未用场景）。规格单测 + ignored 真实桌面冒烟通过（壳进程运行时启动 → 168×76 菜单经桥接渲染液态 ≥1 帧 → Esc 关闭注销 → classic 释放运行时；与用户运行中的 live 进程并存）。**真实托盘图标入口与完整壳集成未实跑**。
+- **dev-hooks**：新增 `MC_DOCK_MENU="<x_dip>,<y_dip>[,<hold_ms>]"` 自动派发 Dock 右键并延时 Esc 收起，用于无人值守菜单取证（不移动真实鼠标）；面板继续用 `MC_AUX_SCRIPT` 打开。
+- **实跑**（隔离 debug + 受控合成底，`enabled_roles=["dock","panel","menu"]`）：Clear 面板序列 9s `235 到达 / 4 变化 / 9 渲染 / 2 在册 / 231 跳过 / 8 霜化 / 0 样式更新 / 0 交互更新 / 1 busy / healthy / 0 回退 / 500ms / last_error 空`；Deep `129 / 2 / 5 / 2 / 127 / 4 / 0 / 0 / 0 / healthy / 0 / 16`；网络 Clear 99/1/2/2、Deep 101/1/2/2，电量 Clear 103/1/2/2、Deep 102/1/2/2；Dock 菜单（1s 后 Esc）Clear 85/2/3/1、Deep 87/2/3/1（退出时菜单已注销、Dock 在册）。角色关闭 `["dock"]` 时面板/菜单均保持经典、无对应 dump 文件。面板/菜单呈现帧落盘（通知 360×460、音频 340×326、网络 340×306、电量 300×108、菜单 140×108）；证据图只归档安全合成底裁切，**网络页画面含真实 Wi-Fi 名称未归档**。详见 [Gate 6 第一轮记录](../evidence/liquid-glass-gate6/README.md)。
+- **验证**：core `liquid_glass` 22 passed；shell GPU golden **7 passed**（新增 `golden_panel_and_menu_gate6_variants_match_cpu_reference` 8 例，内部/边缘 maxRGB ≤1、alpha ≤1、超差 0/0）；bin `liquid_host` **8 passed**（新增 3 项）；`minicard-cards` 219 passed / 2 ignored；`minicard-menu` 13 passed / 1 ignored；`mini-card` `tray_menu_native` 8 passed / 1 ignored，ignored 冒烟 `smoke_tray_liquid_menu_registers_renders_and_disables` 实跑 1 passed；release `cargo check -p minicard-shell -p minicard-bin` 0 warning；dev-hooks 与 `mini-card` check 通过。未重跑全量 `cargo xtask test`。
+- **Gate 6 未关门**：真实壁纸/照片/视频观感与可读性标定、网络页列表↔密码页/数据行数变化的高度补间逐帧实拍、真实鼠标交互/IME/滚动/失焦、Disabled 项与边缘菜单、100%–200% DPI/多屏、真实托盘图标入口/完整壳集成实跑（首次创建耗时、常驻占用、双进程 WGC 不自采样/不影响 live 捕获）、性能预算/失败注入/soak/release 实拍/独立复验未做；Gate 3/4/5 收尾项与 Gate 7/8 仍未完成。下一步在真实桌面复核面板/菜单观感与可读性，补动态高度/真实交互/托盘路径实跑与独立复验后再评估 Gate 7。
+
+### 当前进度（2027-01-01 回填 · Gate 3–6 工程加固轮）
+
+**一句话**：用户指示「继续做吧 我们视觉效果最后再调整好了」——本轮只做非视觉门槛：故障注入回退/恢复、性能计量实测与优化、壳进程真实托盘菜单入口实跑。**Gate 3–6 仍未关门；渲染线程静置 0.347% 单核、Dock 悬停 CPU p95 0.60ms、GPU p95 0.025ms 均通过；整应用 0.5% 静置绝对值受既有九卡动画基线（classic 也 ~9–11%）拖累未达；默认仍 `classic`，改动未 commit，用户 release 实例/`%APPDATA%` 未动。**
+
+- **改动**：`LiquidGlassRuntime` 新增 debug/dev-hooks 专用 `MC_LIQUID_INJECT`（`start-fail-once` / `register-fail-once` / `die-after-renders:N` / `consumer-fail-once`，one-shot）、`MC_LIQUID_PERF=1`（D3D11 timestamp query 量 GPU pass p50/p95/max；在拿到首个 key 后开始计时，`End(t1)` 后立即 `Flush`；release 不启用不累积）、`runtime_thread_cpu_ms`（`GetThreadTimes` 隔离量渲染线程 CPU）与 `MC_LIQUID_STATS_ONLY=1`（只写 stats.txt 不落画面帧）；静置满 5s 后 `SetMinUpdateInterval` 500→1000ms；静置帧直接从 WGC 帧纹理建 SRV 做探针，不再每帧整张 1920×1080 `CopyResource`，仅 changed 时拷入 `capture_tex`（不可作 SRV 时回退旧路径）。壳进程初始化 `minicard_shell::log`（修复托盘菜单日志在壳进程丢失），仅 debug 新增 `MC_TRAY_MENU_DEMO` / `MC_SHELL_EXIT_AFTER_MS` 验收钩子；`tests.rs` 新增手动 ignored GPU 性能探针。
+- **故障注入实跑**（隔离 release+dev-hooks、受控合成底、gate5-config 九卡+Dock 10 表面，14s）：四种注入均按预期回退经典并在 5s 退避后恢复（消费端硬错误先走 3s 宽限），最终均 `surfaces_registered=10 / surface_renders=10 / healthy=true / fallback_surfaces=0 / last_error 空 / cur_interval_ms=1000`。
+- **性能实测（最终）**：
+  - 口径修正：首轮 GPU p95 8.73ms 是 `End(t1)` 未立即 Flush 把帧间隔计入耗时；修正后与离屏微基准（Dock 1325×170 `surface_ps` p50 0.015/p95 0.056ms；1080p 两次高斯霜化 p50 0.401/p95 0.664ms）同量级。
+  - Dock 连续悬停 15s（`MC_DOCK_SWEEP=1`，68 渲染/83 样式更新）：运行线程 CPU 单拍 `p50=0.119 / p95=0.604 / max=3.705ms`（p95 <2.0ms）；GPU 液态 pass `p50=0.012 / p95=0.025 / max=2.058ms`（p95 <4.0ms；max 为首帧含 2 次霜化的 10 表面首渲）。
+  - 静置 30s（5s→23s 窗口）：`frames_arrived 90→109`（1.06/s，`cur_interval_ms 500→1000`）、`frames_changed 1→1`、`surface_renders 10→10`、`frost_blur_passes 2→2`、0 busy/0 回退/healthy；**渲染线程自身 CPU 62.5ms/18.006s = 0.347% 单核（≤0.5% 预算）**。进程整体九卡+Dock 约 8.6–11.2% 单核（classic 基线同样高：九卡约 63 次/s 重绘、主循环 busy 5.8–6.2%），§7.1 整应用 0.5% 绝对值属既有基线问题未达。
+  - 探针优化回归（每 900ms 换色 9s）：`frames_changed=10 / surface_renders=100 / frost_blur_passes=20 / healthy=true / fallback=0`，无漏检。
+- **壳真实托盘入口**：隔离 debug 壳（`MC_ALLOW_MULTI=1` + `enabled_roles=["menu"]` + `MC_TRAY_MENU_DEMO=2200,1200`）实跑真实 `WM_APP_TRAY → on_tray_callback → tray_icon_rect → toggle → run_blocking`：菜单表面模式运行时启动 → 真实托盘图标矩形锚点 `cx=1540 bottom=116` 168×76 DIP → 注册液态菜单并渲染（`renders=2 / blur_passes=2`）→ Esc 关闭注销（`registered=0 / fallback=0 / healthy=true`）→ 正常退出码 0；用户 release 实例仍在跑。`producer_timeouts=94` 为模态期 busy 重试（非失败）。入口为同路径消息模拟（非物理鼠标点击）。
+- **非 dev release 冒烟**：隔离 target 构建 `cargo build --release -p minicard-bin --locked`（不带 dev-hooks，不覆盖 `target/release` 正式产物）+ 受控合成底 + `gate5-config` 跑 10s：日志显示运行时启动与 10 表面共享采集，退出码 0，无回退/失败/线程退出；未做 release 像素实拍/观感。
+- **自动化**：core `liquid_glass` 22 passed；shell `liquid::runtime` 1 passed、GPU golden `liquid::tests` 7 passed / 1 ignored（手动性能探针实跑 1 passed）；bin `liquid_host` 8 passed；mini-card `tray_menu_native` 8 passed / 1 ignored；release `cargo check` 0 warning；dev-hooks / mini-card check 通过；未重跑全量 `cargo xtask test`。
+- **证据**：[Gate 3–6 工程加固轮](../evidence/liquid-glass-gate3-6-hardening/README.md)（注入日志与统计、微基准/交互/静置性能统计、探针回归、壳托盘日志、release 冒烟日志）。下一步：继续非视觉门槛（30 分钟 soak、DPI/多屏、动态高度实拍、独立复验）与既有九卡动画基线降频；视觉观感/参数标定按用户指示留到最后统一调整。
+
+### 当前进度（2027-01-01 回填 · Gate 7 主界面预览第一轮 + Gate 8 收口/发布准备）
+
+**一句话**：按用户「一直做到 Gate7/8 做完」推进：Gate 7 主界面预览第一轮落地（`preview` 角色、主窗实色不变、Desk 卡堆/Dock 预览条同源液态、关闭角色仍经典、隔离 debug 壳首帧经典→后继液态对比帧/统计/指针交互实证）；Gate 8 收口/发布准备完成文档、清理审计、灰度与回退策略、性能/门禁汇总。**真实壁纸/视频人工观感、30 分钟 soak、DPI/多屏、物理鼠标/IME、独立复验仍未做，Gate 3–7 未完全关门，Gate 8 未宣称生产液态完成/未发布；默认仍 `classic`，改动未 commit，用户 release 实例/%APPDATA% 未动。**
+
+- **Gate 7 改动**：core `SurfaceRole::Preview`（与 Card 同配方，serde `"preview"`）；`Gfx` 多预览消费者 `bind_preview_liquid/draw_preview_liquid`（复用 `pump_liquid_consumer` keyed mutex/回退逻辑，成功铺上时 `card_chrome`/Dock `paint_inner` 跳过经典 veil，失败逐卡保持经典）；mainui 预览 key + `paint_card`/Dock 预览条铺液态钩子；壳进程 `native_main/preview_liquid.rs` 宿主（Desk 最多 3 张可见卡 `Preview+CardDensity`、Dock 预览条 `Dock`；偏移/主题/密度走 `update_style`，仅纹理尺寸重建；指针 `set_interaction`；40ms timer 只在 serial/fallback 更新时重画；隐藏/离开预览页/关闭角色停运行时并恢复主窗 WDA）；`tray_menu_native` 壳运行时作用域 `MenuOnly`/`PreviewAll` 协调（菜单模态期不切换，5s 退避）。
+- **Gate 7 实证**（隔离 debug 壳 + 非产品合成底主窗帧，不碰用户配置）：Desk 页期望 2 个预览表面，`frames_arrived=12/changed=1/surface_renders=2/frost=1/producer_timeouts=0/healthy=true/fallback=0`，主窗首帧经典→后继液态（`desk_classic_first_frame.png`→`desk_liquid_frame.png`，另归档 336×168 纯液态卡纹理）；Dock 页（`MC_MAINUI_PAGE=dock`）1 个表面 `surface_renders=1/frost=1/healthy=true/fallback=0`（`dock_classic_first_frame.png`→`dock_liquid_frame.png`）；指针 `WM_MOUSEMOVE` 注入 5 点 `interaction_updates=10/surface_renders=53`；关闭 `preview` 角色（`enabled_roles=["card"]`）无预览运行时/统计，主窗经典路径不变；真实桌面会话复跑 2 次出帧正常（仅统计入库）。**已知边界**：`PreviewAll` 的 WDA 为窗口级全局属性，预览开启且主窗可见期间 live 的 WGC 也看不到主窗（停预览/隐藏/离开预览页恢复），需最终验收确认。
+- **Gate 8 收口/准备**：dev 探针/配方/落盘/台架钩子全部仅 debug/dev-hooks/测试；隔离非 dev release 构建与字符串扫描审计（结果见 Gate 8 记录）；根 README 增补可选液态玻璃配置/回退与限制说明；`docs/development.md` 记录 `preview` 角色/壳运行时作用域；性能/回退报告、灰度顺序 `card → dock → panel → menu → preview`、许可清单（无新增第三方依赖/独立实现）与证据索引汇总于 [Gate 8 记录](../evidence/liquid-glass-gate8/README.md)。未改版本号/未打包/未发布/未 commit。
+- **自动化**：core `liquid_glass` 22 passed；mainui `liquid_preview_keys` 1 passed；shell GPU golden `liquid::tests` 7 passed / 1 ignored；bin `liquid_host` 8 passed；mini-card `tray_menu_native` 8 passed / 1 ignored；release check 0 warning；未重跑全量 `cargo xtask test`（既有环境探针）。
+- **仍未关门/发布前外部验收**：真实壁纸/照片/视频人工观感与可读性（按用户指示留最后）、30 分钟 soak、DPI/多屏/混合 DPI、真实鼠标/IME/滚动/失焦、动态高度补间逐帧、release 像素实拍、独立复验、`cargo xtask test` 环境探针清理；整应用 0.5% 静置绝对值受既有九卡动画基线拖累未达；Gate 7 WDA 边界待确认。
 
 ## 3. 分阶段执行
 

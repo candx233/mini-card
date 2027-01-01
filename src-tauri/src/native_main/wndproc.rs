@@ -170,6 +170,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     let _ = (*p).paint();
                 } else if wp.0 == 2 {
                     (*p).data_tick(hwnd);
+                } else if wp.0 == super::preview_liquid::PREVIEW_TIMER {
+                    (*p).preview_liquid_tick();
                 }
             }
             LRESULT(0)
@@ -186,6 +188,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 nm.reposition_edit();
                 if !IsIconic(hwnd).as_bool() {
                     nm.save_bounds();
+                }
+                // Gate 7：主窗移动后预览表面屏幕坐标跟着变，重画让宿主 update_style 更新 offset。
+                if nm.preview_liquid_is_engaged() && !IsIconic(hwnd).as_bool() {
+                    let _ = nm.paint();
                 }
             }
             LRESULT(0)
@@ -334,6 +340,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 let x = (lp.0 & 0xffff) as i16 as f32 * 96.0 / dpi;
                 let y = ((lp.0 >> 16) & 0xffff) as i16 as f32 * 96.0 / dpi;
                 nm.mouse = (x, y);
+                // Gate 7：同一张预览卡内移动也要更新指针位置，驱动预览液态表面的湿润光斑/高光。
+                nm.preview_liquid_pointer_moved();
                 let strip = nm.is_scroll_strip(x, y);
                 if strip != nm.scroll_strip_hot {
                     nm.scroll_strip_hot = strip;
@@ -356,6 +364,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             if !p.is_null() {
                 let nm = &mut *p;
                 nm.tracking_mouse = false;
+                nm.preview_liquid_pointer_left();
                 if nm.hover.is_some() {
                     nm.hover = None;
                     nm.state.hover = None;
@@ -463,6 +472,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 (*p).save_bounds();
             }
             if Config::load().settings.close_to_tray {
+                if !p.is_null() {
+                    // Gate 7：主窗隐藏即释放 PreviewAll 运行时（停 WGC/恢复主窗 WDA），下次显示重建。
+                    (*p).preview_liquid_shutdown();
+                }
                 let _ = ShowWindow(hwnd, SW_HIDE);
             } else {
                 // 统一退出入口（异步投到壳窗）：不在此 WndProc 里忙等绘制进程。
@@ -491,6 +504,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), 2);
             if !p.is_null() {
+                (*p).preview_liquid_shutdown();
                 let _ = Box::from_raw(p);
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }

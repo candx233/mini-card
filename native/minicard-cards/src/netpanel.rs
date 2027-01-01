@@ -748,8 +748,12 @@ fn paint_inner(
 ) -> Result<()> {
     let height = v.height.max(1.0);
     let full = D2D_RECT_F { left: 0.0, top: 0.0, right: PANEL_W, bottom: height };
-    set_color(g, pal.veil)?;
-    fill_round(g, full, RADIUS)?;
+    // Gate 6：液态帧已铺整块玻璃，经典 veil/描边让位；未挂接/回退时逐像素不变。
+    let liquid = g.liquid_frame_active();
+    if !liquid {
+        set_color(g, pal.veil)?;
+        fill_round(g, full, RADIUS)?;
+    }
 
     let pages = (|| -> Result<()> {
         g.push_clip_round(full, RADIUS)?;
@@ -791,19 +795,21 @@ fn paint_inner(
     })();
     pages?;
 
-    // 描边（与卡片/音频面板同一口径，落整像素，跟随当前显示高度）。
-    set_color(g, pal.border)?;
-    stroke_round(
-        g,
-        D2D_RECT_F {
-            left: full.left + 0.5,
-            top: full.top + 0.5,
-            right: full.right - 0.5,
-            bottom: full.bottom - 0.5,
-        },
-        (RADIUS - 0.5).max(0.0),
-        1.0,
-    )?;
+    // 描边（与卡片/音频面板同一口径，落整像素，跟随当前显示高度）；液态帧让位。
+    if !liquid {
+        set_color(g, pal.border)?;
+        stroke_round(
+            g,
+            D2D_RECT_F {
+                left: full.left + 0.5,
+                top: full.top + 0.5,
+                right: full.right - 0.5,
+                bottom: full.bottom - 0.5,
+            },
+            (RADIUS - 0.5).max(0.0),
+            1.0,
+        )?;
+    }
     Ok(())
 }
 

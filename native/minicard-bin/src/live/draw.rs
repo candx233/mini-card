@@ -68,27 +68,32 @@ pub(super) fn paint_status(
             right: w,
             bottom: h,
         };
-        set_color(g, pal.veil)?;
-        fill_round(g, full, t.radius)?;
-        set_color(
-            g,
-            if g.hover.is_some() {
-                pal.fg30
-            } else {
-                pal.border
-            },
-        )?;
-        stroke_round(
-            g,
-            D2D_RECT_F {
-                left: 0.5,
-                top: 0.5,
-                right: w - 0.5,
-                bottom: h - 0.5,
-            },
-            (t.radius - 0.5).max(0.0),
-            1.0,
-        )?;
+        if !g.liquid_frame_active() {
+            // 经典路径：白/黑纱 + 1px 描边。液态帧激活时 `g.begin()` 已铺整块液态材质
+            // （吸收/霜化/水线由 shader 产出），与 `paint_card_chrome` 同口径跳过 veil/描边，
+            // 否则「等待数据…/数据异常」整卡状态会把液态底洗回灰白纱。
+            set_color(g, pal.veil)?;
+            fill_round(g, full, t.radius)?;
+            set_color(
+                g,
+                if g.hover.is_some() {
+                    pal.fg30
+                } else {
+                    pal.border
+                },
+            )?;
+            stroke_round(
+                g,
+                D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: w - 0.5,
+                    bottom: h - 0.5,
+                },
+                (t.radius - 0.5).max(0.0),
+                1.0,
+            )?;
+        }
 
         let box_w = (w - 2.0 * t.pad_lr).max(0.0);
         let box_h = (h - 2.0 * t.pad_tb).max(0.0);

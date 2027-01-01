@@ -563,6 +563,9 @@ pub fn paint_content(
     g.push_clip_round(d(stage.x, stage.y, stage.w, stage.h), theme::R_PANEL)?;
     // 预览内部叠缩放/平移；必须把正文显示偏移一起合入再恢复，否则预览停在旧位置。
     g.set_anim_transform((0.0, 0.0), lay.scale, 0.0, (lay.origin.0, lay.origin.1 + outer_dy));
+    // Gate 7：Dock 页预览条铺同源液态底（逻辑坐标 = Dock token 的 bar；纹理按显示后的物理像素生成）。
+    // 成功时 `liquid_frame_active()` 为真，`paint_inner` 自动跳过经典 veil/描边；回退时保持经典。
+    g.draw_preview_liquid(crate::preview::LIQUID_KEY_DOCK, lay.geo.bar);
     let ph_net = minicard_core::sysstatus::NetState::Wifi { ssid: None };
     let ph_power = minicard_core::sysstatus::PowerState {
         has_battery: Some(true),

@@ -8,7 +8,8 @@
 //!     → 窗口 `Gfx::attach_liquid(channel)` 在 `Gfx::begin()` 里消费并 D2D 绘制（前景文字仍由原绘制层负责）
 //!
 //! 空闲门控：WGC 在桌面静止时仍持续送帧（Gate 0 实测），且本窗 Present 会触发 WGC 再送帧；
-//! 用 `SetMinUpdateInterval` 自适应节流（静置 500ms / 变化后 2s 内 16ms）+ 探针摘要判定内容是否变化：
+//! 用 `SetMinUpdateInterval` 自适应节流（变化后 2s 内 16ms / 静置 500ms / 静置满 5s 后 1000ms）
+//! + 探针摘要判定内容是否变化：
 //! 未变化 → 不跑霜化/表面 pass、不递增 serial → `Gfx` 不重绘 → 打断自激环。
 //! 探针只回读 64×36 个派生摘要格（判断变化用），**不读回画面像素原文、不落盘/日志**；这是对
 //! 方案 §4.2「生产关闭读回」的唯一最小例外，已记录在 Gate 3 证据里。
@@ -19,8 +20,8 @@
 
 use super::*;
 use minicard_core::liquid_glass::{
-    self as lg, MaterialMode, OpticsRecipe, QualityTier, ShaderUniforms, SurfaceFrame,
-    SurfacePolicy, SurfaceRole,
+    self as lg, CardDensity, MaterialMode, OpticsRecipe, QualityTier, ShaderUniforms,
+    SurfaceFrame, SurfacePolicy, SurfaceRole,
 };
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,7 +30,8 @@ use std::time::{Duration, Instant};
 use windows::core::{Interface, BOOL};
 use windows::Foundation::{TypedEventHandler, TimeSpan};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
+    GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -79,7 +81,11 @@ const PROBE_H: u32 = 36;
 const PROBE_MAX_CELL_THRESHOLD: f32 = 0.05;
 const PROBE_MEAN_THRESHOLD: f32 = 0.002;
 /// 静置节流 / 变化后的实时节拍（毫秒）；Gate 0 实测 500ms ≈ 2 次/s 回调。
+/// 静置满 `DEEP_IDLE_AFTER` 后进一步降到 1000ms（1 次/s，仍 ≤ 预算 2 次/s），把 WGC 回调/探针
+/// 回读的静置 CPU 开销减半；有任何桌面变化/交互立刻回到 16ms 活跃档（2s 后再回落 500ms）。
 const IDLE_INTERVAL_MS: i64 = 500;
+const DEEP_IDLE_INTERVAL_MS: i64 = 1000;
+const DEEP_IDLE_AFTER: Duration = Duration::from_secs(5);
 const ACTIVE_INTERVAL_MS: i64 = 16;
 
 /// 窗口侧消费句柄：`Gfx::attach_liquid` 持有它；字段都是同进程共享的安全原语。
@@ -100,6 +106,8 @@ pub struct SurfaceChannel {
 }
 
 /// 注册一个液态表面的参数（角色/材质/策略/质量档/强度 + 物理几何）。
+///
+/// `w_px × h_px` 是运行时产出的共享纹理尺寸（不一定等于窗口尺寸，见 `offset_px`）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiquidSurfaceSpec {
     pub role: SurfaceRole,
@@ -111,13 +119,32 @@ pub struct LiquidSurfaceSpec {
     pub scale: f32,
     pub w_px: u32,
     pub h_px: u32,
+    /// `role == Card` 时的九卡密度分档（Gate 4）；`None` 用角色基准配方。
+    pub card_density: Option<CardDensity>,
+    /// 液态纹理左上角相对窗口左上角的偏移（物理 px）；整窗表面 = `[0, 0]`。
+    /// Dock 这类「窗口含大片预留、玻璃只是底部一条」的表面用它定位条区域；Gate 6 动态高度
+    /// 面板用负偏移把固定最大高度纹理底边对齐当前窗口底边 —— 与 `active_rect_px` 一样可经
+    /// `update_style` 逐帧更新，不重建共享纹理。
+    pub offset_px: [i32; 2],
+    /// 输出纹理内的实际圆角表面矩形 `[left, top, right, bottom]`（纹理局部物理 px）；
+    /// `None` = 整张纹理（卡片/面板/菜单）。Dock 的条宽随悬停动画在固定最大宽纹理内变化，
+    /// 该矩形经 `update_style` 更新（样式项，不重建纹理）。
+    pub active_rect_px: Option<[f32; 4]>,
+    /// 着色采样相对窗口位置的下移量（物理 px）；Dock 自动避让根偏移滑出时背景采样跟着走
+    /// （样式项，经 `update_style` 更新）。整窗表面 = `[0.0, 0.0]`。
+    pub capture_shift_px: [f32; 2],
 }
 
 impl LiquidSurfaceSpec {
     /// 基础配方（**不**乘 intensity）：intensity 只由 `ShaderUniforms::from_recipe` 统一应用一次，
     /// 否则非默认 intensity 会被平方缩放（独立验收发现）。
     fn recipe(&self) -> OpticsRecipe {
-        lg::recipe(self.role, self.mode, self.policy, self.tier)
+        match (self.role, self.card_density) {
+            (SurfaceRole::Card | SurfaceRole::Preview, Some(density)) => {
+                lg::recipe_for_card_density(density, self.mode, self.policy, self.tier)
+            }
+            _ => lg::recipe(self.role, self.mode, self.policy, self.tier),
+        }
     }
 }
 
@@ -127,7 +154,15 @@ pub struct LiquidRuntimeStats {
     pub frames_arrived: u64,
     pub frames_changed: u64,
     pub surface_renders: u64,
+    /// 当前注册在运行时里的液态表面数（Gate 4 九卡应为 9；加 Dock 为 10）。
+    pub surfaces_registered: usize,
     pub idle_frames_skipped: u64,
+    /// 实际执行的高斯霜化 pass 次数（按 σ 分组复用：九卡共享 1 次；Dock 不同 σ 再加 1 次）。
+    pub frost_blur_passes: u64,
+    /// 宿主 `update_style` 实际更新并标脏的次数（含 Dock 活动条矩形/滑移采样偏移更新）。
+    pub style_updates: u64,
+    /// `set_interaction` 实际变化并标脏的次数（Dock 指针/按压/拖拽）。
+    pub interaction_updates: u64,
     /// 生产端拿不到 key=0（上一帧已产出但消费端尚未取走）而延后重试的次数：busy，不是失败。
     pub producer_timeouts: u64,
     pub healthy: bool,
@@ -141,6 +176,9 @@ struct Status {
     frames_changed: u64,
     surface_renders: u64,
     idle_frames_skipped: u64,
+    frost_blur_passes: u64,
+    style_updates: u64,
+    interaction_updates: u64,
     producer_timeouts: u64,
     last_error: String,
 }
@@ -159,6 +197,9 @@ struct Slot {
     scale: f32,
     w_px: u32,
     h_px: u32,
+    offset_px: [i32; 2],
+    active_rect_px: Option<[f32; 4]>,
+    capture_shift_px: [f32; 2],
     dirty: bool,
     ever_rendered: bool,
     pointer_px: [f32; 2],
@@ -168,17 +209,20 @@ struct Slot {
 }
 
 impl Slot {
-    fn make_uniforms(&self, rect: &RECT, monitor_origin: [i32; 2], monitor_size: [u32; 2]) -> ShaderUniforms {
+    /// `surface_rect` 是纹理在屏幕上的静态矩形（窗口矩形 + `offset_px`）；
+    /// 采样原点再加上 Dock 滑移用的 `capture_shift_px`。
+    fn make_uniforms(&self, surface_rect: &RECT, monitor_origin: [i32; 2], monitor_size: [u32; 2]) -> ShaderUniforms {
         let mut frame = SurfaceFrame::new(
             [self.w_px as f32, self.h_px as f32],
             self.radius_dip * self.scale,
             [
-                (rect.left - monitor_origin[0]) as f32,
-                (rect.top - monitor_origin[1]) as f32,
+                (surface_rect.left - monitor_origin[0]) as f32 + self.capture_shift_px[0],
+                (surface_rect.top - monitor_origin[1]) as f32 + self.capture_shift_px[1],
             ],
             [monitor_size[0] as f32, monitor_size[1] as f32],
             self.scale,
         );
+        frame.active_rect_px = self.active_rect_px;
         frame.pointer_px = self.pointer_px;
         frame.pointer_on = self.pointer_on;
         frame.hover = self.hover;
@@ -218,7 +262,11 @@ impl Shared {
             frames_arrived: st.frames_arrived,
             frames_changed: st.frames_changed,
             surface_renders: st.surface_renders,
+            surfaces_registered: 0,
             idle_frames_skipped: st.idle_frames_skipped,
+            frost_blur_passes: st.frost_blur_passes,
+            style_updates: st.style_updates,
+            interaction_updates: st.interaction_updates,
             producer_timeouts: st.producer_timeouts,
             healthy: self.healthy.load(Ordering::Acquire),
             fallback_surfaces: 0,
@@ -226,6 +274,7 @@ impl Shared {
         };
         let mut out = stamp(&s);
         if let Ok(slots) = self.slots.lock() {
+            out.surfaces_registered = slots.len();
             out.fallback_surfaces = slots
                 .iter()
                 .filter(|s| s.channel.fallback.load(Ordering::Acquire))
@@ -251,7 +300,26 @@ pub struct LiquidGlassRuntime {
 
 impl LiquidGlassRuntime {
     /// 启动中央 D3D11 + HLSL + WGC 主屏采集 + 渲染线程。失败返回原因（调用方继续经典背板）。
+    ///
+    /// 启动前与运行期（每 200ms）对**本进程全部可见顶层窗**设
+    /// `WDA_EXCLUDEFROMCAPTURE`，保证 WGC 捕获结果不含自有窗（live 进程的卡片/Dock/面板）；
+    /// 捕获/自采样防护以这一条为默认。
     pub fn start() -> std::result::Result<Self, String> {
+        Self::start_with(true)
+    }
+
+    /// 只给「按需临时表面」（壳进程托盘菜单）用的启动方式：不批量排除本进程全部窗口，
+    /// 只在 `register()` 为新表面逐个设 WDA。避免壳进程把常驻主界面也永久排除出捕获
+    /// （否则 live 进程的卡片背景会看不到主窗口；托盘菜单仍然被排除、不污染截图/WGC）。
+    pub fn start_for_menus() -> std::result::Result<Self, String> {
+        Self::start_with(false)
+    }
+
+    fn start_with(exclude_all_own: bool) -> std::result::Result<Self, String> {
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        if inject::start_fails() {
+            return Err("注入故障：液态运行时启动失败（one-shot，5s 后重试应恢复）".into());
+        }
         let device = create_central_device()?;
         let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
         let mut mi = MONITORINFOEXW::default();
@@ -282,7 +350,7 @@ impl LiquidGlassRuntime {
         let shared_thread = shared.clone();
         let thread = std::thread::Builder::new()
             .name("mc-liquid".into())
-            .spawn(move || render_thread(shared_thread))
+            .spawn(move || render_thread(shared_thread, exclude_all_own))
             .map_err(|e| format!("启动液态渲染线程失败: {e}"))?;
         // 等线程初始化（含 WGC 会话启动）完成，超时 5s
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -327,6 +395,10 @@ impl LiquidGlassRuntime {
     pub fn register(&self, hwnd: HWND, spec: LiquidSurfaceSpec) -> std::result::Result<Arc<SurfaceChannel>, String> {
         if spec.w_px == 0 || spec.h_px == 0 {
             return Err("表面尺寸为 0".into());
+        }
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        if inject::register_fails() {
+            return Err("注入故障：液态表面注册失败（one-shot，5s 后重试应恢复）".into());
         }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: spec.w_px,
@@ -387,6 +459,9 @@ impl LiquidGlassRuntime {
             scale: spec.scale,
             w_px: spec.w_px,
             h_px: spec.h_px,
+            offset_px: spec.offset_px,
+            active_rect_px: spec.active_rect_px,
+            capture_shift_px: spec.capture_shift_px,
             dirty: true,
             ever_rendered: false,
             pointer_px: [0.0, 0.0],
@@ -408,7 +483,15 @@ impl LiquidGlassRuntime {
                 s.intensity = spec.intensity;
                 s.radius_dip = spec.radius_dip;
                 s.scale = spec.scale;
+                // Gate 5/6：活动条/活动面板矩形（Dock 悬停展开、面板动态高度）、纹理相对窗口偏移
+                // 与滑移采样偏移都是样式项，不重建纹理。
+                s.offset_px = spec.offset_px;
+                s.active_rect_px = spec.active_rect_px;
+                s.capture_shift_px = spec.capture_shift_px;
                 s.dirty = true;
+                if let Ok(mut st) = self.shared.stats.lock() {
+                    st.style_updates += 1;
+                }
             }
         }
         self.shared.signal();
@@ -424,6 +507,9 @@ impl LiquidGlassRuntime {
         hover: f32,
         press: f32,
     ) {
+        // 只有真的变化才 signal：宿主每拍调用时若值没变仍 signal，会让渲染线程在静置时被
+        // 无意义唤醒（并让 busy 表面空转计数），破坏静置零唤醒预算。
+        let mut changed_any = false;
         if let Ok(mut slots) = self.shared.slots.lock() {
             if let Some(s) = slots.iter_mut().find(|s| Arc::ptr_eq(&s.channel, channel)) {
                 let changed = (s.pointer_px[0] - pointer_px[0]).abs() > 0.25
@@ -437,10 +523,16 @@ impl LiquidGlassRuntime {
                     s.hover = hover;
                     s.press = press;
                     s.dirty = true;
+                    changed_any = true;
+                    if let Ok(mut st) = self.shared.stats.lock() {
+                        st.interaction_updates += 1;
+                    }
                 }
             }
         }
-        self.shared.signal();
+        if changed_any {
+            self.shared.signal();
+        }
     }
 
     /// 撤销表面：从注册表移除并让旧通道回退（Gfx 若还挂着会停铺液态，露出经典背板）。
@@ -554,6 +646,308 @@ fn raw_release(mx: &IDXGIKeyedMutex, key: u64) -> windows::core::HRESULT {
 
 fn is_timeout(hr: windows::core::HRESULT) -> bool {
     hr == windows::core::HRESULT(0x102) || hr == windows::core::HRESULT(1) || hr == DXGI_ERROR_WAIT_TIMEOUT
+}
+
+// ───────────────────────────── Gate 3–6 工程加固（仅 debug / dev-hooks） ─────────────────────────────
+//
+// 1) 故障注入：`MC_LIQUID_INJECT`（每个进程只触发一次 one-shot，验证「失败→整类回退经典→5s 重试→恢复」）：
+//    - `start-fail-once`        首次 start_with 直接 Err
+//    - `register-fail-once`     首次 register 返回 Err
+//    - `die-after-renders:N`    运行中累计渲染 N 个表面后模拟运行线程失败（健康检查→回退→重试）
+//    - `consumer-fail-once`     首次表面渲染完成后给该表面置 consumer_failed（3s 硬错误宽限→重建）
+// 2) 性能计数（`MC_LIQUID_PERF=1`）：D3D11 timestamp query 量每帧液态全部 GPU pass（霜化+表面着色）
+//    耗时，并记录渲染线程单拍 CPU 工作时长；只写进 dump 的 stats.txt，不参与生产逻辑/不落盘画面。
+
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+mod inject {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Inject {
+        StartFailOnce,
+        RegisterFailOnce,
+        DieAfterRenders(u64),
+        ConsumerFailOnce,
+    }
+
+    pub enum AfterRender {
+        None,
+        ConsumerFail,
+        Die(&'static str),
+    }
+
+    pub fn parse(spec: &str) -> Option<Inject> {
+        let spec = spec.trim();
+        match spec {
+            "start-fail-once" => Some(Inject::StartFailOnce),
+            "register-fail-once" => Some(Inject::RegisterFailOnce),
+            "consumer-fail-once" => Some(Inject::ConsumerFailOnce),
+            _ => {
+                let n = spec.strip_prefix("die-after-renders:")?.trim().parse::<u64>().ok()?;
+                Some(Inject::DieAfterRenders(n.max(1)))
+            }
+        }
+    }
+
+    fn configured() -> Option<Inject> {
+        static CONFIG: OnceLock<Option<Inject>> = OnceLock::new();
+        *CONFIG.get_or_init(|| {
+            std::env::var("MC_LIQUID_INJECT").ok().and_then(|s| parse(&s))
+        })
+    }
+
+    static FIRED: AtomicBool = AtomicBool::new(false);
+    fn fire_once() -> bool {
+        !FIRED.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn start_fails() -> bool {
+        matches!(configured(), Some(Inject::StartFailOnce)) && fire_once()
+    }
+
+    pub fn register_fails() -> bool {
+        matches!(configured(), Some(Inject::RegisterFailOnce)) && fire_once()
+    }
+
+    pub fn after_render(rendered: u64) -> AfterRender {
+        match configured() {
+            Some(Inject::DieAfterRenders(n)) if rendered >= n && fire_once() => {
+                AfterRender::Die("注入故障：运行线程在渲染若干表面后模拟失败 → 回退经典")
+            }
+            Some(Inject::ConsumerFailOnce) if rendered >= 1 && fire_once() => AfterRender::ConsumerFail,
+            _ => AfterRender::None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_injection_specs_and_rejects_unknown() {
+            assert_eq!(parse("start-fail-once"), Some(Inject::StartFailOnce));
+            assert_eq!(parse(" register-fail-once "), Some(Inject::RegisterFailOnce));
+            assert_eq!(parse("consumer-fail-once"), Some(Inject::ConsumerFailOnce));
+            assert_eq!(parse("die-after-renders:3"), Some(Inject::DieAfterRenders(3)));
+            assert_eq!(parse("die-after-renders:0"), Some(Inject::DieAfterRenders(1)));
+            assert_eq!(parse("die-after-renders:abc"), None);
+            assert_eq!(parse("unknown"), None);
+            assert_eq!(parse(""), None);
+        }
+    }
+}
+
+mod perf {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Query, D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_QUERY_DATA_TIMESTAMP_DISJOINT,
+        D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT,
+    };
+
+    const POOL: usize = 8;
+
+    struct QuerySet {
+        disjoint: ID3D11Query,
+        t0: ID3D11Query,
+        t1: ID3D11Query,
+        in_flight: bool,
+        record: bool,
+    }
+
+    /// `MC_LIQUID_PERF=1` 时启用；D3D11 timestamp query 异步回读上一拍已完成的 GPU 耗时。
+    pub struct PerfTracker {
+        enabled: bool,
+        pool: Vec<QuerySet>,
+        next: usize,
+        #[cfg_attr(not(any(debug_assertions, feature = "dev-hooks")), allow(dead_code))]
+        gpu_samples: Vec<f32>,
+        #[cfg_attr(not(any(debug_assertions, feature = "dev-hooks")), allow(dead_code))]
+        pub cpu_samples: Vec<f32>,
+    }
+
+    impl PerfTracker {
+        pub fn new(device: &ID3D11Device) -> Self {
+            // 仅 debug / dev-hooks 允许启用；正式 release 连环境变量字符串都不编入。
+            #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+            let enabled = std::env::var_os("MC_LIQUID_PERF").is_some();
+            #[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+            let enabled = false;
+            let mut pool = Vec::new();
+            if enabled {
+                for _ in 0..POOL {
+                    if let (Some(disjoint), Some(t0), Some(t1)) = (
+                        make_query(device, D3D11_QUERY_TIMESTAMP_DISJOINT),
+                        make_query(device, D3D11_QUERY_TIMESTAMP),
+                        make_query(device, D3D11_QUERY_TIMESTAMP),
+                    ) {
+                        pool.push(QuerySet {
+                            disjoint,
+                            t0,
+                            t1,
+                            in_flight: false,
+                            record: false,
+                        });
+                    }
+                }
+            }
+            let enabled = enabled && pool.len() == POOL;
+            Self {
+                enabled,
+                pool,
+                next: 0,
+                gpu_samples: Vec::new(),
+                cpu_samples: Vec::new(),
+            }
+        }
+
+        pub fn begin(&mut self, ctx: &ID3D11DeviceContext) -> Option<usize> {
+            if !self.enabled {
+                return None;
+            }
+            let mut picked = None;
+            for k in 0..self.pool.len() {
+                let i = (self.next + k) % self.pool.len();
+                if !self.pool[i].in_flight {
+                    picked = Some(i);
+                    break;
+                }
+            }
+            let i = picked?;
+            let s = &self.pool[i];
+            unsafe {
+                ctx.Begin(&s.disjoint);
+                // D3D11 timestamp query 用 End 打点（不是 Begin/End 对）。
+                ctx.End(&s.t0);
+            }
+            Some(i)
+        }
+
+        pub fn end(&mut self, ctx: &ID3D11DeviceContext, idx: usize, record: bool) {
+            let s = &mut self.pool[idx];
+            unsafe {
+                ctx.End(&s.t1);
+                ctx.End(&s.disjoint);
+                // 必须立即 Flush：否则 End(t1) 会留在驱动命令缓冲里，等下一拍别的命令才提交，
+                // GPU 时间戳会把中间的等待（帧间隔/重试）算进 pass 耗时（曾把 0.02ms 误报成 4.7ms）。
+                ctx.Flush();
+            }
+            s.record = record;
+            s.in_flight = true;
+            self.next = (idx + 1) % self.pool.len();
+        }
+
+        /// 异步非阻塞回读（DONOTFLUSH）：查询完成才取数，未完成下一拍再看。
+        pub fn poll(&mut self, ctx: &ID3D11DeviceContext) {
+            if !self.enabled {
+                return;
+            }
+            for s in &mut self.pool {
+                if !s.in_flight {
+                    continue;
+                }
+                unsafe {
+                    let mut d: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT = std::mem::zeroed();
+                    if !raw_get_data(
+                        ctx,
+                        &s.disjoint,
+                        &mut d as *mut _ as *mut c_void,
+                        std::mem::size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>() as u32,
+                    ) {
+                        continue;
+                    }
+                    let mut t0 = 0u64;
+                    let mut t1 = 0u64;
+                    if !raw_get_data(ctx, &s.t0, &mut t0 as *mut _ as *mut c_void, 8)
+                        || !raw_get_data(ctx, &s.t1, &mut t1 as *mut _ as *mut c_void, 8)
+                    {
+                        continue;
+                    }
+                    s.in_flight = false;
+                    if s.record && !d.Disjoint.as_bool() && d.Frequency > 0 && t1 >= t0 {
+                        let ms = (t1 - t0) as f64 * 1000.0 / d.Frequency as f64;
+                        self.gpu_samples.push(ms as f32);
+                    }
+                }
+            }
+        }
+
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        pub fn summary(
+            &self,
+            st: &LiquidRuntimeStats,
+            cur_interval_ms: Option<i64>,
+            thread_cpu_ms: f64,
+        ) -> String {
+            let mut out = format!(
+                "frames_arrived={}\nframes_changed={}\nsurface_renders={}\nsurfaces_registered={}\nidle_frames_skipped={}\nfrost_blur_passes={}\nstyle_updates={}\ninteraction_updates={}\nproducer_timeouts={}\nhealthy={}\nfallback_surfaces={}\n",
+                st.frames_arrived,
+                st.frames_changed,
+                st.surface_renders,
+                st.surfaces_registered,
+                st.idle_frames_skipped,
+                st.frost_blur_passes,
+                st.style_updates,
+                st.interaction_updates,
+                st.producer_timeouts,
+                st.healthy,
+                st.fallback_surfaces,
+            );
+            if let Some(ms) = cur_interval_ms {
+                out.push_str(&format!("cur_interval_ms={ms}\n"));
+            }
+            out.push_str(&format!("last_error={}\n", st.last_error));
+            out.push_str(&format!("runtime_thread_cpu_ms={thread_cpu_ms:.3}\n"));
+            out.push_str("perf_enabled=");
+            out.push_str(if self.enabled { "true\n" } else { "false\n" });
+            let stats = |name: &str, samples: &[f32]| -> String {
+                if samples.is_empty() {
+                    return format!("perf_{name}_samples=0\nperf_{name}_p50_ms=0\nperf_{name}_p95_ms=0\nperf_{name}_max_ms=0\n");
+                }
+                let mut v = samples.to_vec();
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let p = |q: f32| v[((v.len() - 1) as f32 * q) as usize];
+                format!(
+                    "perf_{name}_samples={}\nperf_{name}_p50_ms={:.3}\nperf_{name}_p95_ms={:.3}\nperf_{name}_max_ms={:.3}\n",
+                    v.len(),
+                    p(0.50),
+                    p(0.95),
+                    v[v.len() - 1]
+                )
+            };
+            out.push_str(&stats("gpu", &self.gpu_samples));
+            out.push_str(&stats("cpu", &self.cpu_samples));
+            out
+        }
+    }
+
+    fn make_query(
+        device: &ID3D11Device,
+        kind: windows::Win32::Graphics::Direct3D11::D3D11_QUERY,
+    ) -> Option<ID3D11Query> {
+        let desc = D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 };
+        let mut q: Option<ID3D11Query> = None;
+        unsafe { device.CreateQuery(&desc, Some(&mut q)).ok()? };
+        q
+    }
+
+    fn raw_get_data(
+        ctx: &ID3D11DeviceContext,
+        q: &ID3D11Query,
+        data: *mut c_void,
+        size: u32,
+    ) -> bool {
+        unsafe {
+            let hr = (Interface::vtable(ctx).GetData)(
+                Interface::as_raw(ctx),
+                Interface::as_raw(q),
+                data,
+                size,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+            );
+            hr.0 == 0
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -810,6 +1204,77 @@ fn setup_thread_gpu(shared: &Arc<Shared>) -> std::result::Result<(ThreadGpu, Cap
     Ok((gpu, capture))
 }
 
+/// 用指定 SRV 跑一次 64×36 变化探针，返回 `Some((changed, proxy))`；Map 失败返回 `None`。
+fn probe_from_srv(
+    gpu: &ThreadGpu,
+    src: &ID3D11ShaderResourceView,
+    monitor_size: [u32; 2],
+    prev: Option<&[[f32; 3]]>,
+) -> Option<(bool, Vec<[f32; 3]>)> {
+    let mut pb = [0u8; 16];
+    put4(
+        &mut pb,
+        0,
+        [
+            PROBE_W as f32,
+            PROBE_H as f32,
+            monitor_size[0] as f32,
+            monitor_size[1] as f32,
+        ],
+    );
+    upload_cb(&gpu.ctx, &gpu.probe_cb, &pb);
+    draw_fs(
+        &gpu.ctx,
+        &gpu.vs,
+        &gpu.probe_ps,
+        &gpu.probe_cb,
+        &gpu.probe_rtv,
+        &[src.clone()],
+        &gpu.sampler,
+        PROBE_W,
+        PROBE_H,
+    );
+    unsafe { gpu.ctx.CopyResource(&gpu.probe_staging, &gpu.probe_tex) };
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    if unsafe { gpu.ctx.Map(&gpu.probe_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.is_err() {
+        return None;
+    }
+    let mut proxy: Vec<[f32; 3]> = Vec::with_capacity((PROBE_W * PROBE_H) as usize);
+    for y in 0..PROBE_H {
+        let row = unsafe {
+            std::slice::from_raw_parts(
+                (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize),
+                PROBE_W as usize * 16,
+            )
+        };
+        for x in 0..PROBE_W as usize {
+            let base = x * 16;
+            let f = |o: usize| f32::from_le_bytes(row[base + o..base + o + 4].try_into().unwrap());
+            // 每格保留 RGB 三通道：等亮度色相变化也能检出（不再只算亮度均值）。
+            proxy.push([f(0), f(4), f(8)]);
+        }
+    }
+    unsafe { gpu.ctx.Unmap(&gpu.probe_staging, 0) };
+    let changed = match prev {
+        None => true,
+        Some(prev) => {
+            let mut sum = 0.0f32;
+            let mut maxd = 0.0f32;
+            for (a, b) in prev.iter().zip(proxy.iter()) {
+                let d = (a[0] - b[0])
+                    .abs()
+                    .max((a[1] - b[1]).abs())
+                    .max((a[2] - b[2]).abs());
+                sum += d;
+                maxd = maxd.max(d);
+            }
+            // 单格显著变化（局部小窗/图标/时钟跳字/纯色相切换）或整体平均变化都算变。
+            maxd > PROBE_MAX_CELL_THRESHOLD || sum / prev.len().max(1) as f32 > PROBE_MEAN_THRESHOLD
+        }
+    };
+    Some((changed, proxy))
+}
+
 fn set_startup(shared: &Shared, res: std::result::Result<(), String>) {
     if let Ok(mut s) = shared.startup.lock() {
         *s = Some(res);
@@ -817,24 +1282,36 @@ fn set_startup(shared: &Shared, res: std::result::Result<(), String>) {
     shared.notify();
 }
 
-fn render_thread(shared: Arc<Shared>) {
+fn render_thread(shared: Arc<Shared>, exclude_all_own: bool) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let result = (|| -> std::result::Result<(), String> {
         // 先对本进程全部顶层窗设 WDA，**再**创建/启动 WGC 会话（StartCapture 之后才开始出帧）。
         // 任何自有窗排除失败 → 不启动捕获，整类回退经典（防止自采样递归）。
-        exclude_own_windows()?;
+        // 仅「临时菜单表面」模式跳过批量排除：新表面 register() 时逐个设 WDA（见 start_for_menus）。
+        if exclude_all_own {
+            exclude_own_windows()?;
+        }
         let (gpu, capture) = setup_thread_gpu(&shared)?;
+        let mut perf = perf::PerfTracker::new(&gpu.device);
         let _ = unsafe { gpu.device.GetDeviceRemovedReason() };
         shared.healthy.store(true, Ordering::Release);
         set_startup(&shared, Ok(()));
-        crate::mlog!(
-            "液态玻璃运行时已启动：主屏 {}x{}，WDA 已排除全部自有顶层窗（先于 StartCapture）",
-            shared.monitor_size[0],
-            shared.monitor_size[1]
-        );
-        run_loop(&shared, &gpu, &capture);
+        if exclude_all_own {
+            crate::mlog!(
+                "液态玻璃运行时已启动：主屏 {}x{}，WDA 已排除全部自有顶层窗（先于 StartCapture）",
+                shared.monitor_size[0],
+                shared.monitor_size[1]
+            );
+        } else {
+            crate::mlog!(
+                "液态玻璃运行时已启动（菜单表面模式）：主屏 {}x{}，按表面逐个 WDA 排除",
+                shared.monitor_size[0],
+                shared.monitor_size[1]
+            );
+        }
+        run_loop(&shared, &gpu, &capture, exclude_all_own, &mut perf);
         // 退出：会话由 Capture Drop 关闭
         let _ = &capture.pool;
         Ok(())
@@ -851,29 +1328,35 @@ fn render_thread(shared: Arc<Shared>) {
             s.channel.fallback.store(true, Ordering::Release);
         }
     }
-    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
-    if let Some(dir) = std::env::var_os("MC_LIQUID_DUMP_DIR") {
-        let st = shared.status();
-        let text = format!("frames_arrived={}\nframes_changed={}\nsurface_renders={}\nidle_frames_skipped={}\nproducer_timeouts={}\nhealthy={}\nfallback_surfaces={}\nlast_error={}\n", st.frames_arrived, st.frames_changed, st.surface_renders, st.idle_frames_skipped, st.producer_timeouts, st.healthy, st.fallback_surfaces, st.last_error);
-        let _ = std::fs::write(std::path::PathBuf::from(dir).join("stats.txt"), text);
-    }
     crate::mlog!("液态玻璃运行时线程退出（回退经典背板）");
 }
 
-fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
+fn run_loop(
+    shared: &Arc<Shared>,
+    gpu: &ThreadGpu,
+    capture: &Capture,
+    exclude_all_own: bool,
+    perf: &mut perf::PerfTracker,
+) {
     let mut prev_proxy: Option<Vec<[f32; 3]>> = None;
     let mut have_capture = false;
     let mut active_until = Instant::now() + Duration::from_secs(2);
+    let mut last_activity = Instant::now();
     let mut cur_interval_ms = IDLE_INTERVAL_MS;
     let mut frost_sigma: Option<f32> = None;
     let mut last_housekeeping = Instant::now();
     #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     let mut first_dump_done = false;
     #[cfg(any(debug_assertions, feature = "dev-hooks"))]
-    let mut surface_dump_done = false;
+    let mut surface_dump_done: Vec<isize> = Vec::new();
     #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     let dump_dir = std::env::var_os("MC_LIQUID_DUMP_DIR").map(std::path::PathBuf::from);
+    // `MC_LIQUID_STATS_ONLY=1`：仍写 stats.txt，但不落任何画面帧（性能测量不受 staging 读回/写盘污染）。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    let dump_tex = dump_dir.is_some() && std::env::var_os("MC_LIQUID_STATS_ONLY").is_none();
     let mut last_health_check = Instant::now();
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    let mut renders_this_runtime: u64 = 0;
 
     loop {
         if shared.stop.load(Ordering::Acquire) {
@@ -888,9 +1371,13 @@ fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
             }
         }
         let woke_by_frame = shared.frame_signal.swap(false, Ordering::Acquire);
+        let t_loop = Instant::now();
+        perf.poll(&gpu.ctx);
 
-        // 1) 取走 WGC 最新帧到 capture_tex（同一渲染线程独占中央立即上下文）
+        // 1) 取走 WGC 最新帧（先不拷贝：静置帧只做 64×36 探针，确认变化后才拷进 capture_tex）
         let mut got_frame = false;
+        let mut probe_frame: Option<Direct3D11CaptureFrame> = None;
+        let mut probe_tex: Option<ID3D11Texture2D> = None;
         if woke_by_frame {
             for _ in 0..4 {
                 let frame = match capture.pool.TryGetNextFrame() {
@@ -909,71 +1396,76 @@ fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
                     Ok(t) => t,
                     Err(_) => continue,
                 };
-                unsafe {
-                    gpu.ctx.CopyResource(&gpu.capture_tex, &ftex);
-                    gpu.ctx.Flush();
-                }
+                // 只保留最新一帧（旧帧在此处释放回 WGC 帧池）；帧对象保持存活到探针/拷贝结束。
+                probe_frame = Some(frame);
+                probe_tex = Some(ftex);
                 got_frame = true;
-                have_capture = true;
             }
         }
 
         // 2) 变化探针：64×36 派生摘要 → 仅判断「有没有变」
         let mut changed = false;
         if got_frame {
-            let mut pb = [0u8; 16];
-            put4(&mut pb, 0, [PROBE_W as f32, PROBE_H as f32, shared.monitor_size[0] as f32, shared.monitor_size[1] as f32]);
-            upload_cb(&gpu.ctx, &gpu.probe_cb, &pb);
-            draw_fs(&gpu.ctx, &gpu.vs, &gpu.probe_ps, &gpu.probe_cb, &gpu.probe_rtv, &[gpu.capture_srv.clone()], &gpu.sampler, PROBE_W, PROBE_H);
-            unsafe { gpu.ctx.CopyResource(&gpu.probe_staging, &gpu.probe_tex) };
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            if unsafe { gpu.ctx.Map(&gpu.probe_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.is_ok() {
-                let mut proxy: Vec<[f32; 3]> = Vec::with_capacity((PROBE_W * PROBE_H) as usize);
-                for y in 0..PROBE_H {
-                    let row = unsafe {
-                        std::slice::from_raw_parts(
-                            (mapped.pData as *const u8).add(y as usize * mapped.RowPitch as usize),
-                            PROBE_W as usize * 16,
-                        )
-                    };
-                    for x in 0..PROBE_W as usize {
-                        let base = x * 16;
-                        let f = |o: usize| f32::from_le_bytes(row[base + o..base + o + 4].try_into().unwrap());
-                        // 每格保留 RGB 三通道：等亮度色相变化也能检出（不再只算亮度均值）。
-                        proxy.push([f(0), f(4), f(8)]);
-                    }
-                }
-                unsafe { gpu.ctx.Unmap(&gpu.probe_staging, 0) };
-                changed = match &prev_proxy {
-                    None => true,
-                    Some(prev) => {
-                        let mut sum = 0.0f32;
-                        let mut maxd = 0.0f32;
-                        for (a, b) in prev.iter().zip(proxy.iter()) {
-                            let d = (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs());
-                            sum += d;
-                            maxd = maxd.max(d);
+            let frame_tex = probe_tex
+                .as_ref()
+                .expect("got_frame 时必有 probe_tex")
+                .clone();
+            let mut copied = false;
+            // 直接从 WGC 帧纹理建 SRV 做探针：静置帧不再 CopyResource 整张 1920×1080（8MB）
+            // + Flush，只在确认 changed 后拷贝到 capture_tex 供霜化/表面着色使用。
+            let probe_res = match srv(&gpu.device, &frame_tex) {
+                Ok(frame_srv) => probe_from_srv(&gpu, &frame_srv, shared.monitor_size, prev_proxy.as_deref()),
+                Err(_) => None,
+            };
+            let probe_res = match probe_res {
+                Some(r) => Some(r),
+                None => {
+                    // WGC 帧纹理不可作 SRV（或映射失败）：回退为拷到 capture_tex 再用 capture_srv 探一次。
+                    if srv(&gpu.device, &frame_tex).is_err() {
+                        unsafe {
+                            gpu.ctx.CopyResource(&gpu.capture_tex, &frame_tex);
+                            gpu.ctx.Flush();
                         }
-                        // 单格显著变化（局部小窗/图标/时钟跳字/纯色相切换）或整体平均变化都算变。
-                        maxd > PROBE_MAX_CELL_THRESHOLD
-                            || sum / prev.len().max(1) as f32 > PROBE_MEAN_THRESHOLD
+                        copied = true;
+                        probe_from_srv(&gpu, &gpu.capture_srv, shared.monitor_size, prev_proxy.as_deref())
+                    } else {
+                        None
                     }
-                };
-                if changed {
-                    prev_proxy = Some(proxy);
                 }
-            } else {
-                // 映射失败：保守按有变化处理（最多多跑一次 pass）
-                changed = true;
+            };
+            match probe_res {
+                Some((ch, proxy)) => {
+                    changed = ch;
+                    if changed {
+                        prev_proxy = Some(proxy);
+                    }
+                }
+                None => {
+                    // 映射失败：保守按有变化处理（最多多跑一次 pass）
+                    changed = true;
+                }
             }
+            if changed && !copied {
+                unsafe {
+                    gpu.ctx.CopyResource(&gpu.capture_tex, &frame_tex);
+                    gpu.ctx.Flush();
+                }
+            }
+            if changed {
+                have_capture = true;
+            }
+            // 帧对象必须在探针/拷贝完成后才释放：显式 drop 让意图清晰。
+            drop(probe_frame);
         }
 
         // 3) 周期性综合维护：WDA 兜底排除 + 设备/健康检查
         let now = Instant::now();
         if now.duration_since(last_housekeeping) >= Duration::from_millis(200) {
-            if let Err(e) = exclude_own_windows() {
-                shared.record_error(e);
-                break;
+            if exclude_all_own {
+                if let Err(e) = exclude_own_windows() {
+                    shared.record_error(e);
+                    break;
+                }
             }
             last_housekeeping = now;
         }
@@ -987,6 +1479,7 @@ fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
         if changed {
             frost_sigma = None;
             active_until = now + Duration::from_secs(2);
+            last_activity = now;
             if let Ok(mut st) = shared.stats.lock() {
                 st.frames_changed += 1;
             }
@@ -999,14 +1492,29 @@ fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
                 Ok(s) => s,
                 Err(_) => break,
             };
-            for slot in slots.iter_mut() {
-                // 至少取到过一帧捕获才允许渲染（避免用未初始化捕获帧闪黑玻璃）；dirty 重试
-                // 不再依赖 frost_sigma.is_some()——changed 帧被隐藏/尺寸不符跳过并清空 frost 后，
-                // 下一拍 dirty 仍须能重新 blur+渲染（独立验收 R-1）。
-                let need = (changed || slot.dirty || !slot.ever_rendered) && have_capture;
-                if !need {
-                    continue;
-                }
+            // 至少取到过一帧捕获才允许渲染（避免用未初始化捕获帧闪黑玻璃）；dirty 重试
+            // 不再依赖 frost_sigma.is_some()——changed 帧被隐藏/尺寸不符跳过并清空 frost 后，
+            // 下一拍 dirty 仍须能重新 blur+渲染（独立验收 R-1）。
+            //
+            // Gate 5：Dock 的霜化 σ（Clear 8.0 / Deep 9.0）与九卡（9.5 / 10.5）不同。
+            // 按 σ 从小到大排序候选表面，让同 σ 的表面连续渲染、共享一次高斯霜化；
+            // 否则 9 卡与 Dock 交错会让每张卡都重跑一次 blur（最多 10 次/帧）。
+            let mut order: Vec<usize> = (0..slots.len())
+                .filter(|&i| {
+                    let s = &slots[i];
+                    (changed || s.dirty || !s.ever_rendered) && have_capture
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                let sa = slots[a].recipe.frost_sigma_dip * slots[a].scale;
+                let sb = slots[b].recipe.frost_sigma_dip * slots[b].scale;
+                sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            // GPU 计时在拿到第一个 key 之后才开始：避免把 keyed mutex 等消费端归还 key 的等待
+            // 算进「液态 pass」耗时（pass 本身只包含霜化 + 表面着色提交）。
+            let mut perf_idx: Option<usize> = None;
+            for slot_idx in order {
+                let slot = &mut slots[slot_idx];
                 let hwnd = HWND(slot.hwnd as *mut c_void);
                 unsafe {
                     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -1015,45 +1523,43 @@ fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
                         continue;
                     }
                 }
-                let mut rect = RECT::default();
-                if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+                let mut win_rect = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err() {
                     slot.dirty = true;
                     continue;
                 }
-                let (rw, rh) = (rect.right - rect.left, rect.bottom - rect.top);
-                if rw != slot.w_px as i32 || rh != slot.h_px as i32 {
-                    slot.dirty = true;
-                    continue; // 几何尺寸不匹配（正在改尺寸/重建）：等下一拍重试
-                }
+                // 纹理在屏幕上的静态矩形 = 窗口矩形 + 纹理相对窗口的偏移（整窗表面偏移为 0）。
+                // Dock 的窗口含顶部预留，玻璃条纹理只占底部一条，不能拿窗口尺寸和纹理尺寸比较。
+                let rect = RECT {
+                    left: win_rect.left + slot.offset_px[0],
+                    top: win_rect.top + slot.offset_px[1],
+                    right: win_rect.left + slot.offset_px[0] + slot.w_px as i32,
+                    bottom: win_rect.top + slot.offset_px[1] + slot.h_px as i32,
+                };
                 let origin = [shared.monitor_rect.left, shared.monitor_rect.top];
-                // 表面必须完整在主屏内（Gate 3 单屏；跨屏/越界 surface 走经典，回到屏内后自动恢复）
-                if rect.left < shared.monitor_rect.left
-                    || rect.top < shared.monitor_rect.top
-                    || rect.right > shared.monitor_rect.right
-                    || rect.bottom > shared.monitor_rect.bottom
+                // 实际玻璃区域（活动矩形）必须完整在主屏内（Gate 3 单屏；跨屏/越界 surface 走经典，
+                // 回到屏内后自动恢复）。Gate 6：动态高度面板的固定最大纹理可在窗口上方超出屏幕/窗口，
+                // 只要当前活动面板矩形在屏内即可（越界部分由 shader 输出透明 + 采样 clamp）。
+                let active = lg::resolve_active_rect(slot.active_rect_px, slot.w_px as f32, slot.h_px as f32);
+                let act_l = rect.left + active[0].floor() as i32;
+                let act_t = rect.top + active[1].floor() as i32;
+                let act_r = rect.left + active[2].ceil() as i32;
+                let act_b = rect.top + active[3].ceil() as i32;
+                if act_l < shared.monitor_rect.left
+                    || act_t < shared.monitor_rect.top
+                    || act_r > shared.monitor_rect.right
+                    || act_b > shared.monitor_rect.bottom
                 {
                     slot.channel.fallback.store(true, Ordering::Release);
                     slot.dirty = true;
                     continue;
                 }
-                // 霜化缓存按 σ 复用：changed 时已把 frost_sigma 置空；dirty-only（主题/悬停/重试）
-                // 时若本表面 σ 与当前 frost 不同则重算一次（Gate 4+ 多表面不同 σ 同样正确）。
-                let sigma_px = slot.recipe.frost_sigma_dip * slot.scale;
-                let need_blur = frost_sigma
-                    .map(|s| (s - sigma_px).abs() > 1e-4)
-                    .unwrap_or(true);
-                if need_blur {
-                    if gpu_blur(gpu, sigma_px).is_err() {
-                        shared.record_error("霜化 GPU pass 失败 → 回退经典".into());
-                        shared.stop.store(true, Ordering::Release);
-                        break;
-                    }
-                    frost_sigma = Some(sigma_px);
-                }
                 let uniforms = slot.make_uniforms(&rect, origin, shared.monitor_size);
                 // 非阻塞尝试（timeout=0）：key=1 表示上一帧已产出但消费端（Gfx 未绘制/被遮挡/
-                // 最小化）还没取走。这不是故障：保留 dirty，下一拍再试，绝不累计超时或回退；
+                // 最小化/暂未重画）还没取走。这不是故障：保留 dirty，下一拍再试，绝不累计失败；
                 // 消费端下次 begin() 会 Acquire(1)/Release(0) 归还 key=0 后本帧继续（N-1 修复）。
+                // **先拿 key 再跑高斯霜化**：busy 重试只花一次 AcquireSync，不重复跑 blur
+                // （否则 Dock(σ8/9) 与九卡(σ9.5/10.5) 交错重试时每次都会切 σ 重算霜化）。
                 let hr = raw_acquire(&slot.shared_mx, 0, 0);
                 if hr.0 != 0 {
                     slot.dirty = true;
@@ -1070,6 +1576,27 @@ fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
                     }
                     continue;
                 }
+                if perf_idx.is_none() {
+                    perf_idx = perf.begin(&gpu.ctx);
+                }
+                // 霜化缓存按 σ 复用：changed 时已把 frost_sigma 置空；候选已按 σ 排序，
+                // 同 σ 表面共享一次 blur，不同 σ 各跑一次（Dock + 九卡最多 2 次/帧）。
+                let sigma_px = slot.recipe.frost_sigma_dip * slot.scale;
+                let need_blur = frost_sigma
+                    .map(|s| (s - sigma_px).abs() > 1e-4)
+                    .unwrap_or(true);
+                if need_blur {
+                    if gpu_blur(gpu, sigma_px).is_err() {
+                        let _ = raw_release(&slot.shared_mx, 0);
+                        shared.record_error("霜化 GPU pass 失败 → 回退经典".into());
+                        shared.stop.store(true, Ordering::Release);
+                        break;
+                    }
+                    frost_sigma = Some(sigma_px);
+                    if let Ok(mut st) = shared.stats.lock() {
+                        st.frost_blur_passes += 1;
+                    }
+                }
                 let mut ub = [0u8; 192];
                 for (gi, g) in [uniforms.g0, uniforms.g1, uniforms.g2, uniforms.g3, uniforms.g4, uniforms.g5, uniforms.g6, uniforms.g7, uniforms.g8, uniforms.g9, uniforms.g10, uniforms.g11].iter().enumerate() {
                     put4(&mut ub, gi * 16, *g);
@@ -1080,11 +1607,12 @@ fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
                     gpu.ctx.Flush();
                 }
                 #[cfg(any(debug_assertions, feature = "dev-hooks"))]
-                if let Some(dir) = dump_dir.as_ref() {
-                    if !surface_dump_done {
-                        surface_dump_done = true;
+                if let Some(dir) = dump_dir.as_ref().filter(|_| dump_tex) {
+                    if !surface_dump_done.contains(&slot.hwnd) {
+                        surface_dump_done.push(slot.hwnd);
                         // 必须在持锁（key 0）期间读回共享纹理，否则 keyed mutex 保护下拷贝无效。
-                        let _ = dump_texture_bgra(gpu, &slot.shared_tex, dir, "surface_shared_frame");
+                        let name = format!("surface_shared_frame_{slot_idx}");
+                        let _ = dump_texture_bgra(gpu, &slot.shared_tex, dir, &name);
                     }
                 }
                 let rel = raw_release(&slot.shared_mx, 1);
@@ -1103,14 +1631,33 @@ fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
                     st.surface_renders += 1;
                     st.last_error.clear();
                 }
+                #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+                {
+                    renders_this_runtime += 1;
+                    match inject::after_render(renders_this_runtime) {
+                        inject::AfterRender::None => {}
+                        inject::AfterRender::ConsumerFail => {
+                            slot.channel.consumer_failed.store(true, Ordering::Release);
+                            crate::mlog!("液态玻璃注入故障：表面消费端硬错误 → 宿主应在 3s 后重建（one-shot）");
+                        }
+                        inject::AfterRender::Die(msg) => {
+                            shared.record_error(msg.to_string());
+                            shared.stop.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
                 // dev-hooks 证据：落一份捕获帧原始 BGRA（仅当显式设 MC_LIQUID_DUMP_DIR；生产不设）
                 #[cfg(any(debug_assertions, feature = "dev-hooks"))]
-                if let Some(dir) = dump_dir.as_ref() {
+                if let Some(dir) = dump_dir.as_ref().filter(|_| dump_tex) {
                     if !first_dump_done {
                         first_dump_done = true;
                         let _ = dump_capture_frame(gpu, shared, dir);
                     }
                 }
+            }
+            if let Some(idx) = perf_idx {
+                perf.end(&gpu.ctx, idx, any_rendered);
             }
             // 捕获帧到了但无表面需要渲染：记一次空闲跳过（用于证据）
             if got_frame && !any_rendered && !changed {
@@ -1119,9 +1666,21 @@ fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
                 }
             }
         }
-        // 5) 自适应节流：有变化/重绘后的 2s 内 16ms，否则回 500ms
+        #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+        if changed || any_rendered {
+            perf.cpu_samples.push(t_loop.elapsed().as_secs_f32() * 1000.0);
+        }
+        #[cfg(not(any(debug_assertions, feature = "dev-hooks")))]
+        let _ = t_loop;
+        // 5) 自适应节流：有变化/重绘后的 2s 内 16ms；之后 500ms；静置满 5s 后降到 1000ms。
         let now2 = Instant::now();
-        let desired = if now2 < active_until { ACTIVE_INTERVAL_MS } else { IDLE_INTERVAL_MS };
+        let desired = if now2 < active_until {
+            ACTIVE_INTERVAL_MS
+        } else if now2.duration_since(last_activity) >= DEEP_IDLE_AFTER {
+            DEEP_IDLE_INTERVAL_MS
+        } else {
+            IDLE_INTERVAL_MS
+        };
         if desired != cur_interval_ms {
             match capture._session.SetMinUpdateInterval(TimeSpan { Duration: desired * 10_000 }) {
                 Ok(()) => cur_interval_ms = desired,
@@ -1136,13 +1695,45 @@ fn run_loop(shared: &Arc<Shared>, gpu: &ThreadGpu, capture: &Capture) {
         #[cfg(any(debug_assertions, feature = "dev-hooks"))]
         if let Some(dir) = dump_dir.as_ref() {
             let st = shared.status();
-            let text = format!(
-                "frames_arrived={}\nframes_changed={}\nsurface_renders={}\nidle_frames_skipped={}\nproducer_timeouts={}\nhealthy={}\nfallback_surfaces={}\ncur_interval_ms={}\nlast_error={}\n",
-                st.frames_arrived, st.frames_changed, st.surface_renders, st.idle_frames_skipped,
-                st.producer_timeouts, st.healthy, st.fallback_surfaces, cur_interval_ms, st.last_error
-            );
-            let _ = std::fs::write(dir.join("stats.txt"), text);
+            let text = perf.summary(&st, Some(cur_interval_ms), current_thread_cpu_ms());
+            write_text_atomic(dir, "stats.txt", &text);
         }
+    }
+    // 线程退出前落最后一次统计（含 final 的 healthy / fallback / perf 汇总）。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    if let Some(dir) = dump_dir.as_ref() {
+        let st = shared.status();
+        let text = perf.summary(&st, Some(cur_interval_ms), current_thread_cpu_ms());
+        write_text_atomic(dir, "stats.txt", &text);
+    }
+}
+
+/// 当前线程累计 CPU 时间（kernel + user，毫秒）：隔离量液体运行时线程自身的静置/交互开销，
+/// 不受 live 进程其它线程（九卡动画等）影响。仅 debug/dev-hooks 调用。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+fn current_thread_cpu_ms() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let mut c = FILETIME::default();
+    let mut e = FILETIME::default();
+    let mut k = FILETIME::default();
+    let mut u = FILETIME::default();
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) }.is_err() {
+        return 0.0;
+    }
+    let to_ms = |ft: FILETIME| {
+        (((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64) as f64 / 10_000.0
+    };
+    to_ms(k) + to_ms(u)
+}
+
+/// dev-hooks：统计/取证小文件先写临时文件再原子改名，避免主进程 `--exit-after` 硬退出时
+/// 正在写的 `stats.txt` 被截成 0 字节（真实运行取证踩到过）。
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+fn write_text_atomic(dir: &std::path::Path, name: &str, text: &str) {
+    let tmp = dir.join(format!("{name}.tmp"));
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(name));
     }
 }
 

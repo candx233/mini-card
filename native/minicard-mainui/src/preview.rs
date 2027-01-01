@@ -41,8 +41,15 @@ use windows::core::Result;
 use crate::data::PreviewData;
 use crate::widgets::{card_palette, d};
 
+/// Gate 7 预览液态表面槽位 key（与 Gfx 预览消费者 / 壳 PreviewLiquidHost 共用）。
+/// 主界面卡堆：每个卡堆条目（data.desk_cards 下标）一个 key；Dock 页预览条一个 key。
+pub const LIQUID_KEY_DOCK: u64 = 0xD0C4_0000_0001;
+pub fn liquid_key_card(index: usize) -> u64 {
+    0xCA4D_0000_0000 | (index as u64 & 0xffff_ffff)
+}
+
 /// 卡片圆角：与桌面卡 `paint_body` 的 16 同源，按预览缩放。
-pub(crate) fn card_radius(scale: f32) -> f32 {
+pub fn card_radius(scale: f32) -> f32 {
     (16.0 * scale.max(0.01)).min(28.0)
 }
 
@@ -64,6 +71,7 @@ pub fn punch_card(
 
 /// 画一张卡（含真玻璃底）到 (x,y,w,h)。`kind` 决定 body；`data` 提供真实快照。
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn paint_card(
     g: &Gfx,
     te: &TextEngine,
@@ -79,6 +87,7 @@ pub fn paint_card(
     dark_glass: bool,
     dark_text: bool,
     accent: (u8, u8, u8),
+    liquid_key: Option<u64>,
 ) -> Result<()> {
     let scale = scale.max(0.01);
     let radius = card_radius(scale);
@@ -90,6 +99,12 @@ pub fn paint_card(
     // 和桌面卡的材质（背板 + `Palette.veil`）对不上（用户 2026-12-05 反馈）。
     g.push_clip_round(d(x, y, w, h), radius)?;
     g.set_anim_transform((0.0, 0.0), scale, 0.0, (x, y));
+    // Gate 7：此卡已注册液态预览表面时，在当前逻辑坐标里铺同源液态底（真实物理像素纹理）。
+    // 成功铺上时 `liquid_frame_active()` 为真，下面 `paint_card_chrome` 自动跳过经典 veil/描边；
+    // 未启用/回退/尚无帧时返回 false，卡片继续走原经典 WUC 透底路径（完全不变）。
+    if let Some(key) = liquid_key {
+        g.draw_preview_liquid(key, d(0.0, 0.0, lw, lh));
+    }
     let pal = card_palette(glass, dark_glass, dark_text, accent);
     let now = data.now;
     match kind {
@@ -215,4 +230,20 @@ pub fn fit(
     let w = cw * s;
     let h = ch * s;
     (box_x + (box_w - w) * 0.5, box_y + (box_h - h) * 0.5, w, h, s)
+}
+
+#[cfg(test)]
+mod liquid_key_tests {
+    use super::*;
+
+    #[test]
+    fn liquid_preview_keys_are_unique_and_separate_from_dock() {
+        assert_ne!(liquid_key_card(0), LIQUID_KEY_DOCK);
+        assert_ne!(liquid_key_card(usize::MAX), LIQUID_KEY_DOCK);
+        for i in 0..16 {
+            for j in (i + 1)..16 {
+                assert_ne!(liquid_key_card(i), liquid_key_card(j), "card keys {i}/{j} collide");
+            }
+        }
+    }
 }

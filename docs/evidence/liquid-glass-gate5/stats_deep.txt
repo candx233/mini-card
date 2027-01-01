@@ -1,0 +1,13 @@
+frames_arrived=134
+frames_changed=2
+surface_renders=20
+surfaces_registered=10
+idle_frames_skipped=132
+frost_blur_passes=4
+style_updates=0
+interaction_updates=0
+producer_timeouts=0
+healthy=true
+fallback_surfaces=0
+cur_interval_ms=16
+last_error=

@@ -512,6 +512,25 @@ pub(super) fn tick_dock(
             || DOCK_PRESS.lock().unwrap().is_some()
             || GetCapture() == dw.hwnd;
         set_dock_clickthrough(dw.hwnd, !dw.input_interactive || !(on_surface || holding));
+        // Gate 5 液态玻璃交互输入（由 `liquid_host.sync` 写到该表面的 shader 指针光/水线 boost）：
+        // 指针压在玻璃条内（或拖拽中，跟随拖拽 x 并夹到条内）才给指针光；按住/拖拽 = 加压。
+        dw.liquid_ptr_dip = if dragging {
+            let x = dw.drag_x.clamp(geo.bar.left, geo.bar.right);
+            let y = ptr
+                .map(|p| p.1)
+                .unwrap_or(tk.icon_bottom() - tk.size * 0.5)
+                .clamp(geo.bar.top, geo.bar.bottom);
+            Some((x, y))
+        } else {
+            ptr.and_then(|(x, y)| {
+                let in_bar = x >= geo.bar.left
+                    && x <= geo.bar.right
+                    && y >= geo.bar.top
+                    && y <= geo.bar.bottom;
+                in_bar.then_some((x, y))
+            })
+        };
+        dw.liquid_press = holding && dw.liquid_ptr_dip.is_some();
 
         // ── 铃铛/角标的交互动效（与 ticker 同一条帧时间基） ──
         // 按下 0.90 / hover 1.07 / 静止 1.0：临界阻尼弹簧（τ=45ms，无过冲）
@@ -685,7 +704,13 @@ pub(super) fn tick_dock(
         let idle_due = now >= dw.next_paint;
         let bell_anim = bell_moving || bell_rot.abs() > 0.01;
         let clean_pending = dw.needs_clean_paint && !dw.input_interactive;
-        let allow_dock_paint = dw.input_interactive || clean_pending;
+        // Gate 5：液态激活时，自动避让滑入/滑出期间玻璃背景要跟着真实屏幕位置重采样，
+        // 不能只靠根 Offset 平移旧画面（那样会短暂带着滑出前/屏外采样的旧背景）。
+        // 未挂接/回退时保持原逻辑（滑动期间不重画 D2D）。
+        let liquid_sliding = dw.slide > 0.0
+            && dw.slide < 1.0
+            && dw.gfx.as_ref().is_some_and(|g| g.liquid_attached());
+        let allow_dock_paint = dw.input_interactive || clean_pending || liquid_sliding;
         // 隐藏时零 D2D 重绘；只在转不可交互的第一帧画一帧无气泡/无 ticker 的干净内容，
         // 清空交换链顶部 172 DIP 预留，根树下移后旧条带位置才是真透明。
         if allow_dock_paint

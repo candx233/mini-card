@@ -382,8 +382,13 @@ pub fn paint(g: &Gfx, te: &TextEngine, pal: &Palette, audio: &AudioState, lay: &
 
 fn paint_inner(g: &Gfx, te: &TextEngine, pal: &Palette, audio: &AudioState, lay: &Layout, ui: &Ui) -> Result<()> {
     let full = D2D_RECT_F { left: 0.0, top: 0.0, right: PANEL_W, bottom: lay.h };
-    set_color(g, pal.veil)?;
-    fill_round(g, full, RADIUS)?;
+    // Gate 6：液态帧已经铺上整块玻璃（吸收/霜化/水线/倒角由 surface shader 产出），
+    // 经典 veil 与 1px 描边必须让位，否则会把液态底洗回灰白纱；未挂接/回退时逐像素不变。
+    let liquid = g.liquid_frame_active();
+    if !liquid {
+        set_color(g, pal.veil)?;
+        fill_round(g, full, RADIUS)?;
+    }
 
     let shown_v = if ui.dragging {
         Some(ui.drag_value)
@@ -490,14 +495,16 @@ fn paint_inner(g: &Gfx, te: &TextEngine, pal: &Palette, audio: &AudioState, lay:
         }
     }
 
-    // 描边（与卡面同一口径，落整像素）
-    set_color(g, pal.border)?;
-    stroke_round(
-        g,
-        D2D_RECT_F { left: full.left + 0.5, top: full.top + 0.5, right: full.right - 0.5, bottom: full.bottom - 0.5 },
-        (RADIUS - 0.5).max(0.0),
-        1.0,
-    )?;
+    // 描边（与卡面同一口径，落整像素）；液态帧的水线/倒角由 shader 产出，这里让位。
+    if !liquid {
+        set_color(g, pal.border)?;
+        stroke_round(
+            g,
+            D2D_RECT_F { left: full.left + 0.5, top: full.top + 0.5, right: full.right - 0.5, bottom: full.bottom - 0.5 },
+            (RADIUS - 0.5).max(0.0),
+            1.0,
+        )?;
+    }
     Ok(())
 }
 

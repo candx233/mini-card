@@ -39,6 +39,7 @@ mod input;
 mod paint;
 mod persist;
 mod preview;
+mod preview_liquid;
 mod update_ui;
 mod weather_ui;
 mod wndproc;
@@ -75,6 +76,11 @@ fn dock_scroll_max(w: f32, h: f32) -> f32 {
 static HWND_MAIN: AtomicIsize = AtomicIsize::new(0);
 static T0: OnceLock<Instant> = OnceLock::new();
 
+/// 壳进程液态预览管理/退出清理需要主窗原始句柄（0 = 未创建/已销毁）。
+pub(crate) fn main_hwnd_raw() -> isize {
+    HWND_MAIN.load(Ordering::Relaxed)
+}
+
 
 fn log(s: &str) {
     use std::io::Write;
@@ -98,6 +104,12 @@ struct NativeMain {
     tracking_mouse: bool,
     /// 15ms 动画 timer 是否在跑（切页 / hover 补间 / 开关补间共用）。
     ui_anim_timer_on: bool,
+    /// Gate 7：液态预览轮询 timer 是否在跑（只检查运行时 serial 是否更新）。
+    preview_timer_on: bool,
+    /// 当前预览轮询节拍（40ms 活跃 / 500ms 静置；0=未启动）。
+    preview_timer_ms: u32,
+    /// Gate 7：主界面预览液态表面宿主（不透明实色主窗 + 预览区同源液态）。
+    preview_liquid: preview_liquid::PreviewLiquidHost,
     /// 最近一次滚轮时间；0.8s 内视为「正在滚动」，显示滚动条。
     last_scroll: Option<Instant>,
     /// 鼠标位置（DIP），用于滚动条 hover 显示。
@@ -269,6 +281,9 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         anim: None,
         tracking_mouse: false,
         ui_anim_timer_on: false,
+        preview_timer_on: false,
+        preview_timer_ms: 0,
+        preview_liquid: preview_liquid::PreviewLiquidHost::new(),
         last_scroll: None,
         mouse: (0.0, 0.0),
         scroll_strip_hot: false,

@@ -33,6 +33,8 @@
 mod paint;
 
 use std::cell::RefCell;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use minicard_draw::color::Palette;
 use minicard_draw::layout::TextSpec;
@@ -315,6 +317,60 @@ pub fn dpi_and_work(anchor: Anchor, owner_hwnd: isize) -> (f32, (i32, i32, i32, 
     }
 }
 
+/* ───────────────────────────── 液态玻璃挂接（Gate 6） ───────────────────────────── */
+
+/// 菜单窗交给液态宿主的建窗参数（物理像素几何；调用方已按锚点所在屏 DPI 换算）。
+///
+/// `minicard-menu` 自身不持有采集/运行时：live 进程在启动时通过 [`set_liquid_host`]
+/// 注册一个桥接实现，它把菜单窗登记进共享的 `LiquidGlassRuntime` 并把共享纹理挂到
+/// `gfx` 上。未安装宿主（如壳进程托盘菜单、classic 配置、角色未启用）或挂接失败时
+/// `open` 返回 `None`，菜单保持原有经典 WUC 背板，行为逐像素不变。
+pub struct MenuLiquidRequest<'a> {
+    /// 已建好的菜单窗 HWND（`CreateWindowExW` 之后、`ShowWindow` 之前）。
+    pub hwnd: isize,
+    /// 菜单窗的 `Gfx`：宿主挂接成功后菜单首帧即可铺液态底。
+    pub gfx: &'a mut Gfx,
+    /// 菜单窗物理宽高（与 `Gfx` 同口径）。
+    pub w_px: u32,
+    pub h_px: u32,
+    /// 菜单所在显示器 DPI（96 = 100%）。
+    pub dpi: f32,
+    /// 菜单盒圆角（DIP，即 [`RADIUS`]）。
+    pub radius_dip: f32,
+}
+
+/// 一次菜单生命周期的液态会话（菜单关闭时由 [`show_with_size`] 调 [`Self::finish`]）。
+pub trait MenuLiquidSession: Send {
+    /// 等首帧共享纹理就绪（最多 `timeout`）；拿到或回退后立即返回。
+    /// 菜单窗必须先 Show 出来（运行时只渲染可见窗口）再调用。
+    fn wait_ready(&self, timeout: Duration);
+    /// 首帧是否已就绪（供模态循环在首帧稍晚到达时补画一次）。
+    fn ready(&self) -> bool;
+    /// 菜单关闭：注销表面、释放共享句柄（调用方随后销毁窗口/Gfx）。
+    fn finish(self: Box<Self>);
+}
+
+/// 菜单液态桥接实现（live 进程安装；线程安全，托盘线程也能调用）。
+pub trait MenuLiquidHost: Send + Sync {
+    fn open(&self, req: &mut MenuLiquidRequest<'_>) -> Option<Box<dyn MenuLiquidSession>>;
+}
+
+static LIQUID_HOST: OnceLock<RwLock<Option<Arc<dyn MenuLiquidHost>>>> = OnceLock::new();
+
+/// 安装/卸载菜单液态桥接（进程级单例；传 `None` 恢复经典菜单）。
+pub fn set_liquid_host(host: Option<Arc<dyn MenuLiquidHost>>) {
+    let lock = LIQUID_HOST.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = host;
+    }
+}
+
+fn current_liquid_host() -> Option<Arc<dyn MenuLiquidHost>> {
+    LIQUID_HOST
+        .get()
+        .and_then(|lock| lock.read().ok().and_then(|guard| guard.clone()))
+}
+
 /* ───────────────────────────── 模态弹窗 ───────────────────────────── */
 
 thread_local! {
@@ -495,7 +551,7 @@ pub fn show_with_size(
     } else {
         BackdropMode::Lift
     };
-    let Ok(gfx) = Gfx::new_scaled_mode(hwnd, m.w_px as u32, m.h_px as u32, dpi, RADIUS, 1, backdrop_mode)
+    let Ok(mut gfx) = Gfx::new_scaled_mode(hwnd, m.w_px as u32, m.h_px as u32, dpi, RADIUS, 1, backdrop_mode)
     else {
         unsafe {
             let _ = DestroyWindow(hwnd);
@@ -503,8 +559,22 @@ pub fn show_with_size(
         return None;
     };
     // 菜单与卡片/Dock 共用当前实际 σ（DIP）与霜白强度 m；创建后、首次绘制前一次落定，
-    // 避免连续重建两次 effect brush（菜单窗口的背板矩形 = 整窗）。
+    // 避免连续重建两次 effect brush（菜单窗口的背板矩形 = 整窗）。液态激活时它保留为
+    // 回退/首帧未就绪时的经典底，不额外增加任何重建。
     gfx.set_backdrop_sigma_and_frost(sigma_dip, frost);
+    // Gate 6：若 live 进程安装了液态宿主且 Menu 角色启用，则把本菜单窗登记进共享运行时
+    // 并挂接液态纹理；未安装/失败返回 None，下面完全走经典 WUC 背板。
+    let mut liquid: Option<Box<dyn MenuLiquidSession>> = current_liquid_host().and_then(|host| {
+        let mut req = MenuLiquidRequest {
+            hwnd: hwnd.0 as isize,
+            gfx: &mut gfx,
+            w_px: m.w_px as u32,
+            h_px: m.h_px as u32,
+            dpi,
+            radius_dip: RADIUS,
+        };
+        host.open(&mut req)
+    });
 
     ST.with(|s2| {
         let mut st = s2.borrow_mut();
@@ -527,11 +597,22 @@ pub fn show_with_size(
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetForegroundWindow(hwnd);
     }
+    // 运行时只渲染可见窗口：先 Show 再等首帧共享纹理（通常几毫秒；超时/回退则首帧走经典，
+    // 模态循环里一旦就绪会补画一次，不让菜单长时间停在经典底上）。
+    let mut liquid_pending = false;
+    if let Some(sess) = liquid.as_ref() {
+        sess.wait_ready(Duration::from_millis(60));
+        liquid_pending = !sess.ready();
+    }
 
     // 模态循环：自己的消息泵 + 重绘 + 点外面自动收
     let mut last_hover: Option<usize> = None;
     let mut first = true;
     loop {
+        if liquid_pending && liquid.as_ref().is_some_and(|s| s.ready()) {
+            liquid_pending = false;
+            first = true;
+        }
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -546,6 +627,9 @@ pub fn show_with_size(
         if closed {
             let _ = paint_sheet(&gfx, te, pal, items, hover, m.w_dip, m.h_dip);
             let r = chosen;
+            if let Some(sess) = liquid.take() {
+                sess.finish();
+            }
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }

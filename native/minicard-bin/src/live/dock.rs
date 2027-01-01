@@ -323,6 +323,10 @@ pub(super) struct DockWin {
     pub(super) drop_registered: bool,
     /// 转不可交互时强制画一帧无气泡/ticker 的透明预留区，避免根平移把旧内容带到下面。
     pub(super) needs_clean_paint: bool,
+    /// Gate 5 液态玻璃交互：指针在玻璃条内（或拖拽中）的窗内 DIP 坐标；None = 不驱动指针高光。
+    pub(super) liquid_ptr_dip: Option<(f32, f32)>,
+    /// 按住图标/状态格/铃铛或正在拖拽排序 → 液态水线/倒角/指针光按加压增益提亮。
+    pub(super) liquid_press: bool,
 }
 
 /// 与 `Dock::items` 的 reorder 同一口径：把 `from` 处的元素挪到最终下标 `to`。

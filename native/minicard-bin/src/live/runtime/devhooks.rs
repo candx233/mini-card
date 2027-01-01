@@ -138,6 +138,48 @@ pub(super) fn run_event_hooks(
             }
         }
     }
+    // 验收钩子 `MC_DOCK_MENU="<x_dip>,<y_dip>[,<hold_ms>]"`：启动 1s 后向事件队列投递一次
+    // Dock 右键菜单事件（窗内 DIP 坐标；x/y 为 Dock 条内命中点，空白/图标/回收站均可），
+    // 菜单弹出 hold_ms（默认 900ms）后向菜单窗 PostMessage(WM_KEYDOWN, VK_ESCAPE) 自动收起；
+    // 配 `MC_LIQUID_DUMP_DIR` 落 `menu_frame.bgra`，用于无人值守取证（不移动真实鼠标）。
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    if let Ok(spec) = std::env::var("MC_DOCK_MENU") {
+        use std::sync::OnceLock;
+        static T0: OnceLock<Instant> = OnceLock::new();
+        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let t0 = *T0.get_or_init(Instant::now);
+        if t0.elapsed().as_millis() >= 1000 && !DONE.swap(true, Ordering::Relaxed) {
+            let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
+            let x = parts.first().and_then(|s| s.parse::<f32>().ok());
+            let y = parts.get(1).and_then(|s| s.parse::<f32>().ok());
+            let hold_ms = parts
+                .get(2)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(900);
+            if let (Some(x), Some(y)) = (x, y) {
+                EVENTS.lock().unwrap().push(UiEvent::DockMenu { x, y });
+                minicard_shell::mlog!("MC_DOCK_MENU：派发 Dock 右键 ({x:.1},{y:.1})，{hold_ms}ms 后 Esc 收起");
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(hold_ms));
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        FindWindowW, PostMessageW, WM_KEYDOWN,
+                    };
+                    unsafe {
+                        if let Ok(h) = FindWindowW(windows::core::w!("MiniCardNativeMenu"), None) {
+                            if !h.0.is_null() {
+                                let _ = PostMessageW(
+                                    Some(h),
+                                    WM_KEYDOWN,
+                                    WPARAM(0x1B),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
     // 验收钩子 `MC_AUX_SCRIPT="<at_ms>:<动作>;..."`：在注入进程内按绝对时刻派发
     // 网络/电量页事件（不经过系统鼠标键盘，不打扰正在用的桌面；与 wndproc 投递的
     // UiEvent 完全相同入口）。动作：`down:x,y`、`up`、`click:x,y`、`move:x,y`、

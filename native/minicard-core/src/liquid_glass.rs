@@ -19,6 +19,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::CardKind;
+
 // ───────────────────────────── 版本与安全边界 ─────────────────────────────
 
 /// 配方表版本；配置里版本不匹配时按经典磨砂处理（安全回退），不读取任意 shader/脚本。
@@ -78,14 +80,18 @@ pub enum SurfaceRole {
     Panel,
     /// 托盘与 Dock 菜单：TextFirst，小尺寸收窄折射带。
     Menu,
+    /// 主界面玻璃预览（Gate 7）：只用于主界面预览区（卡堆卡片 / Dock 预览条），
+    /// 与真实 Card / Dock 同一 HLSL/配方族，主窗实色面板不参与。
+    Preview,
 }
 
 impl SurfaceRole {
-    pub const ALL: [SurfaceRole; 4] = [
+    pub const ALL: [SurfaceRole; 5] = [
         SurfaceRole::Card,
         SurfaceRole::Dock,
         SurfaceRole::Panel,
         SurfaceRole::Menu,
+        SurfaceRole::Preview,
     ];
 }
 
@@ -153,7 +159,43 @@ pub fn quality_spec(tier: QualityTier) -> QualitySpec {
 pub const fn default_policy(role: SurfaceRole) -> SurfacePolicy {
     match role {
         SurfaceRole::Dock => SurfacePolicy::IconFirst,
-        SurfaceRole::Card | SurfaceRole::Panel | SurfaceRole::Menu => SurfacePolicy::TextFirst,
+        SurfaceRole::Card | SurfaceRole::Panel | SurfaceRole::Menu | SurfaceRole::Preview => {
+            SurfacePolicy::TextFirst
+        }
+    }
+}
+
+/// 九类桌面卡在统一 `Card / TextFirst` 配方上的内容密度分档（Gate 4）。
+///
+/// 九张受管卡都承载密集中文小字，因此**全部保持 `TextFirst`**（守亮度护栏）；
+/// 分档只调整吸收、清晰/霜化混合比与边缘高光，不改变霜化 σ —— 九张卡共用一次
+/// GPU 霜化，不因分档重复跑高斯。`Notify` 不在九张受管卡内（由 Dock 通知面板
+/// 承接，归 Gate 6），这里仅给出安全兜底分档。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CardDensity {
+    /// 4×3 信息最密的大卡：吸收更深、清晰样本更少（更霜）、边光更克制。
+    Dense,
+    /// 4×2 常规卡：直接使用 `Card / TextFirst` 基准配方。
+    Regular,
+    /// 2×2 紧凑卡：大数字/图标占比高，略清透、边光略明显，护栏不减。
+    Compact,
+}
+
+impl CardDensity {
+    /// 按卡片类型的实际几何与文字密度分档（Gate 4 的九卡映射）。
+    pub fn of_kind(kind: CardKind) -> Self {
+        match kind {
+            // 4×3：三日预报 / 磁盘列表 / 月历 + 节日，行数与最小字最多。
+            CardKind::Disks | CardKind::Weather | CardKind::Calendar => CardDensity::Dense,
+            // 2×2：网络速率 / 番茄钟，以大数字为主、文字行最少。
+            CardKind::NetRate | CardKind::Pomodoro => CardDensity::Compact,
+            // 4×2：性能 / 时钟 / 音乐 / 待办，维持基准。
+            CardKind::Performance | CardKind::Clock | CardKind::Music | CardKind::Todo => {
+                CardDensity::Regular
+            }
+            // 不在九卡范围内：取更保守的 Dense。
+            CardKind::Notify => CardDensity::Dense,
+        }
     }
 }
 
@@ -328,7 +370,7 @@ fn base_recipe(role: SurfaceRole, mode: MaterialMode) -> OpticsRecipe {
     // 较深霜、轻 dome/rim、柔内亮边、低吸收）与目标参考（有色磨砂控制中心）的读数换算；
     // 是 Gate 1 草案起始表，Gate 2/3 用真实桌面捕获与可读性门禁再标定。
     match (role, mode) {
-        (SurfaceRole::Card, MaterialMode::Clear) => OpticsRecipe {
+        (SurfaceRole::Card | SurfaceRole::Preview, MaterialMode::Clear) => OpticsRecipe {
             curvature: 0.22,
             dome_depth: 0.72,
             meniscus_bend_dip: 8.0,
@@ -352,7 +394,7 @@ fn base_recipe(role: SurfaceRole, mode: MaterialMode) -> OpticsRecipe {
             specular: 0.55,
             highlight_max: 0.78,
         },
-        (SurfaceRole::Card, MaterialMode::Deep) => OpticsRecipe {
+        (SurfaceRole::Card | SurfaceRole::Preview, MaterialMode::Deep) => OpticsRecipe {
             curvature: 0.22,
             dome_depth: 0.70,
             meniscus_bend_dip: 8.0,
@@ -534,6 +576,56 @@ pub fn recipe(
     tier: QualityTier,
 ) -> OpticsRecipe {
     builtin_recipe(role, mode, policy, tier).clamped()
+}
+
+/// 九卡入户配方（Gate 4）：在 `Card` 角色基础配方上按 [`CardDensity`] 做有界微调。
+///
+/// - `Dense`：吸收 +0.04、清晰权重 −0.04（更多取霜化样本）、护栏更严 0.006、
+///   水线/倒角/镜面/内发光略收（×0.92–0.94），保住 4×3 卡里最小字号的可读性。
+/// - `Regular`：与 [`recipe`] 的 `Card` 结果完全一致。
+/// - `Compact`：吸收 −0.03、清晰权重 +0.03、边光/镜面略提（×1.06–1.07），护栏不变。
+///
+/// 三种分档的 `frost_sigma_dip` 相同：运行时只跑一次共享霜化。所有结果经 `.clamped()`。
+pub fn recipe_for_card_density(
+    density: CardDensity,
+    mode: MaterialMode,
+    policy: SurfacePolicy,
+    tier: QualityTier,
+) -> OpticsRecipe {
+    let mut r = builtin_recipe(SurfaceRole::Card, mode, policy, tier);
+    match density {
+        CardDensity::Regular => {}
+        CardDensity::Dense => {
+            r.absorption += 0.040;
+            r.clarity -= 0.040;
+            r.luma_guard -= 0.006;
+            r.saturation += 0.020;
+            r.sheen *= 0.92;
+            r.bevel_alpha *= 0.92;
+            r.glow *= 0.94;
+            r.specular *= 0.93;
+        }
+        CardDensity::Compact => {
+            r.absorption -= 0.030;
+            r.clarity += 0.030;
+            r.saturation += 0.020;
+            r.sheen *= 1.07;
+            r.bevel_alpha *= 1.06;
+            r.glow *= 1.06;
+            r.specular *= 1.06;
+        }
+    }
+    r.clamped()
+}
+
+/// 按卡片类型取入户配方（[`CardDensity::of_kind`] + [`recipe_for_card_density`]）。
+pub fn recipe_for_card(
+    kind: CardKind,
+    mode: MaterialMode,
+    policy: SurfacePolicy,
+    tier: QualityTier,
+) -> OpticsRecipe {
+    recipe_for_card_density(CardDensity::of_kind(kind), mode, policy, tier)
 }
 
 fn builtin_recipe(
@@ -847,6 +939,12 @@ pub fn relative_luminance(rgb: [f32; 3]) -> f32 {
 pub struct SurfaceFrame {
     /// 表面输出纹理尺寸（px）。
     pub size_px: [f32; 2],
+    /// 输出纹理内实际圆角表面矩形 `[left, top, right, bottom]`（纹理局部物理 px）。
+    ///
+    /// `None` = 整个纹理就是表面（卡片/面板/菜单）。Dock 这类「窗口固定、玻璃条宽度随
+    /// 悬停动画变化」的补偿表面使用固定尺寸纹理 + 活动子矩形：矩形外输出透明，折射/水线/
+    /// 霜化几何全部按活动子矩形计算，避免每帧重建共享纹理。
+    pub active_rect_px: Option<[f32; 4]>,
     /// 圆角半径（px）。
     pub radius_px: f32,
     /// 表面左上角在捕获纹理里的坐标（px，整数像素原点）。
@@ -878,6 +976,7 @@ impl SurfaceFrame {
     ) -> Self {
         Self {
             size_px,
+            active_rect_px: None,
             radius_px,
             capture_origin_px,
             capture_size_px,
@@ -894,20 +993,22 @@ impl SurfaceFrame {
 /// HLSL 常量缓冲契约（`cbuffer LiquidParams : register(b0)` 按 vec4 分组，每组 16 字节）。
 ///
 /// ```text
-/// g0 = [ size_px.x, size_px.y, radius_px, aa_px ]          // aa_px = 1.0（物理像素 AA 宽度）
-/// g1 = [ center_px.x, center_px.y, capture_origin_px.x, capture_origin_px.y ]
+/// g0 = [ size_px.x, size_px.y, radius_px, aa_px ]          // 输出纹理尺寸；aa_px = 1.0（物理像素 AA 宽度）
+/// g1 = [ half_w_px, half_h_px, capture_origin_px.x, capture_origin_px.y ]  // 活动矩形半宽高（整纹理时 = size/2）
 /// g2 = [ capture_size_px.x, capture_size_px.y, curvature, dome_peak_px ]
 /// g3 = [ bend_px, bend_width_px, dispersion, clarity ]
 /// g4 = [ absorption, saturation, brightness, scatter ]
 /// g5 = [ luma_guard, guard_strength, sheen, sheen_width_px ]
 /// g6 = [ sheen_falloff, bevel_alpha, bevel_width_px, glow ]
 /// g7 = [ glow_falloff, glow_radius_px, highlight_max, texture_scale ]
-/// g8 = [ light_dir.x, light_dir.y, pointer_px.x, pointer_px.y ]
+/// g8 = [ light_dir.x, light_dir.y, pointer_px.x, pointer_px.y ]   // pointer 为纹理局部 px
 /// g9 = [ pointer_on, hover, press, effective_intensity ]
 /// g10= [ text_first, specular, tier_low, flags_reserved ]
-/// g11= [ reserved x4 ]
+/// g11= [ active_center_px.x, active_center_px.y, reserved, reserved ] // 活动矩形中心（纹理局部 px；整纹理时 = half）
 /// ```
 /// `glow_radius_px` = 0.55·min(halfW, halfH) 作为内发光落点半径基准。
+/// 表面 SDF/球冠/液唇/高光几何全部以 `active_rect_px` 为准；着色采样坐标仍是
+/// `capture_origin + px`（`px` 为纹理局部像素中心），所以固定纹理内可滑动/缩放活动玻璃条。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShaderUniforms {
@@ -941,7 +1042,9 @@ impl ShaderUniforms {
         };
         let w = finite_or(frame.size_px[0], 1.0).max(1.0);
         let h = finite_or(frame.size_px[1], 1.0).max(1.0);
-        let half = [w * 0.5, h * 0.5];
+        let rect = resolve_active_rect(frame.active_rect_px, w, h);
+        let half = [(rect[2] - rect[0]) * 0.5, (rect[3] - rect[1]) * 0.5];
+        let center = [(rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5];
         let a = half[0].min(half[1]);
         let radius_px = clamp_finite(frame.radius_px, 0.0, a, 0.0);
         let dome_peak_px = r.dome_depth * r.curvature * a;
@@ -964,6 +1067,7 @@ impl ShaderUniforms {
         Self {
             g0: [w, h, radius_px, 1.0],
             g1: [half[0], half[1], finite_or(frame.capture_origin_px[0], 0.0), finite_or(frame.capture_origin_px[1], 0.0)],
+            // g11 在下方填充：活动矩形中心（纹理局部 px）。
             g2: [finite_or(frame.capture_size_px[0], w).max(1.0), finite_or(frame.capture_size_px[1], h).max(1.0), r.curvature, dome_peak_px],
             g3: [bend_px, bend_width_px, r.dispersion, r.clarity],
             g4: [r.absorption, r.saturation, r.brightness, r.scatter],
@@ -978,9 +1082,29 @@ impl ShaderUniforms {
                 0.0,
                 0.0,
             ],
-            g11: [0.0; 4],
+            g11: [center[0], center[1], 0.0, 0.0],
         }
     }
+}
+
+/// 归一化活动矩形：`None` / 非有限 / 退化（宽或高 < 1px）→ 整纹理 `[0,0,w,h]`；
+/// 其余夹到纹理范围内。保持确定性，供 CPU 参考与 GPU uniforms 共用。
+pub fn resolve_active_rect(rect: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
+    let full = [0.0, 0.0, w, h];
+    let Some(r) = rect else {
+        return full;
+    };
+    if r.iter().any(|v| !v.is_finite()) {
+        return full;
+    }
+    let l = r[0].clamp(0.0, w);
+    let t = r[1].clamp(0.0, h);
+    let rr = r[2].clamp(0.0, w);
+    let b = r[3].clamp(0.0, h);
+    if rr - l < 1.0 || b - t < 1.0 {
+        return full;
+    }
+    [l, t, rr, b]
 }
 
 // ───────────────────────────── CPU 参考像素函数 ─────────────────────────────
@@ -998,7 +1122,9 @@ pub fn evaluate_pixel(
     sample: &impl Fn([f32; 2], bool) -> [f32; 3],
 ) -> [f32; 4] {
     let half = [u.g1[0], u.g1[1]];
-    let rel = [px[0] - half[0], px[1] - half[1]];
+    // 活动矩形中心（g11.xy；整纹理时等于 half）。`half` 只作 SDF 半宽高，不再假定中心=半宽高。
+    let center = [u.g11[0], u.g11[1]];
+    let rel = [px[0] - center[0], px[1] - center[1]];
     let radius = u.g0[2];
     let sd = sd_round_box(rel, half, radius);
     let alpha = shell_coverage(sd, u.g0[3]);
@@ -1213,6 +1339,69 @@ mod tests {
     }
 
     #[test]
+    fn active_rect_uniforms_keep_texture_size_and_use_subrect_geometry() {
+        let r = recipe(SurfaceRole::Dock, MaterialMode::Clear, SurfacePolicy::IconFirst, QualityTier::Balanced);
+        // 固定 300×80 纹理，活动条 [30, 0, 270, 80]（宽 240、高 80、中心 (150,40)）
+        let mut sub = frame_for(SurfaceRole::Dock, MaterialMode::Clear, SurfacePolicy::IconFirst, 300.0, 80.0, 1.0);
+        sub.active_rect_px = Some([30.0, 0.0, 270.0, 80.0]);
+        let us = ShaderUniforms::from_recipe(&r, &sub, SurfacePolicy::IconFirst, 1.0);
+        // 等价整纹理表面 240×80、纹理左上角比父纹理多偏移 30px
+        let mut full = frame_for(SurfaceRole::Dock, MaterialMode::Clear, SurfacePolicy::IconFirst, 240.0, 80.0, 1.0);
+        full.capture_origin_px = [sub.capture_origin_px[0] + 30.0, sub.capture_origin_px[1]];
+        let uf = ShaderUniforms::from_recipe(&r, &full, SurfacePolicy::IconFirst, 1.0);
+        assert_eq!((us.g0[0], us.g0[1]), (300.0, 80.0), "g0 仍是输出纹理尺寸");
+        assert_eq!((us.g1[0], us.g1[1]), (120.0, 40.0), "g1 是活动矩形半宽高");
+        assert_eq!((us.g11[0], us.g11[1]), (150.0, 40.0), "g11 是活动矩形中心");
+        // 除纹理尺寸 g0.xy 与采样原点（已补偿）外，几何/光学参数逐位一致
+        for (a, b, what) in [
+            (us.g0[2], uf.g0[2], "radius"),
+            (us.g2[3], uf.g2[3], "dome_peak"),
+            (us.g7[1], uf.g7[1], "glow_radius"),
+            (us.g3[0], uf.g3[0], "bend"),
+        ] {
+            assert!(close(a, b, 1e-6), "{what}: sub={a} full={b}");
+        }
+        // 非有限/退化/越界活动矩形：回落整纹理或夹回纹理内
+        assert_eq!(resolve_active_rect(None, 300.0, 80.0), [0.0, 0.0, 300.0, 80.0]);
+        assert_eq!(resolve_active_rect(Some([f32::NAN, 0.0, 10.0, 10.0]), 300.0, 80.0), [0.0, 0.0, 300.0, 80.0]);
+        assert_eq!(resolve_active_rect(Some([100.0, 0.0, 100.5, 80.0]), 300.0, 80.0), [0.0, 0.0, 300.0, 80.0]);
+        assert_eq!(resolve_active_rect(Some([-20.0, -5.0, 400.0, 100.0]), 300.0, 80.0), [0.0, 0.0, 300.0, 80.0]);
+    }
+
+    #[test]
+    fn active_rect_pixels_match_equivalent_standalone_surface() {
+        let r = recipe(SurfaceRole::Dock, MaterialMode::Deep, SurfacePolicy::IconFirst, QualityTier::Balanced);
+        let mut sub = frame_for(SurfaceRole::Dock, MaterialMode::Deep, SurfacePolicy::IconFirst, 320.0, 64.0, 1.0);
+        sub.active_rect_px = Some([48.0, 0.0, 272.0, 64.0]);
+        sub.pointer_px = [180.0, 30.0];
+        sub.pointer_on = 1.0;
+        sub.hover = 0.7;
+        let us = ShaderUniforms::from_recipe(&r, &sub, SurfacePolicy::IconFirst, 1.0);
+        let mut full = frame_for(SurfaceRole::Dock, MaterialMode::Deep, SurfacePolicy::IconFirst, 224.0, 64.0, 1.0);
+        full.capture_origin_px = [sub.capture_origin_px[0] + 48.0, sub.capture_origin_px[1]];
+        // 指针同样换算到子表面坐标系
+        full.pointer_px = [sub.pointer_px[0] - 48.0, sub.pointer_px[1]];
+        full.pointer_on = sub.pointer_on;
+        full.hover = sub.hover;
+        let uf = ShaderUniforms::from_recipe(&r, &full, SurfacePolicy::IconFirst, 1.0);
+        let s = solid([0.3, 0.5, 0.25]);
+        for y in 0..64 {
+            for x in 0..320 {
+                let px = [x as f32 + 0.5, y as f32 + 0.5];
+                let got = evaluate_pixel(&us, px, &s);
+                if (48..272).contains(&x) {
+                    let want = evaluate_pixel(&uf, [px[0] - 48.0, px[1]], &s);
+                    for c in 0..4 {
+                        assert!(close(got[c], want[c], 1e-6), "({x},{y}) c{c}: sub={} full={}", got[c], want[c]);
+                    }
+                } else {
+                    assert_eq!(got, [0.0, 0.0, 0.0, 0.0], "活动矩形外必须透明 ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sdf_basics_and_aa() {
         let half = [100.0, 60.0];
         assert!(sd_round_box([0.0, 0.0], half, 16.0) < 0.0);
@@ -1383,8 +1572,96 @@ mod tests {
         assert!(low.sheen < high.sheen && low.frost_sigma_dip <= high.frost_sigma_dip);
         assert!(low.meniscus_bend_dip == high.meniscus_bend_dip && low.curvature == high.curvature);
         assert_eq!(default_policy(SurfaceRole::Dock), SurfacePolicy::IconFirst);
-        for r in [SurfaceRole::Card, SurfaceRole::Panel, SurfaceRole::Menu] {
+        for r in [SurfaceRole::Card, SurfaceRole::Panel, SurfaceRole::Menu, SurfaceRole::Preview] {
             assert_eq!(default_policy(r), SurfacePolicy::TextFirst);
+        }
+        // Gate 7 预览角色与真实卡片同配方（只多一个可灰度开关，不另造一套光学）。
+        assert_eq!(
+            recipe(SurfaceRole::Preview, MaterialMode::Clear, SurfacePolicy::TextFirst, QualityTier::Balanced),
+            recipe(SurfaceRole::Card, MaterialMode::Clear, SurfacePolicy::TextFirst, QualityTier::Balanced)
+        );
+        assert_eq!(
+            recipe(SurfaceRole::Preview, MaterialMode::Deep, SurfacePolicy::TextFirst, QualityTier::Balanced),
+            recipe(SurfaceRole::Card, MaterialMode::Deep, SurfacePolicy::TextFirst, QualityTier::Balanced)
+        );
+    }
+
+    #[test]
+    fn card_density_maps_all_nine_managed_kinds_and_stays_bounded() {
+        use crate::config::MANAGED_CARD_KINDS;
+
+        assert_eq!(CardDensity::of_kind(CardKind::Disks), CardDensity::Dense);
+        assert_eq!(CardDensity::of_kind(CardKind::Weather), CardDensity::Dense);
+        assert_eq!(CardDensity::of_kind(CardKind::Calendar), CardDensity::Dense);
+        assert_eq!(CardDensity::of_kind(CardKind::Performance), CardDensity::Regular);
+        assert_eq!(CardDensity::of_kind(CardKind::Clock), CardDensity::Regular);
+        assert_eq!(CardDensity::of_kind(CardKind::Music), CardDensity::Regular);
+        assert_eq!(CardDensity::of_kind(CardKind::Todo), CardDensity::Regular);
+        assert_eq!(CardDensity::of_kind(CardKind::NetRate), CardDensity::Compact);
+        assert_eq!(CardDensity::of_kind(CardKind::Pomodoro), CardDensity::Compact);
+        assert_eq!(CardDensity::of_kind(CardKind::Notify), CardDensity::Dense);
+        assert_eq!(MANAGED_CARD_KINDS.len(), 9);
+
+        for mode in [MaterialMode::Clear, MaterialMode::Deep] {
+            for tier in [QualityTier::High, QualityTier::Balanced, QualityTier::Low] {
+                let regular = recipe_for_card_density(
+                    CardDensity::Regular,
+                    mode,
+                    SurfacePolicy::TextFirst,
+                    tier,
+                );
+                assert_eq!(
+                    regular,
+                    recipe(SurfaceRole::Card, mode, SurfacePolicy::TextFirst, tier),
+                    "Regular 分档必须与既有 Card 配方逐位一致"
+                );
+                let dense = recipe_for_card_density(
+                    CardDensity::Dense,
+                    mode,
+                    SurfacePolicy::TextFirst,
+                    tier,
+                );
+                let compact = recipe_for_card_density(
+                    CardDensity::Compact,
+                    mode,
+                    SurfacePolicy::TextFirst,
+                    tier,
+                );
+                for r in [dense, regular, compact] {
+                    assert_eq!(r, r.clamped(), "分档配方必须已夹到安全范围");
+                    assert!(r.absorption <= MAX_ABSORPTION);
+                    assert!(r.clarity >= 0.0 && r.clarity <= MAX_CLARITY);
+                    assert!(r.luma_guard >= MIN_LUMA_GUARD && r.luma_guard <= MAX_LUMA_GUARD);
+                    // 九卡共用一次霜化：分档绝不改 σ。
+                    assert_eq!(r.frost_sigma_dip, regular.frost_sigma_dip);
+                }
+                // 密度越高越深、越霜、边光越克制；紧凑卡更清透、边光更明显，但护栏不减。
+                assert!(dense.absorption > regular.absorption);
+                assert!(regular.absorption > compact.absorption);
+                assert!(dense.clarity < regular.clarity);
+                assert!(regular.clarity < compact.clarity);
+                assert!(dense.luma_guard < regular.luma_guard);
+                assert_eq!(compact.luma_guard, regular.luma_guard);
+                assert_eq!(compact.guard_strength, regular.guard_strength);
+                assert!(dense.sheen < regular.sheen && regular.sheen < compact.sheen);
+                assert!(dense.bevel_alpha < regular.bevel_alpha);
+                assert!(regular.bevel_alpha < compact.bevel_alpha);
+                assert!(dense.specular < regular.specular && regular.specular < compact.specular);
+                assert!(dense.glow < regular.glow && regular.glow < compact.glow);
+            }
+        }
+        for kind in MANAGED_CARD_KINDS {
+            for mode in [MaterialMode::Clear, MaterialMode::Deep] {
+                assert_eq!(
+                    recipe_for_card(kind, mode, SurfacePolicy::TextFirst, QualityTier::Balanced),
+                    recipe_for_card_density(
+                        CardDensity::of_kind(kind),
+                        mode,
+                        SurfacePolicy::TextFirst,
+                        QualityTier::Balanced
+                    )
+                );
+            }
         }
     }
 
@@ -1620,6 +1897,30 @@ mod tests {
             let deep_out = evaluate_pixel(&ud, [150.0, 130.0], &solid([0.98, 0.98, 0.98]));
             let deep_l = relative_luminance([deep_out[0], deep_out[1], deep_out[2]]);
             assert!(deep_l <= rd.luma_guard * 1.06);
+        }
+        // Gate 4：九类桌面卡（含 Dense/Compact 密度分档）在清透/深色两档都守白字护栏；
+        // Dense 的护栏更严，Compact 不放松护栏。
+        let f = frame_for(SurfaceRole::Card, MaterialMode::Clear, SurfacePolicy::TextFirst, 270.0, 224.0, 1.0);
+        for kind in crate::config::MANAGED_CARD_KINDS {
+            for mode in [MaterialMode::Clear, MaterialMode::Deep] {
+                let r = recipe_for_card(kind, mode, SurfacePolicy::TextFirst, QualityTier::Balanced);
+                let u = ShaderUniforms::from_recipe(&r, &f, SurfacePolicy::TextFirst, 1.0);
+                for bg in [
+                    [0.98f32, 0.98, 0.98],
+                    [0.95, 0.85, 0.25],
+                    [0.2, 0.9, 0.25],
+                    [0.15, 0.4, 0.95],
+                    [0.95, 0.35, 0.3],
+                ] {
+                    let out = evaluate_pixel(&u, [135.0, 112.0], &solid(bg));
+                    let l = relative_luminance([out[0], out[1], out[2]]);
+                    assert!(
+                        l <= r.luma_guard * 1.06,
+                        "{kind:?}/{mode:?} 亮底 {bg:?} 输出相对亮度 {l} 超过护栏 {}",
+                        r.luma_guard
+                    );
+                }
+            }
         }
     }
 

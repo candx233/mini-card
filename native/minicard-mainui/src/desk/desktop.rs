@@ -197,6 +197,7 @@ pub(super) fn paint_desktop(
             st.theme_dark,
             !st.text_light,
             accent,
+            Some(preview::liquid_key_card(i)),
         )?;
         if dim {
             g.pop_opacity();
