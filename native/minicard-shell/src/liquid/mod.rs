@@ -1,8 +1,9 @@
 //! 液态玻璃 GPU 管线（Windows-only）：嵌入的 HLSL 字节码 + 离屏 D3D11 原语。
 //!
-//! - 着色器源码：`surface_ps.hlsl` / `blur_ps.hlsl` / `fullscreen_vs.hlsl`，由
-//!   `tools/shaders/compile_liquid_glass.ps1` 用 Windows SDK fxc **离线**编译为 `compiled/*.cso`，
-//!   这里 `include_bytes!` 嵌入；运行时不需要 SDK fxc 路径，也不每帧重编译。
+//! - 着色器源码：`surface_ps.hlsl` / `blur_ps.hlsl` / `fullscreen_vs.hlsl` / `probe_ps.hlsl`，
+//!   由 `build.rs` 在构建期用 Windows SDK fxc 编译到 `OUT_DIR` 后 `include_bytes!` 嵌入；
+//!   源码不提交 `.cso` 编译产物，运行时不依赖 SDK fxc 路径，也不每帧重编译。
+//!   也可用 `tools/shaders/compile_liquid_glass.ps1` 手动编译到 `compiled/` 查看产物。
 //! - 光学数学与 `minicard_core::liquid_glass::evaluate_pixel` 逐行对应；常量缓冲布局 =
 //!   `minicard_core::liquid_glass::ShaderUniforms`（12 个 vec4 = 192 字节）。
 //! - 本模块只放 GPU 原语与 golden 测试；采集 / 运行时 / Gfx 集成在后续 Gate 3 的
@@ -17,15 +18,17 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 /// 嵌入的顶点着色器字节码（全屏三角形，SV_VertexID）。
-pub const FULLSCREEN_VS: &[u8] = include_bytes!("compiled/fullscreen_vs.cso");
-/// 嵌入的一维高斯霜化像素着色器字节码（横/纵各跑一次）。
-pub const BLUR_PS: &[u8] = include_bytes!("compiled/blur_ps.cso");
+pub const FULLSCREEN_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fullscreen_vs.cso"));
+/// 嵌入的线性解码高斯霜化像素着色器字节码（横向 pass：sRGB 捕获 → 线性 temp）。
+pub const BLUR_PS_DECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur_ps_decode.cso"));
+/// 嵌入的纯线性高斯霜化像素着色器字节码（纵向 pass：线性 temp → 重霜/轻霜纹理）。
+pub const BLUR_PS_LINEAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blur_ps_linear.cso"));
 /// 嵌入的变化探测探针字节码（64×36 派生摘要，仅用于空闲门控的「有没有变」判断）。
-pub const PROBE_PS: &[u8] = include_bytes!("compiled/probe_ps.cso");
+pub const PROBE_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_ps.cso"));
 /// 表面着色器字节码：输出 RGBA 顺序（R8G8B8A8_UNORM 目标 / golden 对比）。
-pub const SURFACE_PS_RGBA: &[u8] = include_bytes!("compiled/surface_ps_rgba.cso");
+pub const SURFACE_PS_RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/surface_ps_rgba.cso"));
 /// 表面着色器字节码：输出 BGRA 顺序（B8G8R8A8_UNORM 目标 / D2D 位图）。
-pub const SURFACE_PS_BGRA: &[u8] = include_bytes!("compiled/surface_ps_bgra.cso");
+pub const SURFACE_PS_BGRA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/surface_ps_bgra.cso"));
 
 /// 全屏三角形顶点着色器。
 pub fn create_fullscreen_vs(device: &ID3D11Device) -> Result<ID3D11VertexShader> {
@@ -36,11 +39,12 @@ pub fn create_fullscreen_vs(device: &ID3D11Device) -> Result<ID3D11VertexShader>
     }
 }
 
-/// 霜化模糊像素着色器。
-pub fn create_blur_ps(device: &ID3D11Device) -> Result<ID3D11PixelShader> {
+/// 霜化模糊像素着色器；`decode=true` 取横向解码变体（sRGB → 线性），否则取纵向线性变体。
+pub fn create_blur_ps(device: &ID3D11Device, decode: bool) -> Result<ID3D11PixelShader> {
+    let bytes = if decode { BLUR_PS_DECODE } else { BLUR_PS_LINEAR };
     unsafe {
         let mut ps: Option<ID3D11PixelShader> = None;
-        device.CreatePixelShader(BLUR_PS, None, Some(&mut ps))?;
+        device.CreatePixelShader(bytes, None, Some(&mut ps))?;
         ps.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))
     }
 }

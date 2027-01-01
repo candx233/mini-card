@@ -28,5 +28,8 @@ __pycache__/
 /.release/
 /.oil-ui/
 
+# Generated shader bytecode (build.rs compiles HLSL into OUT_DIR)
+/native/minicard-shell/src/liquid/compiled/
+
 # Local verification scripts (never committed)
 /tools/verify/

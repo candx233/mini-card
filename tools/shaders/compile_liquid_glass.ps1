@@ -30,7 +30,8 @@ function Invoke-Fxc([string[]]$Arguments) {
 }
 
 Invoke-Fxc @('/T', 'vs_5_0', '/E', 'main', '/O3', '/Fo', (Join-Path $out 'fullscreen_vs.cso'), (Join-Path $src 'fullscreen_vs.hlsl'))
-Invoke-Fxc @('/T', 'ps_5_0', '/E', 'main', '/O3', '/Fo', (Join-Path $out 'blur_ps.cso'), (Join-Path $src 'blur_ps.hlsl'))
+Invoke-Fxc @('/T', 'ps_5_0', '/E', 'main', '/O3', '/D', 'LIQUID_BLUR_DECODE=1', '/Fo', (Join-Path $out 'blur_ps_decode.cso'), (Join-Path $src 'blur_ps.hlsl'))
+Invoke-Fxc @('/T', 'ps_5_0', '/E', 'main', '/O3', '/Fo', (Join-Path $out 'blur_ps_linear.cso'), (Join-Path $src 'blur_ps.hlsl'))
 Invoke-Fxc @('/T', 'ps_5_0', '/E', 'main', '/O3', '/Fo', (Join-Path $out 'probe_ps.cso'), (Join-Path $src 'probe_ps.hlsl'))
 Invoke-Fxc @('/T', 'ps_5_0', '/E', 'main', '/O3', '/Fo', (Join-Path $out 'surface_ps_rgba.cso'), (Join-Path $src 'surface_ps.hlsl'))
 Invoke-Fxc @('/T', 'ps_5_0', '/E', 'main', '/O3', '/D', 'LIQUID_OUTPUT_BGRA=1', '/Fo', (Join-Path $out 'surface_ps_bgra.cso'), (Join-Path $src 'surface_ps.hlsl'))

@@ -1049,7 +1049,8 @@ struct ThreadGpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
-    blur_ps: ID3D11PixelShader,
+    blur_ps_decode: ID3D11PixelShader,
+    blur_ps_linear: ID3D11PixelShader,
     surface_ps: ID3D11PixelShader,
     probe_ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
@@ -1064,6 +1065,9 @@ struct ThreadGpu {
     _frost_tex: ID3D11Texture2D,
     frost_srv: ID3D11ShaderResourceView,
     frost_rtv: ID3D11RenderTargetView,
+    _edge_frost_tex: ID3D11Texture2D,
+    edge_frost_srv: ID3D11ShaderResourceView,
+    edge_frost_rtv: ID3D11RenderTargetView,
     probe_tex: ID3D11Texture2D,
     _probe_srv: ID3D11ShaderResourceView,
     probe_rtv: ID3D11RenderTargetView,
@@ -1077,7 +1081,8 @@ fn setup_thread_gpu(shared: &Arc<Shared>) -> std::result::Result<(ThreadGpu, Cap
     let mh = shared.monitor_size[1];
     let e2 = |what: &str, e: windows::core::Error| format!("{what}: {e:?}");
     let vs = create_fullscreen_vs(&device).map_err(|e| e2("VS", e))?;
-    let blur_ps = create_blur_ps(&device).map_err(|e| e2("blur PS", e))?;
+    let blur_ps_decode = create_blur_ps(&device, true).map_err(|e| e2("blur decode PS", e))?;
+    let blur_ps_linear = create_blur_ps(&device, false).map_err(|e| e2("blur linear PS", e))?;
     let surface_ps = create_surface_ps(&device, false).map_err(|e| e2("surface PS", e))?;
     let probe_ps = create_probe_ps(&device).map_err(|e| e2("probe PS", e))?;
     let sampler = create_linear_clamp_sampler(&device).map_err(|e| e2("sampler", e))?;
@@ -1093,6 +1098,9 @@ fn setup_thread_gpu(shared: &Arc<Shared>) -> std::result::Result<(ThreadGpu, Cap
     let frost_tex = tex(&device, mw, mh, DXGI_FORMAT_R32G32B32A32_FLOAT, rt_bind).map_err(|e| e2("frost tex", e))?;
     let frost_srv = srv(&device, &frost_tex).map_err(|e| e2("frost srv", e))?;
     let frost_rtv = rtv(&device, &frost_tex).map_err(|e| e2("frost rtv", e))?;
+    let edge_frost_tex = tex(&device, mw, mh, DXGI_FORMAT_R32G32B32A32_FLOAT, rt_bind).map_err(|e| e2("edge frost tex", e))?;
+    let edge_frost_srv = srv(&device, &edge_frost_tex).map_err(|e| e2("edge frost srv", e))?;
+    let edge_frost_rtv = rtv(&device, &edge_frost_tex).map_err(|e| e2("edge frost rtv", e))?;
     let probe_tex = tex(&device, PROBE_W, PROBE_H, DXGI_FORMAT_R32G32B32A32_FLOAT, rt_bind).map_err(|e| e2("probe tex", e))?;
     let probe_srv = srv(&device, &probe_tex).map_err(|e| e2("probe srv", e))?;
     let probe_rtv = rtv(&device, &probe_tex).map_err(|e| e2("probe rtv", e))?;
@@ -1115,7 +1123,8 @@ fn setup_thread_gpu(shared: &Arc<Shared>) -> std::result::Result<(ThreadGpu, Cap
         device: device.clone(),
         ctx,
         vs,
-        blur_ps,
+        blur_ps_decode,
+        blur_ps_linear,
         surface_ps,
         probe_ps,
         sampler,
@@ -1130,6 +1139,9 @@ fn setup_thread_gpu(shared: &Arc<Shared>) -> std::result::Result<(ThreadGpu, Cap
         _frost_tex: frost_tex,
         frost_srv,
         frost_rtv,
+        _edge_frost_tex: edge_frost_tex,
+        edge_frost_srv,
+        edge_frost_rtv,
         probe_tex: probe_tex.clone(),
         _probe_srv: probe_srv,
         probe_rtv,
@@ -1343,7 +1355,8 @@ fn run_loop(
     let mut active_until = Instant::now() + Duration::from_secs(2);
     let mut last_activity = Instant::now();
     let mut cur_interval_ms = IDLE_INTERVAL_MS;
-    let mut frost_sigma: Option<f32> = None;
+    let mut frost_heavy_sigma: Option<f32> = None;
+    let mut frost_light_sigma: Option<f32> = None;
     let mut last_housekeeping = Instant::now();
     #[cfg(any(debug_assertions, feature = "dev-hooks"))]
     let mut first_dump_done = false;
@@ -1477,7 +1490,8 @@ fn run_loop(
             }
         }
         if changed {
-            frost_sigma = None;
+            frost_heavy_sigma = None;
+            frost_light_sigma = None;
             active_until = now + Duration::from_secs(2);
             last_activity = now;
             if let Ok(mut st) = shared.stats.lock() {
@@ -1506,9 +1520,17 @@ fn run_loop(
                 })
                 .collect();
             order.sort_by(|&a, &b| {
-                let sa = slots[a].recipe.frost_sigma_dip * slots[a].scale;
-                let sb = slots[b].recipe.frost_sigma_dip * slots[b].scale;
-                sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                let ka = (
+                    slots[a].recipe.frost_sigma_dip * slots[a].scale,
+                    slots[a].recipe.edge_frost_sigma_dip * slots[a].scale,
+                );
+                let kb = (
+                    slots[b].recipe.frost_sigma_dip * slots[b].scale,
+                    slots[b].recipe.edge_frost_sigma_dip * slots[b].scale,
+                );
+                ka.0.partial_cmp(&kb.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
             });
             // GPU 计时在拿到第一个 key 之后才开始：避免把 keyed mutex 等消费端归还 key 的等待
             // 算进「液态 pass」耗时（pass 本身只包含霜化 + 表面着色提交）。
@@ -1579,20 +1601,36 @@ fn run_loop(
                 if perf_idx.is_none() {
                     perf_idx = perf.begin(&gpu.ctx);
                 }
-                // 霜化缓存按 σ 复用：changed 时已把 frost_sigma 置空；候选已按 σ 排序，
-                // 同 σ 表面共享一次 blur，不同 σ 各跑一次（Dock + 九卡最多 2 次/帧）。
-                let sigma_px = slot.recipe.frost_sigma_dip * slot.scale;
-                let need_blur = frost_sigma
-                    .map(|s| (s - sigma_px).abs() > 1e-4)
+                // 双档霜化缓存按 σ 复用：changed 时已把两者置空；候选已按 (heavy σ, light σ)
+                // 排序，同值表面共享一次 2D blur，不同值各跑一次。
+                let heavy_sigma_px = slot.recipe.frost_sigma_dip * slot.scale;
+                let need_heavy = frost_heavy_sigma
+                    .map(|s| (s - heavy_sigma_px).abs() > 1e-4)
                     .unwrap_or(true);
-                if need_blur {
-                    if gpu_blur(gpu, sigma_px).is_err() {
+                if need_heavy {
+                    if gpu_blur(gpu, heavy_sigma_px, FrostTier::Heavy).is_err() {
                         let _ = raw_release(&slot.shared_mx, 0);
-                        shared.record_error("霜化 GPU pass 失败 → 回退经典".into());
+                        shared.record_error("体部霜化 GPU pass 失败 → 回退经典".into());
                         shared.stop.store(true, Ordering::Release);
                         break;
                     }
-                    frost_sigma = Some(sigma_px);
+                    frost_heavy_sigma = Some(heavy_sigma_px);
+                    if let Ok(mut st) = shared.stats.lock() {
+                        st.frost_blur_passes += 1;
+                    }
+                }
+                let light_sigma_px = slot.recipe.edge_frost_sigma_dip * slot.scale;
+                let need_light = frost_light_sigma
+                    .map(|s| (s - light_sigma_px).abs() > 1e-4)
+                    .unwrap_or(true);
+                if need_light {
+                    if gpu_blur(gpu, light_sigma_px, FrostTier::Light).is_err() {
+                        let _ = raw_release(&slot.shared_mx, 0);
+                        shared.record_error("边缘轻霜 GPU pass 失败 → 回退经典".into());
+                        shared.stop.store(true, Ordering::Release);
+                        break;
+                    }
+                    frost_light_sigma = Some(light_sigma_px);
                     if let Ok(mut st) = shared.stats.lock() {
                         st.frost_blur_passes += 1;
                     }
@@ -1602,7 +1640,7 @@ fn run_loop(
                     put4(&mut ub, gi * 16, *g);
                 }
                 upload_cb(&gpu.ctx, &gpu.surface_cb, &ub);
-                draw_fs(&gpu.ctx, &gpu.vs, &gpu.surface_ps, &gpu.surface_cb, &slot.rtv, &[gpu.capture_srv.clone(), gpu.frost_srv.clone()], &gpu.sampler, slot.w_px, slot.h_px);
+                draw_fs(&gpu.ctx, &gpu.vs, &gpu.surface_ps, &gpu.surface_cb, &slot.rtv, &[gpu.capture_srv.clone(), gpu.frost_srv.clone(), gpu.edge_frost_srv.clone()], &gpu.sampler, slot.w_px, slot.h_px);
                 unsafe {
                     gpu.ctx.Flush();
                 }
@@ -1743,22 +1781,46 @@ fn put4(buf: &mut [u8], off: usize, v: [f32; 4]) {
     }
 }
 
-/// 横向 + 纵向高斯模糊：`capture_tex` → `temp_tex` → `frost_tex`（与 Gate 2 golden 同一实现）。
-fn gpu_blur(gpu: &ThreadGpu, sigma_px: f32) -> std::result::Result<(), ()> {
+/// 双档霜化目标纹理。
+#[derive(Clone, Copy)]
+enum FrostTier {
+    /// 体部重霜。
+    Heavy,
+    /// 边缘轻霜。
+    Light,
+}
+
+/// 横向（sRGB 解码到线性）+ 纵向（线性）高斯模糊：
+/// `capture_tex` → `temp_tex` → `frost_tex`（Heavy）或 `edge_frost_tex`（Light）。
+fn gpu_blur(gpu: &ThreadGpu, sigma_px: f32, tier: FrostTier) -> std::result::Result<(), ()> {
     let sigma = if sigma_px.is_finite() { sigma_px.max(0.5) } else { 8.0 };
     let radius = gaussian_radius(sigma);
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { gpu.temp_tex.GetDesc(&mut desc) };
     let (w, h) = (desc.Width, desc.Height);
+    let dst_rtv = match tier {
+        FrostTier::Heavy => gpu.frost_rtv.clone(),
+        FrostTier::Light => gpu.edge_frost_rtv.clone(),
+    };
     let mut pb = [0u8; 32];
-    for (dir, dst_rtv, src) in [
-        ([1.0f32, 0.0f32], gpu.temp_rtv.clone(), gpu.capture_srv.clone()),
-        ([0.0f32, 1.0f32], gpu.frost_rtv.clone(), gpu.temp_srv.clone()),
+    for (dir, rtv, src, ps) in [
+        (
+            [1.0f32, 0.0f32],
+            gpu.temp_rtv.clone(),
+            gpu.capture_srv.clone(),
+            &gpu.blur_ps_decode,
+        ),
+        (
+            [0.0f32, 1.0f32],
+            dst_rtv,
+            gpu.temp_srv.clone(),
+            &gpu.blur_ps_linear,
+        ),
     ] {
         put4(&mut pb, 0, [dir[0], dir[1], sigma, radius as f32]);
         put4(&mut pb, 16, [w as f32, h as f32, 0.0, 0.0]);
         upload_cb(&gpu.ctx, &gpu.blur_cb, &pb);
-        draw_fs(&gpu.ctx, &gpu.vs, &gpu.blur_ps, &gpu.blur_cb, &dst_rtv, &[src], &gpu.sampler, w, h);
+        draw_fs(&gpu.ctx, &gpu.vs, ps, &gpu.blur_cb, &rtv, &[src], &gpu.sampler, w, h);
     }
     unsafe { gpu.ctx.Flush() };
     Ok(())

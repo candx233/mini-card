@@ -220,7 +220,17 @@ impl Bg {
 
 // ───────────────────────────── CPU 参考（与 GPU 对齐） ─────────────────────────────
 
+fn srgb_to_linear(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// 可分离高斯模糊（与 `blur_ps.hlsl` 同式）：σ 像素、半径 ceil(3σ)、clamp-to-edge、f32 累加。
+/// 横向 pass 先逐 tap 把 sRGB 编码输入解码到线性光，纵向 pass 在线性光累加；输出线性光。
 fn cpu_blur(img: &Img, sigma_px: f32) -> Vec<[f32; 3]> {
     let w = img.w as usize;
     let h = img.h as usize;
@@ -235,7 +245,7 @@ fn cpu_blur(img: &Img, sigma_px: f32) -> Vec<[f32; 3]> {
                 let px = img.rgb[y * w + sx];
                 let wgt = kernel[ki];
                 for c in 0..3 {
-                    acc[c] += (px[c] as f32 / 255.0) * wgt;
+                    acc[c] += srgb_to_linear(px[c] as f32 / 255.0) * wgt;
                 }
             }
             tmp[y * w + x] = acc;
@@ -261,7 +271,8 @@ fn cpu_blur(img: &Img, sigma_px: f32) -> Vec<[f32; 3]> {
 
 struct CpuSampler<'a> {
     sharp: &'a Img,
-    blur: &'a [[f32; 3]],
+    heavy: &'a [[f32; 3]],
+    light: &'a [[f32; 3]],
     w: usize,
     h: usize,
 }
@@ -297,7 +308,7 @@ impl CpuSampler<'_> {
         out
     }
 
-    fn bilinear_blur(&self, c: [f32; 2]) -> [f32; 3] {
+    fn bilinear_linear(&self, c: [f32; 2], data: &[[f32; 3]]) -> [f32; 3] {
         let x = c[0] - 0.5;
         let y = c[1] - 0.5;
         let x0f = x.floor();
@@ -308,7 +319,7 @@ impl CpuSampler<'_> {
         let y0 = y0f as i32;
         let cx = |i: i32| i.clamp(0, self.w as i32 - 1) as usize;
         let cy = |i: i32| i.clamp(0, self.h as i32 - 1) as usize;
-        let p = |xx: usize, yy: usize| self.blur[yy * self.w + xx];
+        let p = |xx: usize, yy: usize| data[yy * self.w + xx];
         let (x0, x1, y0, y1) = (cx(x0), cx(x0 + 1), cy(y0), cy(y0 + 1));
         let a = p(x0, y0);
         let b = p(x1, y0);
@@ -323,11 +334,11 @@ impl CpuSampler<'_> {
         out
     }
 
-    fn sample(&self, c: [f32; 2], blurred: bool) -> [f32; 3] {
-        if blurred {
-            self.bilinear_blur(c)
-        } else {
-            self.bilinear_sharp(c)
+    fn sample(&self, c: [f32; 2], layer: lg::SampleLayer) -> [f32; 3] {
+        match layer {
+            lg::SampleLayer::Sharp => self.bilinear_sharp(c),
+            lg::SampleLayer::HeavyFrost => self.bilinear_linear(c, self.heavy),
+            lg::SampleLayer::LightFrost => self.bilinear_linear(c, self.light),
         }
     }
 }
@@ -338,7 +349,8 @@ struct Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
-    blur_ps: ID3D11PixelShader,
+    blur_decode: ID3D11PixelShader,
+    blur_linear: ID3D11PixelShader,
     surface_rgba: ID3D11PixelShader,
     surface_bgra: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
@@ -371,7 +383,8 @@ fn try_gpu() -> Option<Gpu> {
         let device = device?;
         let ctx = ctx?;
         let vs = create_fullscreen_vs(&device).ok()?;
-        let blur_ps = create_blur_ps(&device).ok()?;
+        let blur_decode = create_blur_ps(&device, true).ok()?;
+        let blur_linear = create_blur_ps(&device, false).ok()?;
         let surface_rgba = create_surface_ps(&device, false).ok()?;
         let surface_bgra = create_surface_ps(&device, true).ok()?;
         let sampler = create_linear_clamp_sampler(&device).ok()?;
@@ -379,7 +392,8 @@ fn try_gpu() -> Option<Gpu> {
             device,
             ctx,
             vs,
-            blur_ps,
+            blur_decode,
+            blur_linear,
             surface_rgba,
             surface_bgra,
             sampler,
@@ -647,11 +661,19 @@ fn run_case(gpu: &Gpu, case: &Case) -> CaseStats {
 
     // —— CPU 参考 ——
     let bg = case.bg.make();
-    let sigma_px = recipe.frost_sigma_dip * case.scale;
-    let cpu_frost = cpu_blur(&bg, sigma_px);
-    let sampler = CpuSampler { sharp: &bg, blur: &cpu_frost, w: bg.w as usize, h: bg.h as usize };
+    let heavy_sigma_px = recipe.frost_sigma_dip * case.scale;
+    let light_sigma_px = recipe.edge_frost_sigma_dip * case.scale;
+    let cpu_heavy = cpu_blur(&bg, heavy_sigma_px);
+    let cpu_light = cpu_blur(&bg, light_sigma_px);
+    let sampler = CpuSampler {
+        sharp: &bg,
+        heavy: &cpu_heavy,
+        light: &cpu_light,
+        w: bg.w as usize,
+        h: bg.h as usize,
+    };
     let mut cpu_rgba = vec![0u8; (w_px * h_px * 4) as usize];
-    let sample = |c: [f32; 2], blurred: bool| sampler.sample(c, blurred);
+    let sample = |c: [f32; 2], layer: lg::SampleLayer| sampler.sample(c, layer);
     for y in 0..h_px {
         for x in 0..w_px {
             let o = lg::evaluate_pixel(&uniforms, [x as f32 + 0.5, y as f32 + 0.5], &sample);
@@ -665,14 +687,14 @@ fn run_case(gpu: &Gpu, case: &Case) -> CaseStats {
     // —— GPU ——
     let sharp_tex = upload_bg(gpu, &bg).expect("upload bg");
     let sharp_srv = make_srv(&gpu.device, &sharp_tex).expect("sharp srv");
-    let radius = gaussian_radius(sigma_px);
     let mut blur_params = [0u8; 32];
+    let rt_srv_bind = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
     let temp_tex = make_tex(
         &gpu.device,
         bg.w,
         bg.h,
         DXGI_FORMAT_R32G32B32A32_FLOAT,
-        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        rt_srv_bind,
     )
     .expect("temp tex");
     let frost_tex = make_tex(
@@ -680,24 +702,37 @@ fn run_case(gpu: &Gpu, case: &Case) -> CaseStats {
         bg.w,
         bg.h,
         DXGI_FORMAT_R32G32B32A32_FLOAT,
-        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        rt_srv_bind,
     )
-    .expect("frost tex");
+    .expect("heavy frost tex");
+    let edge_frost_tex = make_tex(
+        &gpu.device,
+        bg.w,
+        bg.h,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        rt_srv_bind,
+    )
+    .expect("light frost tex");
     let temp_rtv = make_rtv(&gpu.device, &temp_tex).expect("temp rtv");
     let temp_srv = make_srv(&gpu.device, &temp_tex).expect("temp srv");
-    let frost_rtv = make_rtv(&gpu.device, &frost_tex).expect("frost rtv");
-    let frost_srv = make_srv(&gpu.device, &frost_tex).expect("frost srv");
+    let frost_rtv = make_rtv(&gpu.device, &frost_tex).expect("heavy frost rtv");
+    let frost_srv = make_srv(&gpu.device, &frost_tex).expect("heavy frost srv");
+    let edge_frost_rtv = make_rtv(&gpu.device, &edge_frost_tex).expect("light frost rtv");
+    let edge_frost_srv = make_srv(&gpu.device, &edge_frost_tex).expect("light frost srv");
     let blur_cb = make_cb_bytes(&gpu.device, &blur_params).expect("blur cb");
-
-    // 水平 pass：sharp(BGRA8) → temp(float)
-    put4(&mut blur_params, 0, [1.0, 0.0, sigma_px.max(0.5), radius as f32]);
-    put4(&mut blur_params, 16, [bg.w as f32, bg.h as f32, 0.0, 0.0]);
-    upload_cb(&gpu.ctx, &blur_cb, &blur_params);
-    draw_fullscreen(gpu, &gpu.blur_ps, &blur_cb, &temp_rtv, &[sharp_srv.clone()], bg.w, bg.h);
-    // 垂直 pass：temp(float) → frost(float)
-    put4(&mut blur_params, 0, [0.0, 1.0, sigma_px.max(0.5), radius as f32]);
-    upload_cb(&gpu.ctx, &blur_cb, &blur_params);
-    draw_fullscreen(gpu, &gpu.blur_ps, &blur_cb, &frost_rtv, &[temp_srv.clone()], bg.w, bg.h);
+    let mut blur_2d = |sigma_px: f32, dst_rtv: &ID3D11RenderTargetView| {
+        // 水平 pass：sharp(BGRA8 sRGB) → temp(float 线性)
+        put4(&mut blur_params, 0, [1.0, 0.0, sigma_px.max(0.5), gaussian_radius(sigma_px) as f32]);
+        put4(&mut blur_params, 16, [bg.w as f32, bg.h as f32, 0.0, 0.0]);
+        upload_cb(&gpu.ctx, &blur_cb, &blur_params);
+        draw_fullscreen(gpu, &gpu.blur_decode, &blur_cb, &temp_rtv, &[sharp_srv.clone()], bg.w, bg.h);
+        // 垂直 pass：temp(float 线性) → frost(float 线性)
+        put4(&mut blur_params, 0, [0.0, 1.0, sigma_px.max(0.5), gaussian_radius(sigma_px) as f32]);
+        upload_cb(&gpu.ctx, &blur_cb, &blur_params);
+        draw_fullscreen(gpu, &gpu.blur_linear, &blur_cb, dst_rtv, &[temp_srv.clone()], bg.w, bg.h);
+    };
+    blur_2d(heavy_sigma_px, &frost_rtv);
+    blur_2d(light_sigma_px, &edge_frost_rtv);
 
     // 表面 pass → RGBA8
     let out_tex = make_tex(
@@ -728,30 +763,32 @@ fn run_case(gpu: &Gpu, case: &Case) -> CaseStats {
         &gpu.surface_rgba,
         &surf_cb,
         &out_rtv,
-        &[sharp_srv, frost_srv],
+        &[sharp_srv, frost_srv, edge_frost_srv],
         w_px,
         h_px,
     );
     let (_, _, gpu_rgba) = readback(gpu, &out_tex);
-    // 霜化纹理回读（float RGBA）与 CPU 模糊对比
-    let (_, _, frost_raw) = readback(gpu, &frost_tex);
+    // 霜化纹理回读（float RGBA）与 CPU 线性高斯对比（heavy + light 两份取最大/平均）
     let mut blur_max = 0.0f32;
     let mut blur_sum = 0.0f64;
     let mut blur_n = 0u64;
-    for i in 0..cpu_frost.len() {
-        let f = {
-            let base = i * 16;
-            [
-                f32::from_le_bytes(frost_raw[base..base + 4].try_into().unwrap()),
-                f32::from_le_bytes(frost_raw[base + 4..base + 8].try_into().unwrap()),
-                f32::from_le_bytes(frost_raw[base + 8..base + 12].try_into().unwrap()),
-            ]
-        };
-        for c in 0..3 {
-            let d = (f[c] - cpu_frost[i][c]).abs();
-            blur_max = blur_max.max(d);
-            blur_sum += d as f64;
-            blur_n += 1;
+    for (tex, cpu_frost) in [(&frost_tex, &cpu_heavy), (&edge_frost_tex, &cpu_light)] {
+        let (_, _, frost_raw) = readback(gpu, tex);
+        for i in 0..cpu_frost.len() {
+            let f = {
+                let base = i * 16;
+                [
+                    f32::from_le_bytes(frost_raw[base..base + 4].try_into().unwrap()),
+                    f32::from_le_bytes(frost_raw[base + 4..base + 8].try_into().unwrap()),
+                    f32::from_le_bytes(frost_raw[base + 8..base + 12].try_into().unwrap()),
+                ]
+            };
+            for c in 0..3 {
+                let d = (f[c] - cpu_frost[i][c]).abs();
+                blur_max = blur_max.max(d);
+                blur_sum += d as f64;
+                blur_n += 1;
+            }
         }
     }
 
@@ -1086,6 +1123,10 @@ fn bgra_output_variant_is_channel_swapped_rgba() {
     let sharp_srv = make_srv(&gpu.device, &sharp_tex).unwrap();
     let frost_tex = make_tex(&gpu.device, BG_W, BG_H, DXGI_FORMAT_R32G32B32A32_FLOAT, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32).unwrap();
     let frost_srv = make_srv(&gpu.device, &frost_tex).unwrap();
+    let light_frost_tex = make_tex(&gpu.device, BG_W, BG_H, DXGI_FORMAT_R32G32B32A32_FLOAT, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32).unwrap();
+    let light_frost_rtv = make_rtv(&gpu.device, &light_frost_tex).unwrap();
+    unsafe { gpu.ctx.ClearRenderTargetView(&light_frost_rtv, &[0.35, 0.40, 0.32, 1.0]) };
+    let light_frost_srv = make_srv(&gpu.device, &light_frost_tex).unwrap();
     let mut ub = [0u8; 192];
     for (gi, g) in [uniforms.g0, uniforms.g1, uniforms.g2, uniforms.g3, uniforms.g4, uniforms.g5, uniforms.g6, uniforms.g7, uniforms.g8, uniforms.g9, uniforms.g10, uniforms.g11].iter().enumerate() {
         for i in 0..4 {
@@ -1097,7 +1138,7 @@ fn bgra_output_variant_is_channel_swapped_rgba() {
     let draw = |ps: &ID3D11PixelShader| -> Vec<u8> {
         let out = make_tex(&gpu.device, w_px, h_px, DXGI_FORMAT_R8G8B8A8_UNORM, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32).unwrap();
         let rtv = make_rtv(&gpu.device, &out).unwrap();
-        draw_fullscreen(&gpu, ps, &cb, &rtv, &[sharp_srv.clone(), frost_srv.clone()], w_px, h_px);
+        draw_fullscreen(&gpu, ps, &cb, &rtv, &[sharp_srv.clone(), frost_srv.clone(), light_frost_srv.clone()], w_px, h_px);
         readback(&gpu, &out).2
     };
     let a = draw(&gpu.surface_rgba);
@@ -1183,6 +1224,17 @@ fn perf_probe_surface_and_blur_gpu_time() {
     let frost_rtv = make_rtv(&gpu.device, &frost_tex).unwrap();
     unsafe { gpu.ctx.ClearRenderTargetView(&frost_rtv, &[0.45, 0.5, 0.42, 1.0]) };
     let frost_srv = make_srv(&gpu.device, &frost_tex).unwrap();
+    let light_frost_tex = make_tex(
+        &gpu.device,
+        cw,
+        ch,
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+    )
+    .unwrap();
+    let light_frost_rtv = make_rtv(&gpu.device, &light_frost_tex).unwrap();
+    unsafe { gpu.ctx.ClearRenderTargetView(&light_frost_rtv, &[0.45, 0.5, 0.42, 1.0]) };
+    let light_frost_srv = make_srv(&gpu.device, &light_frost_tex).unwrap();
 
     // Dock Clear 配方，1325×170（固定最大宽纹理 1:1）
     let (w, h) = (1325u32, 170u32);
@@ -1231,7 +1283,7 @@ fn perf_probe_surface_and_blur_gpu_time() {
             &gpu.surface_bgra,
             &surf_cb,
             &out_rtv,
-            &[sharp_srv.clone(), frost_srv.clone()],
+            &[sharp_srv.clone(), frost_srv.clone(), light_frost_srv.clone()],
             w,
             h,
         );
@@ -1257,7 +1309,7 @@ fn perf_probe_surface_and_blur_gpu_time() {
             &gpu.surface_bgra,
             &surf_cb,
             &out_rtv,
-            &[sharp_srv.clone(), frost_srv.clone()],
+            &[sharp_srv.clone(), frost_srv.clone(), light_frost_srv.clone()],
             w,
             h,
         );
@@ -1285,9 +1337,9 @@ fn perf_probe_surface_and_blur_gpu_time() {
         samples.iter().copied().fold(0.0f32, f32::max)
     );
 
-    // 1920×1080 高斯霜化 2 passes（σ=8 Clear）
-    let sigma = recipe.frost_sigma_dip;
-    let radius = gaussian_radius(sigma);
+    // 1920×1080 线性高斯大/轻两档霜化（每档 2 passes；共 4 passes）
+    let sigma_heavy = recipe.frost_sigma_dip;
+    let sigma_light = recipe.edge_frost_sigma_dip;
     let blur_cb = make_cb_bytes(&gpu.device, &[0u8; 32]).unwrap();
     let temp_tex = make_tex(
         &gpu.device,
@@ -1310,13 +1362,17 @@ fn perf_probe_surface_and_blur_gpu_time() {
             gpu.ctx.Begin(&bdisj[i]);
             gpu.ctx.End(&bt0[i]);
         }
-        put4(&mut blur_params, 0, [1.0, 0.0, sigma.max(0.5), radius as f32]);
-        put4(&mut blur_params, 16, [cw as f32, ch as f32, 0.0, 0.0]);
-        upload_cb(&gpu.ctx, &blur_cb, &blur_params);
-        draw_fullscreen(&gpu, &gpu.blur_ps, &blur_cb, &temp_rtv, &[sharp_srv.clone()], cw, ch);
-        put4(&mut blur_params, 0, [0.0, 1.0, sigma.max(0.5), radius as f32]);
-        upload_cb(&gpu.ctx, &blur_cb, &blur_params);
-        draw_fullscreen(&gpu, &gpu.blur_ps, &blur_cb, &frost_rtv, &[temp_srv.clone()], cw, ch);
+        let mut pass = |dir: [f32; 4], dst: &ID3D11RenderTargetView, src: &ID3D11ShaderResourceView, ps: &ID3D11PixelShader| {
+            put4(&mut blur_params, 0, dir);
+            put4(&mut blur_params, 16, [cw as f32, ch as f32, 0.0, 0.0]);
+            upload_cb(&gpu.ctx, &blur_cb, &blur_params);
+            draw_fullscreen(&gpu, ps, &blur_cb, dst, &[src.clone()], cw, ch);
+        };
+        for (sigma, dst) in [(sigma_heavy, &frost_rtv), (sigma_light, &light_frost_rtv)] {
+            let r = gaussian_radius(sigma) as f32;
+            pass([1.0, 0.0, sigma.max(0.5), r], &temp_rtv, &sharp_srv, &gpu.blur_decode);
+            pass([0.0, 1.0, sigma.max(0.5), r], dst, &temp_srv, &gpu.blur_linear);
+        }
         unsafe {
             gpu.ctx.Flush();
             gpu.ctx.End(&bt1[i]);
@@ -1334,7 +1390,7 @@ fn perf_probe_surface_and_blur_gpu_time() {
         }
     }
     println!(
-        "blur 2x 1920x1080 sigma={sigma:.2}: n={} p50={:.3}ms p95={:.3}ms max={:.3}ms",
+        "blur heavy+light 4x 1920x1080 sigma_heavy={sigma_heavy:.2} sigma_light={sigma_light:.2}: n={} p50={:.3}ms p95={:.3}ms max={:.3}ms",
         blur_samples.len(),
         pct(&blur_samples, 0.5),
         pct(&blur_samples, 0.95),
@@ -1346,7 +1402,8 @@ fn perf_probe_surface_and_blur_gpu_time() {
 fn embedded_shader_bytecode_is_dxbc() {
     for (name, bytes) in [
         ("fullscreen_vs", FULLSCREEN_VS),
-        ("blur_ps", BLUR_PS),
+        ("blur_ps_decode", BLUR_PS_DECODE),
+        ("blur_ps_linear", BLUR_PS_LINEAR),
         ("surface_ps_rgba", SURFACE_PS_RGBA),
         ("surface_ps_bgra", SURFACE_PS_BGRA),
     ] {
