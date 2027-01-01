@@ -6,6 +6,16 @@
 
 ## 已修复
 
+- [x] ~~**BUG-005　ChatGPT 图标是透明底黑色标志，直接叠在 Dock 玻璃上很难看，需要加白底。**~~
+  - **现象（2027-01-01，用户反馈）**：Dock 里的 ChatGPT / Codex 图标只有一枚黑色结形标志，背景全透明；放在玻璃条上对比度低、看起来像“透明图标”，用户要求加上白底。
+  - **根因**：`native/minicard-core/src/icon_cache.rs` 从 `shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App` 提取到的 AUMID 图标本身是透明底深色单色字形（256×256，不透明覆盖率约 35%，可见像素近乎纯黑、零饱和）；图标缓存按原样保存并绘制，没有为这类透明字形提供底板。
+  - **修复（2027-01-01）**：`icon_cache.rs` 增加透明底深色字形识别与白色圆角底板合成（`needs_white_plate` / `compose_white_plate` / `ensure_glyph_white_plate`）：覆盖率 5%–65%、透明区域 ≥25%、平均饱和 ≤24 且平均亮度 ≤90 时，生成白色圆角底板（圆角 22.5%，1px 解析抗锯齿）并把字形按 72% 居中缩入；幂等，已垫底图标不会重复处理。AUMID 新提取和旧缓存命中时都会调用（旧 `aumid2-` 缓存就地补齐，无需手动清缓存），普通文件图标新提取路径也复用该处理；彩色/满底图标不误伤。
+  - **验证（2027-01-01）**：新增 `transparent_dark_glyph_icon_gets_white_rounded_plate_once` 覆盖首补白底、圆角外透明、覆盖率变化、幂等与彩色/满底不误伤；隔离配置实测主界面 Dock 页（992×672 截图）的预览条与尺寸预览、以及真实 `minicard-bin --live` Dock 帧（392×236 导出图）中 ChatGPT 均显示为白色圆角底板 + 黑色标志；`cargo xtask test` 全 workspace 通过。
+- [x] ~~**BUG-004　在 Dock 拖动图标换序时，松开鼠标不会释放到落点，图标会一直被鼠标拖着走。**~~
+  - **现象（2027-01-01，用户反馈）**：按住 Dock 图标拖到新位置后松手，图标没有落位，仍跟随鼠标悬浮；拖拽状态没有结束。
+  - **根因**：`native/minicard-bin/src/live/window.rs` 的 `WM_LBUTTONUP` 先调用 `ReleaseCapture()`，再读取 `DOCK_PRESS` 判断是否拖动过；`ReleaseCapture` 会同步派发 `WM_CAPTURECHANGED`，其分支把 `DOCK_PRESS` 清空，导致 `moved` 永远为 false，松手被误派发为 `DockClick` 而不是 `DockDrop`。`drag_from` 因此一直保留，`handle_dock_drop` 也只有在命中换序/未换序分支才清状态，快照缺失等兜底路径会悬挂。
+  - **修复（2027-01-01）**：`WM_LBUTTONUP` 改为先 `take()` 按压现场，再 `ReleaseCapture` 并按现场与松手坐标判定（新增 `dock_press_moved`，曼哈顿位移 >4 DIP 为拖拽），正确派发 `DockDrop` / `DockClick`；`WM_CAPTURECHANGED` 在捕获被抢走且正在拖动时按当前指针位置发送 `DockDrop` 落定；`handle_dock_drop` 在所有分支（含 `DOCK_INTERACTIVE=false`、快照缺失、回收站过滤）统一清空 `drag_from` / `drag_x`。
+  - **验证（2027-01-01）**：新增单测 `dock_press_release_moved_uses_original_press_not_capture_state`；隔离配置启动真实 debug `minicard-bin --live`，用真实鼠标事件把第 1 个图标拖到第 3 槽后松手，`dock.toml` 顺序由 `[DeepSeek Harness, ChatGPT, Steam, QQ, 回收站]` 正确变为 `[ChatGPT, Steam, DeepSeek Harness, QQ, 回收站]`，导出的 Dock 帧中不再出现悬浮粘住的图标；`cargo xtask test` 全 workspace 通过。
 - [x] ~~**BUG-003　主界面 Dock 页的「添加应用」按钮上沿紧贴标题栏最小化/最大化/关闭三键的下沿，两个区域看起来连在一起。**~~
   - **现象（2027-01-01，用户反馈）**：Dock 页右上角「添加应用」按钮的顶边与窗口右上角三个标题栏按钮（最小化 / 最大化 / 关闭）的底边齐平、没有间隙；三个标题栏按钮悬停时底色正好铺到 y=30，与「添加应用」按钮的顶边直接相接。需要把「添加应用」按钮往下调一点。
   - **根因**：`native/minicard-mainui/src/dock.rs` 的 `geometry()` 原先以 `header.title.y + theme::LH_PAGE_TITLE * 0.5` 作为按钮中心线；页面标题顶边 `header.title.y` 是 30（正好是 `Layout::TITLEBAR_H`），标题行高 32，居中后 32 高按钮顶边落回 30，于是按钮从页头带最顶端开始画，与标题栏三键底边零间距。

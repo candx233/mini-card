@@ -215,6 +215,12 @@ pub(super) fn dock_note_recycle_idx(items: &[minicard_core::config::DockItem]) {
     DOCK_RECYCLE_IDX.store(idx, Ordering::Relaxed);
 }
 
+/// 松手时判定是否构成拖拽排序：按下现场与松手坐标的曼哈顿位移 > 4 DIP。
+/// 判定必须在 `ReleaseCapture` 之前用已取走的现场算，不能依赖捕获状态。
+pub(super) fn dock_press_moved(press: Option<(usize, f32, f32)>, x: f32, y: f32) -> bool {
+    press.is_some_and(|(_, px, py)| ((x - px).abs() + (y - py).abs()) > 4.0)
+}
+
 /// 窗内坐标 → 命中图标（走最近一次绘制的几何，与画面同源）
 pub(super) fn dock_hit_at(x: f32, y: f32) -> Option<usize> {
     let snap = DOCK_SNAP.lock().unwrap().clone();

@@ -1,5 +1,17 @@
 use super::*;
 
+#[test]
+fn dock_press_release_moved_uses_original_press_not_capture_state() {
+    let press = Some((3usize, 100.0f32, 204.0f32));
+    // 原位/阈值内仍算点击；>4 DIP 才算拖拽排序。
+    assert!(!dock_press_moved(None, 100.0, 204.0));
+    assert!(!dock_press_moved(press, 100.0, 204.0));
+    assert!(!dock_press_moved(press, 103.0, 205.0), "曼哈顿位移 4 不算拖拽");
+    assert!(dock_press_moved(press, 104.1, 204.0));
+    assert!(dock_press_moved(press, 100.0, 204.0 - 4.5));
+    assert!(dock_press_moved(press, 120.0, 204.0), "横向拖动换序必须判定为拖拽");
+}
+
 #[cfg(any(debug_assertions, feature = "dev-hooks"))]
 #[test]
 fn dock_rm_hook_fires_at_most_once() {

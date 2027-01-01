@@ -264,7 +264,21 @@ pub fn save_png_atomic(path: &Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), S
         return Err("图标缓冲尺寸不符".into());
     }
     let rgba = premultiplied_bgra_to_rgba(bgra);
-    let img = ::image::RgbaImage::from_raw(w, h, rgba).ok_or("图标缓冲尺寸不符")?;
+    save_rgba_png_atomic(path, w, h, &rgba)
+}
+
+/// 直通 alpha RGBA 的原子写盘（`save_png_atomic` 与图标白底补丁共用）。
+fn save_rgba_png_atomic(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    let w_usize = usize::try_from(w).map_err(|_| "图标宽度过大".to_string())?;
+    let h_usize = usize::try_from(h).map_err(|_| "图标高度过大".to_string())?;
+    let expected = w_usize
+        .checked_mul(h_usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "图标尺寸溢出".to_string())?;
+    if w == 0 || h == 0 || rgba.len() != expected {
+        return Err("图标缓冲尺寸不符".into());
+    }
+    let img = ::image::RgbaImage::from_raw(w, h, rgba.to_vec()).ok_or("图标缓冲尺寸不符")?;
     let parent = path.parent().ok_or("图标缓存路径非法")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let tmp = temp_sibling(path)?;
@@ -278,6 +292,141 @@ pub fn save_png_atomic(path: &Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), S
         return Err(e.to_string());
     }
     Ok(())
+}
+
+/// 白底图标的字形缩放比例（四周留白）与圆角比例。
+const GLYPH_PLATE_SCALE: f32 = 0.72;
+const GLYPH_PLATE_RADIUS_K: f32 = 0.225;
+
+/// 透明底深色单色字形图标（例如 ChatGPT/Codex 的黑色结形图标）直接叠在 Dock 玻璃上
+/// 对比度很低、显得“透明”。判据：透明区域占相当比例、可见像素覆盖率不高、且可见像素
+/// 低饱和且偏暗。已垫过白底的图标覆盖率会升到接近整块，因此本判据天然幂等。
+fn needs_white_plate(img: &::image::RgbaImage) -> bool {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let total = w as u64 * h as u64;
+    let (mut transparent, mut opaque, mut sat, mut lum) = (0u64, 0u64, 0u64, 0u64);
+    for px in img.pixels() {
+        let a = px[3];
+        if a < 16 {
+            transparent += 1;
+        }
+        if a > 200 {
+            opaque += 1;
+            let (r, g, b) = (px[0] as u64, px[1] as u64, px[2] as u64);
+            sat += r.max(g).max(b) - r.min(g).min(b);
+            lum += (r * 299 + g * 587 + b * 114) / 1000;
+        }
+    }
+    if opaque == 0 {
+        return false;
+    }
+    let coverage = opaque as f32 / total as f32;
+    let transparent = transparent as f32 / total as f32;
+    let avg_sat = sat as f32 / opaque as f32;
+    let avg_lum = lum as f32 / opaque as f32;
+    (0.05..=0.65).contains(&coverage)
+        && transparent >= 0.25
+        && avg_sat <= 24.0
+        && avg_lum <= 90.0
+}
+
+/// 圆角矩形的 1px 解析抗锯齿覆盖率；坐标以像素中心传入。
+fn rounded_rect_coverage(x: f32, y: f32, w: f32, h: f32, radius: f32) -> f32 {
+    let r = radius.clamp(0.0, w * 0.5).min(h * 0.5);
+    let qx = (x - w * 0.5).abs() - (w * 0.5 - r);
+    let qy = (y - h * 0.5).abs() - (h * 0.5 - r);
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r;
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+/// 取直通 alpha RGBA 的预乘双线性样本；越界返回全透明。
+fn sample_premul(img: &::image::RgbaImage, u: f32, v: f32) -> [f32; 4] {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    if u < -0.5 || v < -0.5 || u > w as f32 - 0.5 || v > h as f32 - 0.5 {
+        return [0.0; 4];
+    }
+    let x0 = u.floor() as i32;
+    let y0 = v.floor() as i32;
+    let tx = u - x0 as f32;
+    let ty = v - y0 as f32;
+    let mut acc = [0.0f32; 4];
+    for (dy, wy) in [(0, 1.0 - ty), (1, ty)] {
+        for (dx, wx) in [(0, 1.0 - tx), (1, tx)] {
+            let (x, y) = (x0 + dx, y0 + dy);
+            if x < 0 || y < 0 || x >= w || y >= h {
+                continue;
+            }
+            let px = img.get_pixel(x as u32, y as u32);
+            let a = px[3] as f32 / 255.0;
+            let k = wx * wy * a;
+            acc[0] += px[0] as f32 / 255.0 * k;
+            acc[1] += px[1] as f32 / 255.0 * k;
+            acc[2] += px[2] as f32 / 255.0 * k;
+            acc[3] += k;
+        }
+    }
+    acc
+}
+
+/// 把透明底深色字形缩进白色圆角底板：字形缩到 72% 居中，底板圆角 22.5% 带 1px 抗锯齿。
+fn compose_white_plate(src: &::image::RgbaImage) -> ::image::RgbaImage {
+    let (w, h) = src.dimensions();
+    let wf = w as f32;
+    let hf = h as f32;
+    let radius = wf.min(hf) * GLYPH_PLATE_RADIUS_K;
+    let mut out = ::image::RgbaImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let px = (x as f32 + 0.5, y as f32 + 0.5);
+            let plate = rounded_rect_coverage(px.0, px.1, wf, hf, radius);
+            // 字形：按比例缩小并居中，目标像素中心映射回源图像素中心坐标。
+            let left = (wf * (1.0 - GLYPH_PLATE_SCALE)) * 0.5;
+            let top = (hf * (1.0 - GLYPH_PLATE_SCALE)) * 0.5;
+            let u = (px.0 - left) / GLYPH_PLATE_SCALE - 0.5;
+            let v = (px.1 - top) / GLYPH_PLATE_SCALE - 0.5;
+            let s = sample_premul(src, u, v);
+            let a = s[3];
+            let out_a = a + plate * (1.0 - a);
+            if out_a <= 0.0 {
+                out.put_pixel(x, y, ::image::Rgba([0, 0, 0, 0]));
+                continue;
+            }
+            // 白色底板（1,1,1）衬在预乘字形下，再反预乘回直通 alpha。
+            let r = (s[0] + plate * (1.0 - a)) / out_a;
+            let g = (s[1] + plate * (1.0 - a)) / out_a;
+            let b = (s[2] + plate * (1.0 - a)) / out_a;
+            out.put_pixel(
+                x,
+                y,
+                ::image::Rgba([
+                    (r * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (g * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (b * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+                ]),
+            );
+        }
+    }
+    out
+}
+
+/// 透明底深色字形图标补白底（幂等）。返回是否实际改写了 PNG。
+pub fn ensure_glyph_white_plate(path: &Path) -> Result<bool, String> {
+    let img = ::image::open(path)
+        .map_err(|e| format!("图标解码失败：{e}"))?
+        .to_rgba8();
+    if !needs_white_plate(&img) {
+        return Ok(false);
+    }
+    let plated = compose_white_plate(&img);
+    let (w, h) = plated.dimensions();
+    save_rgba_png_atomic(path, w, h, plated.as_raw())?;
+    Ok(true)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -392,11 +541,15 @@ pub fn extract_file_icon(path: &str, out: &Path) -> Result<(), String> {
     };
     if let Some(src) = embedded_src {
         if let Ok((size, buf)) = private_icon_bgra(&src) {
-            return save_png_atomic(out, size, size, &buf);
+            save_png_atomic(out, size, size, &buf)?;
+            let _ = ensure_glyph_white_plate(out);
+            return Ok(());
         }
     }
     let (size, buf) = shell_icon_bgra(path)?;
-    save_png_atomic(out, size, size, &buf)
+    save_png_atomic(out, size, size, &buf)?;
+    let _ = ensure_glyph_white_plate(out);
+    Ok(())
 }
 
 /// 从 `shell:AppsFolder\<AUMID>` 形式的路径里取出 AUMID（大小写不敏感，兼容正/反斜杠）。
@@ -422,12 +575,17 @@ pub fn ensure_aumid_icon(aumid: &str) -> Result<PathBuf, String> {
         return Err("AUMID 为空".into());
     }
     let out = aumid_cache_path(aumid);
-    if let Some(px) = png_side(&out) {
-        if px >= 96 && out.metadata().map(|m| m.len() > 1024).unwrap_or(false) {
-            return Ok(out);
-        }
+    let cached = png_side(&out).is_some_and(|px| {
+        px >= 96 && out.metadata().map(|m| m.len() > 1024).unwrap_or(false)
+    });
+    if cached {
+        // 旧缓存里透明底深色字形（ChatGPT/Codex 等）在首次命中时就地补白底；
+        // 已补过的图标覆盖率很高，`ensure_glyph_white_plate` 直接 no-op。
+        let _ = ensure_glyph_white_plate(&out);
+        return Ok(out);
     }
     extract_aumid_icon(aumid, &out)?;
+    let _ = ensure_glyph_white_plate(&out);
     Ok(out)
 }
 
@@ -717,6 +875,46 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["icon.png".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn transparent_dark_glyph_icon_gets_white_rounded_plate_once() {
+        let d = temp_dir("glyph_plate");
+        let p = d.join("glyph.png");
+        // 96×96 透明底 + 中央黑色字形，模拟 ChatGPT/Codex 的透明底黑色图标。
+        let mut img = image::RgbaImage::from_pixel(96, 96, image::Rgba([0, 0, 0, 0]));
+        for y in 24..72 {
+            for x in 24..72 {
+                if (x + y) % 3 != 0 {
+                    img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                }
+            }
+        }
+        img.save_with_format(&p, image::ImageFormat::Png).unwrap();
+        assert!(needs_white_plate(&image::open(&p).unwrap().to_rgba8()));
+        assert!(ensure_glyph_white_plate(&p).unwrap(), "首次应补白底");
+        let out = image::open(&p).unwrap().to_rgba8();
+        // 底板内部为不透明白色，圆角外仍透明。
+        assert_eq!(out.get_pixel(12, 48).0, [255, 255, 255, 255]);
+        assert_eq!(out.get_pixel(0, 0).0[3], 0);
+        let cov = out.pixels().filter(|px| px[3] > 200).count() as f32 / (96.0 * 96.0);
+        assert!(cov > 0.85, "补底后覆盖率应接近整块，实际 {cov}");
+        assert!(!needs_white_plate(&out));
+        assert!(!ensure_glyph_white_plate(&p).unwrap(), "幂等：第二次不应重写");
+
+        // 满底/彩色图标不误伤。
+        let full_dark = image::RgbaImage::from_pixel(96, 96, image::Rgba([40, 40, 40, 255]));
+        assert!(!needs_white_plate(&full_dark));
+        let color = image::RgbaImage::from_pixel(96, 96, image::Rgba([30, 120, 220, 255]));
+        assert!(!needs_white_plate(&color));
+        let mut colorful = image::RgbaImage::from_pixel(96, 96, image::Rgba([0, 0, 0, 0]));
+        for y in 24..72 {
+            for x in 24..72 {
+                colorful.put_pixel(x, y, image::Rgba([30, 120, 220, 255]));
+            }
+        }
+        assert!(!needs_white_plate(&colorful), "彩色透明图标不应套白底");
         let _ = std::fs::remove_dir_all(&d);
     }
 

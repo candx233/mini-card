@@ -216,6 +216,7 @@ pub(super) fn handle_dock_drop(
     if !DOCK_INTERACTIVE.load(Ordering::Relaxed) {
         if let Some(dw) = dock_win.as_mut() {
             dw.drag_from = None;
+            dw.drag_x = 0.0;
         }
         return;
     }
@@ -228,18 +229,25 @@ pub(super) fn handle_dock_drop(
         aux.hide();
     }
     let snap = DOCK_SNAP.lock().unwrap().clone();
-    if let Some((tk, geo)) = snap {
-        // 回收站固定在应用行末尾：既不能作为拖拽源，任何条目也都只能插在它前面
-        let recycle_idx = cfg
-            .dock
-            .items
-            .iter()
-            .position(|it| it.is_recycle_bin())
-            .unwrap_or(cfg.dock.items.len());
-        let from = dock_win
-            .as_ref()
-            .and_then(|dw| dw.drag_from)
-            .filter(|&f| f != recycle_idx);
+    // 回收站固定在应用行末尾：既不能作为拖拽源，任何条目也都只能插在它前面
+    let recycle_idx = cfg
+        .dock
+        .items
+        .iter()
+        .position(|it| it.is_recycle_bin())
+        .unwrap_or(cfg.dock.items.len());
+    let from = dock_win
+        .as_ref()
+        .and_then(|dw| dw.drag_from)
+        .filter(|&f| f != recycle_idx);
+    // 松手后无论是否命中/是否换序都必须退出拖拽态：快照缺失（重建中）或条目被过滤
+    // 时也不能把 drag_from 留在窗口上，否则浮起的图标会一直粘着鼠标。
+    if let Some(dw) = dock_win.as_mut() {
+        dw.drag_from = None;
+        dw.drag_x = 0.0;
+        dw.last_sig = 0;
+    }
+    if let Some((_tk, geo)) = snap {
         if let Some(from) = from {
             // 插入位次：落在第 i 个槽中心右边 → 插到 i+1（去掉自己那一位）
             let mut insert = geo.cx.iter().filter(|&&c| c < x).count();
@@ -270,7 +278,6 @@ pub(super) fn handle_dock_drop(
                             flash.anchor = Some(index_after_move(anchor, from, insert));
                         }
                     }
-                    dw.drag_from = None;
                     dw.last_sig = 0;
                 }
                 if let Ok(mut ticker) = TICKER.lock() {
@@ -281,11 +288,7 @@ pub(super) fn handle_dock_drop(
                     }
                 }
                 dock_note_recycle_idx(&cfg.dock.items);
-            } else if let Some(dw) = dock_win.as_mut() {
-                dw.drag_from = None;
-                dw.last_sig = 0;
             }
-            let _ = tk;
         }
     }
 }

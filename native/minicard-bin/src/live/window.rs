@@ -431,34 +431,23 @@ pub(super) unsafe extern "system" fn wndproc(
         }
         WM_LBUTTONUP => {
             if hwnd.0 as isize == DOCK_HWND.load(Ordering::Relaxed) {
-                if !DOCK_INTERACTIVE.load(Ordering::Relaxed) {
-                    *DOCK_PRESS.lock().unwrap() = None;
-                    BELL_PRESS.store(false, Ordering::Relaxed);
-                    let _ = ReleaseCapture();
+                // 先取走按压现场再 ReleaseCapture：ReleaseCapture 会同步派发
+                // WM_CAPTURECHANGED，那里会清空 DOCK_PRESS；旧顺序导致这里永远读到
+                // None，拖拽松手被误判成 DockClick，DockDrop 永不入队，drag_from
+                // 一直保留 → 图标粘在鼠标上不释放。
+                let press = DOCK_PRESS.lock().unwrap().take();
+                BELL_PRESS.store(false, Ordering::Relaxed);
+                let interactive = DOCK_INTERACTIVE.load(Ordering::Relaxed);
+                let (x, y) = client_logical(hwnd).unwrap_or((0.0, 0.0));
+                let _ = ReleaseCapture();
+                if !interactive {
                     return LRESULT(0);
                 }
-                let _ = ReleaseCapture();
-                BELL_PRESS.store(false, Ordering::Relaxed);
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let mut r = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut r);
-                let dpi = GetDpiForWindow(hwnd) as f32;
-                let s = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-                let x = (pt.x - r.left) as f32 / s;
-                let y = (pt.y - r.top) as f32 / s;
-                // 按下时命中的是某个图标、且横向挪动超过 4px → 拖拽排序；否则算点击
-                let moved = DOCK_PRESS
-                    .lock()
-                    .unwrap()
-                    .map(|(_, px, py)| ((x - px).abs() + (y - py).abs()) > 4.0)
-                    .unwrap_or(false);
-                if moved {
+                if dock_press_moved(press, x, y) {
                     let _ = EVENTS.lock().unwrap().push(UiEvent::DockDrop { x });
                 } else {
                     let _ = EVENTS.lock().unwrap().push(UiEvent::DockClick { x, y });
                 }
-                *DOCK_PRESS.lock().unwrap() = None;
                 return LRESULT(0);
             }
             if hwnd.0 as isize == APANEL_HWND.load(Ordering::Relaxed) {
@@ -547,9 +536,17 @@ pub(super) unsafe extern "system" fn wndproc(
                     });
                 }
             }
-            // 鼠标被别处抢走：按下的铃铛不能一直保持回缩态
+            // 鼠标被别处抢走：按下的铃铛不能一直保持回缩态；若当时已经拖动图标，
+            // 按当前指针位置落定拖拽，避免 drag_from 悬挂、图标一直粘着鼠标。
             if hwnd.0 as isize == DOCK_HWND.load(Ordering::Relaxed) {
-                *DOCK_PRESS.lock().unwrap() = None;
+                let press = DOCK_PRESS.lock().unwrap().take();
+                if DOCK_INTERACTIVE.load(Ordering::Relaxed) {
+                    if let Some((x, y)) = client_logical(hwnd) {
+                        if dock_press_moved(press, x, y) {
+                            let _ = EVENTS.lock().unwrap().push(UiEvent::DockDrop { x });
+                        }
+                    }
+                }
             }
             BELL_PRESS.store(false, Ordering::Relaxed);
             crate::guide::hide();
