@@ -229,8 +229,8 @@ mod tests {
         let l = Layout::new(992.0, 672.0);
         let mut st = state(Page::Settings);
         let base = city_box_rect(&l);
-        assert_eq!((base.x, base.y, base.w, base.h), (628.0, 524.0, 160.0, 32.0));
-        assert_eq!(base.y + base.h * 0.5, 540.0, "输入框以天气城市两行堆栈中心 T+22 居中");
+        assert_eq!((base.x, base.y, base.w, base.h), (628.0, 452.0, 160.0, 32.0));
+        assert_eq!(base.y + base.h * 0.5, 468.0, "输入框以天气城市两行堆栈中心 T+22 居中");
         for sdisp in [0.0, 17.25, 50.0, 138.0] {
             let spec = spec_at(&l, &st, EditTarget::City, 0.0, sdisp).unwrap();
             assert_eq!(spec.shown_rect, Rect::new(base.x, base.y - sdisp, base.w, base.h));
@@ -245,7 +245,7 @@ mod tests {
 
         // page_dy 同时进入显示矩形；目标页不匹配不可见。
         let spec = spec_at(&l, &st, EditTarget::City, 4.5, 12.0).unwrap();
-        assert!((spec.shown_rect.y - (524.0 - 12.0 + 4.5)).abs() < 1e-4);
+        assert!((spec.shown_rect.y - (452.0 - 12.0 + 4.5)).abs() < 1e-4);
         st.page = Page::Desk;
         assert!(!spec_at(&l, &st, EditTarget::City, 0.0, 0.0).unwrap().visible);
     }
@@ -257,7 +257,7 @@ mod tests {
         let v = settings_viewport(&l);
         // 继续向下滚到输入框上沿贴住视口上沿仍可见；再越过 0.1px 即不可见，
         // 外壳必须提交并关闭，不能把原生框悬到标题区。
-        let inside = 524.0 - v.y;
+        let inside = 452.0 - v.y;
         assert!(spec_at(&l, &st, EditTarget::City, 0.0, inside).unwrap().visible);
         assert!(!spec_at(&l, &st, EditTarget::City, 0.0, inside + 0.1).unwrap().visible);
         // 标题区不是输入框可悬浮的地方。
@@ -269,9 +269,9 @@ mod tests {
         let l = Layout::new(992.0, 670.0);
         let st = state(Page::Desk);
         for (t, y) in [
-            (EditTarget::DeskX, 421.0),
-            (EditTarget::DeskY, 457.0),
-            (EditTarget::DeskGap, 493.0),
+            (EditTarget::DeskX, 482.0),
+            (EditTarget::DeskY, 528.0),
+            (EditTarget::DeskGap, 574.0),
         ] {
             let s = spec_at(&l, &st, t, 3.0, 999.0).unwrap();
             assert_eq!(s.shown_rect, Rect::new(552.0, y + 3.0, 82.0, 30.0));

@@ -486,6 +486,27 @@ pub(super) fn sync_dock_interaction(
     }
 }
 
+/// Dock 液态交互指针：非拖拽时只要指针处于 Dock 交互区（含放大图标/条上方悬停区）就返回
+/// 夹到玻璃条内的坐标；拖拽时跟随 `drag_x`，y 用当前指针或图标中线并夹到条内。
+pub(super) fn dock_liquid_pointer(
+    dragging: bool,
+    drag_x: f32,
+    pointer: Option<(f32, f32)>,
+    bar: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+    icon_mid_y: f32,
+) -> Option<(f32, f32)> {
+    if dragging {
+        let x = drag_x.clamp(bar.left, bar.right);
+        let y = pointer
+            .map(|p| p.1)
+            .unwrap_or(icon_mid_y)
+            .clamp(bar.top, bar.bottom);
+        Some((x, y))
+    } else {
+        pointer.map(|(x, y)| (x.clamp(bar.left, bar.right), y.clamp(bar.top, bar.bottom)))
+    }
+}
+
 impl DockWin {
     /// 指针（屏幕 px）→ 窗内逻辑坐标；返回是否落在「激活区」内
     pub(super) fn pointer(&self, dpi: f32) -> Option<(f32, f32)> {

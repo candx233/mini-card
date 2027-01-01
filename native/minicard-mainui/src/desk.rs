@@ -98,9 +98,10 @@ pub fn deck_stage(l: &Layout) -> (f32, f32, f32, f32) {
     (l.x, DECK_TOP, DECK_X_W, DESK_STAGE_H)
 }
 
-/// 桌面页右侧控制面板中的一条单行设置项（去掉说明后的标签行）。
+/// 桌面页右侧控制面板中的一条单行设置项（去掉说明后的行槽 + 居中标签）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeskDisplayRow {
+    pub slot: Rect,
     pub label: Rect,
     pub center_y: f32,
     /// 本行之后的居中分割线（最后一行没有）。
@@ -110,6 +111,7 @@ pub struct DeskDisplayRow {
 /// 桌面页右侧控制面板中的一条单行位置项。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PositionRowGeom {
+    pub slot: Rect,
     pub label: Rect,
     pub input: Rect,
     pub track: Rect,
@@ -148,16 +150,18 @@ pub fn geometry(l: &Layout) -> DeskGeometry {
     let text_w = (switch_x - theme::GAP_L - inner_x).max(0.0);
 
     let display_first = DESK_DISPLAY_TOP + rows::PANEL_PAD_Y;
+    // 显示面板四行同属一个列表，最高控件是刷新间隔 32px 分段 → 统一 32 行槽。
     let display_rows = std::array::from_fn(|i| {
-        let top = display_first + i as f32 * rows::ONE_LINE_PITCH;
-        let label = rows::line(TextRole::Label, inner_x, top, text_w);
-        let center_y = top + theme::LH_LABEL * 0.5;
+        let top = display_first + i as f32 * (rows::ROW_CTRL_H + theme::GAP_L);
+        let slot = Rect::new(inner_x, top, inner_w, rows::ROW_CTRL_H);
+        let label = rows::slot_line(TextRole::Label, inner_x, top, rows::ROW_CTRL_H, text_w);
+        let center_y = rows::center_of(top, rows::ROW_CTRL_H);
         let separator = if i + 1 < DESK_DISPLAY_ROWS {
-            Some(rows::separator(inner_x, label.bottom(), inner_w))
+            Some(rows::separator(inner_x, slot.bottom(), inner_w))
         } else {
             None
         };
-        DeskDisplayRow { label, center_y, separator }
+        DeskDisplayRow { slot, label, center_y, separator }
     });
     let display_switches = std::array::from_fn(|i| {
         rows::centered(display_rows[i].center_y, SWITCH_W, SWITCH_H, switch_x)
@@ -182,32 +186,32 @@ pub fn geometry(l: &Layout) -> DeskGeometry {
         rx,
         DESK_DISPLAY_TOP,
         rw,
-        rows::panel_bottom(display_rows[DESK_DISPLAY_ROWS - 1].label.bottom()) - DESK_DISPLAY_TOP,
+        rows::panel_bottom(display_rows[DESK_DISPLAY_ROWS - 1].slot.bottom()) - DESK_DISPLAY_TOP,
     );
 
     let position_panel_top = display_panel.bottom() + theme::GAP_L;
-    let position_title = rows::line(
+    // 标题带 32px「在桌面上高亮」按钮 → 标题槽 32；标题文字在槽内居中。
+    let position_title_slot_top = position_panel_top + rows::PANEL_PAD_Y;
+    let position_title = rows::slot_line(
         TextRole::SectionTitle,
         inner_x,
-        position_panel_top + rows::PANEL_PAD_Y,
+        position_title_slot_top,
+        rows::ROW_CTRL_H,
         200.0,
     );
-    let title_center = position_title.y + theme::LH_SECTION * 0.5;
+    let title_center = rows::center_of(position_title_slot_top, rows::ROW_CTRL_H);
     let locate_button = rows::button32(inner_right - 132.0, title_center, 132.0);
-    let position_first = position_title.bottom() + theme::GAP_S;
+    let position_first = position_title_slot_top + rows::ROW_CTRL_H + theme::GAP_S;
     let input_x = inner_x + POSITION_LABEL_W + theme::GAP_M;
     let track_x = input_x + POSITION_INPUT_W + theme::GAP_L;
     let track_w = (inner_right - THUMB_MAX_R - track_x).max(8.0);
+    // 位置三行：30px 输入框是最高控件 → 统一 30 行槽（轨道/滑块居中在槽中心）。
     let position_rows = std::array::from_fn(|i| {
-        let top = position_first + i as f32 * rows::ONE_LINE_PITCH;
-        let label = rows::line(TextRole::Label, inner_x, top, POSITION_LABEL_W);
-        let input = rows::centered(
-            top + theme::LH_LABEL * 0.5,
-            POSITION_INPUT_W,
-            INPUT_H,
-            input_x,
-        );
-        let center_y = top + theme::LH_LABEL * 0.5;
+        let top = position_first + i as f32 * (rows::ROW_INPUT_H + theme::GAP_L);
+        let slot = Rect::new(inner_x, top, inner_w, rows::ROW_INPUT_H);
+        let label = rows::slot_line(TextRole::Label, inner_x, top, rows::ROW_INPUT_H, POSITION_LABEL_W);
+        let center_y = rows::center_of(top, rows::ROW_INPUT_H);
+        let input = rows::centered(center_y, POSITION_INPUT_W, INPUT_H, input_x);
         let track = Rect::new(
             track_x,
             center_y - SLIDER_TRACK_H * 0.5,
@@ -216,11 +220,12 @@ pub fn geometry(l: &Layout) -> DeskGeometry {
         );
         let hit = Rect::new(input.x, input.y, (inner_right - input.x).max(0.0), INPUT_H);
         let separator = if i + 1 < DESK_POSITION_ROWS {
-            Some(rows::separator(inner_x, label.bottom(), inner_w))
+            Some(rows::separator(inner_x, slot.bottom(), inner_w))
         } else {
             None
         };
         PositionRowGeom {
+            slot,
             label,
             input,
             track,
@@ -229,7 +234,7 @@ pub fn geometry(l: &Layout) -> DeskGeometry {
             separator,
         }
     });
-    let position_bottom = rows::panel_bottom(position_rows[DESK_POSITION_ROWS - 1].label.bottom());
+    let position_bottom = rows::panel_bottom(position_rows[DESK_POSITION_ROWS - 1].slot.bottom());
     let position_panel = Rect::new(
         rx,
         position_panel_top,
@@ -363,8 +368,9 @@ mod tests {
         assert_eq!(g.display_panel.y, 214.0);
         assert_eq!(g.display_panel.x, 496.0);
         assert_eq!(g.display_panel.w, 480.0);
-        // 去掉说明后为单行项：标签行高 20 + 16px 分隔带 = 36px 节奏，线居中。
-        assert_eq!(g.display_panel.bottom() - g.display_rows[3].label.bottom(), 12.0);
+        // 四行列表含 32px 分段控件 → 统一 32 行槽 + 16 分隔带 = 48 节奏，线从行槽 8/7。
+        assert_eq!(g.display_panel.bottom() - g.display_rows[3].slot.bottom(), 12.0);
+        assert_eq!(g.display_rows[0].slot.y - g.display_panel.y, 12.0);
         assert_eq!(g.display_rows[0].label.x - g.display_panel.x, 16.0);
         assert_eq!(
             g.display_panel.right() - g.display_switches[0].right(),
@@ -372,13 +378,17 @@ mod tests {
         );
         for i in 0..3 {
             let s = g.display_rows[i];
+            assert_eq!(s.slot.h, 32.0);
             assert_eq!(s.label.h, theme::LH_LABEL);
-            assert_eq!(g.display_rows[i + 1].label.y - s.label.y, rows::ONE_LINE_PITCH);
+            assert_eq!(s.label.y, s.slot.y + 6.0);
+            assert_eq!(s.center_y, s.slot.y + 16.0);
+            assert_eq!(g.display_rows[i + 1].slot.y - s.slot.y, 48.0);
             let sep = s.separator.expect("前三行必须有分割线");
-            assert_eq!(sep.prev_bottom, s.label.bottom());
-            assert_eq!(sep.rule.y - s.label.bottom(), 8.0);
-            assert_eq!(g.display_rows[i + 1].label.y - (sep.rule.y + 1.0), 7.0);
+            assert_eq!(sep.prev_bottom, s.slot.bottom());
+            assert_eq!(sep.rule.y - s.slot.bottom(), 8.0);
+            assert_eq!(g.display_rows[i + 1].slot.y - (sep.rule.y + 1.0), 7.0);
         }
+        assert_eq!(g.display_rows[3].slot.h, 32.0);
         assert!(g.display_rows[3].separator.is_none());
         assert_eq!(
             g.display_switches[0].y + g.display_switches[0].h * 0.5,
@@ -395,17 +405,21 @@ mod tests {
         assert_eq!(g.size_value.y + g.size_value.h * 0.5, g.display_rows[3].center_y);
         assert_eq!(g.size_value.h, TextRole::Label.line_h());
         assert_eq!(g.size_value.right(), g.display_panel.right() - 16.0);
-        // 面板间 16；位置面板 = SectionTitle + GAP_S + 三条单行项（含线节奏 36）。
+        // 面板间 16；位置面板标题带 32px 高亮按钮 → 标题槽 32 + GAP_S 8 → 三条 30 行槽项。
         assert_eq!(g.position_panel.y - g.display_panel.bottom(), 16.0);
-        assert_eq!(g.position_title.y - g.position_panel.y, 12.0);
-        assert_eq!(g.position_rows[0].label.y - g.position_title.bottom(), 8.0);
+        assert_eq!(g.locate_button.y - g.position_panel.y, 12.0);
+        assert_eq!(g.position_title.y + 12.0, g.locate_button.y + 16.0);
+        assert_eq!(g.position_rows[0].slot.y - g.locate_button.bottom(), 8.0);
         for i in 0..2 {
             let a = g.position_rows[i];
             let b = g.position_rows[i + 1];
-            assert_eq!(b.label.y - a.label.y, rows::ONE_LINE_PITCH);
+            assert_eq!(a.slot.h, 30.0);
+            assert_eq!(a.label.y, a.slot.y + 5.0);
+            assert_eq!(b.slot.y - a.slot.y, 46.0);
             let sep = a.separator.expect("前两行必须有分割线");
-            assert_eq!(sep.rule.y - a.label.bottom(), 8.0);
-            assert_eq!(b.label.y - (sep.rule.y + 1.0), 7.0);
+            assert_eq!(sep.prev_bottom, a.slot.bottom());
+            assert_eq!(sep.rule.y - a.slot.bottom(), 8.0);
+            assert_eq!(b.slot.y - (sep.rule.y + 1.0), 7.0);
         }
         for r in g.position_rows {
             assert_eq!(r.input.y + r.input.h * 0.5, r.center_y);
@@ -414,21 +428,21 @@ mod tests {
             assert!(r.track.right() + THUMB_MAX_R <= g.position_panel.right() - 16.0 + 0.001);
         }
         assert!(g.position_panel.bottom() <= g.stage.bottom());
-        assert_eq!(g.display_panel.bottom(), 366.0);
-        assert_eq!(g.position_panel.bottom(), 530.0);
+        assert_eq!(g.display_panel.bottom(), 414.0);
+        assert_eq!(g.position_panel.bottom(), 616.0);
         assert_eq!(g.caption.y - g.stage.bottom(), 8.0);
         assert_eq!(g.caption.bottom(), 654.0);
         assert!(g.caption.bottom() <= l.h);
-        // 按钮32高，图标/文字组与标题行盒中心同高且左右内边距 >= 12。
+        // 按钮32高，图标/文字组与标题行槽中心同高且左右内边距 >= 12。
         assert_eq!(g.locate_button.h, 32.0);
         assert_eq!(
             g.locate_button.y + g.locate_button.h * 0.5,
-            g.position_title.y + 12.0
+            g.position_panel.y + 12.0 + 16.0
         );
         assert_eq!(g.locate_button.right(), g.position_panel.right() - 16.0);
         assert_eq!(
             g.position_panel.bottom(),
-            g.position_rows[2].label.bottom() + 12.0
+            g.position_rows[2].slot.bottom() + 12.0
         );
     }
 
@@ -439,8 +453,8 @@ mod tests {
             let g = geometry(&l);
             assert_eq!(g.stage.right() + 16.0, g.right_hint.x);
             assert_eq!(g.caption.y, 634.0);
-            assert_eq!(g.display_panel.bottom(), 366.0);
-            assert_eq!(g.position_panel.bottom(), 530.0);
+            assert_eq!(g.display_panel.bottom(), 414.0);
+            assert_eq!(g.position_panel.bottom(), 616.0);
             assert!(g.refresh_segments[2].right() <= g.display_panel.right() - 16.0 + 0.01);
         }
     }

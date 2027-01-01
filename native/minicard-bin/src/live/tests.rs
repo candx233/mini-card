@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn dock_hover_highlight_covers_expanded_area_and_clamps_into_bar() {
+    use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+    let bar = D2D_RECT_F {
+        left: 10.0,
+        top: 172.0,
+        right: 1330.0,
+        bottom: 236.0,
+    };
+    // 悬停放大图标/条上方放开区（y 在条顶之上）也驱动指针高光，y 夹到条顶。
+    let p = dock_liquid_pointer(false, 0.0, Some((820.0, 150.0)), bar, 204.0).unwrap();
+    assert_eq!(p, (820.0, 172.0));
+    // 横向夹到条内。
+    let p = dock_liquid_pointer(false, 0.0, Some((5.0, 204.0)), bar, 204.0).unwrap();
+    assert_eq!(p, (10.0, 204.0));
+    // 拖拽跟随拖拽 x，无指针时 y 用图标中线。
+    let p = dock_liquid_pointer(true, 2000.0, None, bar, 204.0).unwrap();
+    assert_eq!(p, (1330.0, 204.0));
+    // 不在 Dock 交互区不给高光。
+    assert_eq!(dock_liquid_pointer(false, 0.0, None, bar, 204.0), None);
+}
+
+#[test]
 fn dock_press_release_moved_uses_original_press_not_capture_state() {
     let press = Some((3usize, 100.0f32, 204.0f32));
     // 原位/阈值内仍算点击；>4 DIP 才算拖拽排序。

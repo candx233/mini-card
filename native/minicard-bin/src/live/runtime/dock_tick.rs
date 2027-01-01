@@ -513,23 +513,15 @@ pub(super) fn tick_dock(
             || GetCapture() == dw.hwnd;
         set_dock_clickthrough(dw.hwnd, !dw.input_interactive || !(on_surface || holding));
         // Gate 5 液态玻璃交互输入（由 `liquid_host.sync` 写到该表面的 shader 指针光/水线 boost）：
-        // 指针压在玻璃条内（或拖拽中，跟随拖拽 x 并夹到条内）才给指针光；按住/拖拽 = 加压。
-        dw.liquid_ptr_dip = if dragging {
-            let x = dw.drag_x.clamp(geo.bar.left, geo.bar.right);
-            let y = ptr
-                .map(|p| p.1)
-                .unwrap_or(tk.icon_bottom() - tk.size * 0.5)
-                .clamp(geo.bar.top, geo.bar.bottom);
-            Some((x, y))
-        } else {
-            ptr.and_then(|(x, y)| {
-                let in_bar = x >= geo.bar.left
-                    && x <= geo.bar.right
-                    && y >= geo.bar.top
-                    && y <= geo.bar.bottom;
-                in_bar.then_some((x, y))
-            })
-        };
+        // 指针位于 Dock 交互区（含条上方放开的悬停区/放大图标上半部/状态格）或拖拽中即给指针光；
+        // 坐标夹到玻璃条内，沿指针 x 形成跟随的湿润高光；按住/拖拽 = 加压。
+        dw.liquid_ptr_dip = dock_liquid_pointer(
+            dragging,
+            dw.drag_x,
+            hover_pt,
+            geo.bar,
+            tk.icon_bottom() - tk.size * 0.5,
+        );
         dw.liquid_press = holding && dw.liquid_ptr_dip.is_some();
 
         // ── 铃铛/角标的交互动效（与 ticker 同一条帧时间基） ──

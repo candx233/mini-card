@@ -52,15 +52,20 @@ pub const INFO_BOTTOM: f32 = INFO_TOP + INFO_H;
 pub const CARDS_TOP: f32 = INFO_BOTTOM + theme::GAP_L;
 pub const ADD_BTN_W: f32 = 108.0;
 pub const LEFT_ROWS: usize = 8;
-/// 左卡 8 条单行设置项（去掉说明后）的总高：上下内边距 + 标签行 + 7 个 36px 行节奏。
-pub const CARD_H: f32 =
-    rows::PANEL_PAD_Y + theme::LH_LABEL + (LEFT_ROWS as f32 - 1.0) * rows::ONE_LINE_PITCH + rows::PANEL_PAD_Y;
+/// 左卡单行列表统一行槽：最高控件是 23px 开关 → 向上取偶 24。
+pub const LEFT_ROW_H: f32 = rows::ROW_SWITCH_H;
+/// 左卡 8 条单行设置项（去掉说明后）的总高：上下 12 + 8 个 24 行槽 + 7 个 16 分隔带。
+pub const CARD_H: f32 = rows::PANEL_PAD_Y
+    + LEFT_ROWS as f32 * LEFT_ROW_H
+    + (LEFT_ROWS as f32 - 1.0) * theme::GAP_L
+    + rows::PANEL_PAD_Y;
 pub const CARDS_BOTTOM: f32 = CARDS_TOP + CARD_H;
 /// 滚动内容底：最后卡片外框之下再留一个 GAP_L 呼吸带；窗口足够高时 max=0。
 pub const CONTENT_BOTTOM: f32 = CARDS_BOTTOM + theme::GAP_L;
 /// 右卡内容组与组之间的留白（标题→滑轨/图标用 GAP_L，上一组结束→下一组标题用此值）。
 const RIGHT_TITLE_GAP: f32 = theme::GAP_L;
-const RIGHT_GROUP_GAP: f32 = theme::GAP_XL + theme::LH_LABEL;
+/// 右卡三组在 CARD_H 内均分：左卡新行槽为 328 高，三组内容 184，两组组间各 60。
+const RIGHT_GROUP_GAP: f32 = theme::GAP_XL + theme::LH_LABEL + theme::GAP_L;
 pub const SIZE_ICONS_RESERVED: f32 = 56.0;
 
 /// 滑杆轨道与命中/拖动区（右卡两组滑杆共用；命中区从文字堆栈底之后开始，不盖住说明）。
@@ -80,11 +85,12 @@ impl SliderSpec {
     }
 }
 
-/// 左卡真实行模型：返回绘制、命中、滚动测试共用的标签/分隔线/开关矩形。
+/// 左卡真实行模型：返回绘制、命中、滚动测试共用的行槽/标签/分隔线/开关矩形。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DockRow {
     pub id: Option<u32>,
     pub title: &'static str,
+    pub slot: Rect,
     pub label: Rect,
     pub center_y: f32,
     pub separator: Option<Separator>,
@@ -114,16 +120,18 @@ pub fn left_rows(l: &Layout) -> [DockRow; LEFT_ROWS] {
     ];
     std::array::from_fn(|i| {
         let (id, title) = copies[i];
-        let top = first_top + i as f32 * rows::ONE_LINE_PITCH;
-        let label = Rect::new(text_x, top, text_w, theme::LH_LABEL);
-        let center_y = top + theme::LH_LABEL * 0.5;
+        let top = first_top + i as f32 * (LEFT_ROW_H + theme::GAP_L);
+        let inner_w = left.w - theme::GAP_L * 2.0;
+        let slot = Rect::new(text_x, top, inner_w, LEFT_ROW_H);
+        let label = rows::slot_line(TextRole::Label, text_x, top, LEFT_ROW_H, text_w);
+        let center_y = rows::center_of(top, LEFT_ROW_H);
         let separator = if i + 1 < LEFT_ROWS {
-            Some(rows::separator(text_x, label.bottom(), left.w - theme::GAP_L * 2.0))
+            Some(rows::separator(text_x, slot.bottom(), inner_w))
         } else {
             None
         };
         let switch = id.map(|_| rows::centered(center_y, SWITCH_W, SWITCH_H, switch_x));
-        DockRow { id, title, label, center_y, separator, switch }
+        DockRow { id, title, slot, label, center_y, separator, switch }
     })
 }
 
@@ -885,20 +893,23 @@ mod tests {
             assert_eq!(c.right.bottom(), CARDS_BOTTOM);
             assert_eq!(c.right.x - c.left.right(), 16.0);
             assert_eq!(c.left.w, c.right.w);
-            assert_eq!(CARDS_BOTTOM, 616.0);
-            // 左卡：8 条单行设置项，标签居中、节奏 36；线居中 8/7。
+            assert_eq!(CARDS_BOTTOM, 648.0);
+            // 左卡：8 条单行设置项统一 24 行槽，标签居中、节奏 40；线从行槽 8/7。
             let rows = g.left_rows;
-            assert_eq!(rows[0].label.y - c.left.y, 12.0);
-            assert_eq!(c.left.bottom() - rows[7].label.bottom(), 12.0);
-            assert_eq!(rows[0].label.x - c.left.x, 16.0);
+            assert_eq!(rows[0].slot.y - c.left.y, 12.0);
+            assert_eq!(c.left.bottom() - rows[7].slot.bottom(), 12.0);
+            assert_eq!(rows[0].slot.x - c.left.x, 16.0);
             for (i, row) in rows.iter().enumerate() {
-                assert_eq!(row.center_y - row.label.y, theme::LH_LABEL * 0.5, "row {i}");
+                assert_eq!(row.slot.h, 24.0);
+                assert_eq!(row.label.y, row.slot.y + 2.0, "row {i}");
+                assert_eq!(row.center_y, row.slot.y + 12.0, "row {i}");
                 assert_eq!(row.label.h, 20.0);
                 if i + 1 < rows.len() {
-                    assert_eq!(rows[i + 1].label.y - row.label.y, rows::ONE_LINE_PITCH);
+                    assert_eq!(rows[i + 1].slot.y - row.slot.y, 40.0);
                     let sep = row.separator.expect("前七行应有分隔线");
-                    assert_eq!(sep.rule.y - row.label.bottom(), 8.0);
-                    assert_eq!(rows[i + 1].label.y - (sep.rule.y + 1.0), 7.0);
+                    assert_eq!(sep.prev_bottom, row.slot.bottom());
+                    assert_eq!(sep.rule.y - row.slot.bottom(), 8.0);
+                    assert_eq!(rows[i + 1].slot.y - (sep.rule.y + 1.0), 7.0);
                     assert_eq!(sep.rule.x, row.label.x);
                     assert_eq!(sep.rule.right(), c.left.right() - 16.0);
                 } else {
@@ -911,7 +922,7 @@ mod tests {
                 }
             }
             assert_eq!(rows.iter().filter(|r| r.switch.is_some()).count(), 7);
-            // 右卡：去掉说明与系统状态说明段后，三组内容撑满到与左卡同底。
+            // 右卡：去掉说明与系统状态说明段后，三组内容用 60 组间留白撑满到与左卡同底。
             assert_eq!(rr.inner_x - c.right.x, 16.0);
             assert_eq!(c.right.right() - rr.inner_right, 16.0);
             assert_eq!(rr.size_title.y - c.right.y, 12.0);
@@ -938,8 +949,8 @@ mod tests {
         }
         // 992 宽度下的关键值。
         let g = geometry(&Layout::new(992.0, 672.0));
-        assert_eq!(g.controls.left, Rect::new(80.0, 320.0, 440.0, 296.0));
-        assert_eq!(g.controls.right, Rect::new(536.0, 320.0, 440.0, 296.0));
+        assert_eq!(g.controls.left, Rect::new(80.0, 320.0, 440.0, 328.0));
+        assert_eq!(g.controls.right, Rect::new(536.0, 320.0, 440.0, 328.0));
         assert_eq!(g.info_panel, Rect::new(80.0, 256.0, 896.0, 48.0));
     }
 

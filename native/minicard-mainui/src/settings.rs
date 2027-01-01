@@ -1,8 +1,9 @@
 //! 设置页：启动/窗口/通知/天气/热键/更新。
 //!
-//! 全部几何由 canonical v4 的行模型推导：两行项说明顶=标签顶+24、堆栈中心+22、
-//! 含线节奏60；右侧开关/按钮/分段/输入框以整个44px堆栈中心线为垂直中心。
-//! 页面可滚动，固定页头到 y=98 结束，滚动只裁正文视口。
+//! 全部几何由行槽模型推导：静态说明已去掉，单行项按可见控件最高外框取行槽
+//! （开关 24 / 输入 30 / 分段按钮 32），同面板单行列表统一最高槽；天气状态与
+//! 更新状态保留两行动态文字堆栈 44。分割线居中在 16px 带里从行槽各留 8/7px，
+//! 面板上下内边距 12 从行槽算。页面可滚动，固定页头到 y=98 结束，滚动只裁正文视口。
 
 use minicard_draw::text::TextEngine;
 use minicard_shell::gfx::Gfx;
@@ -62,6 +63,15 @@ pub const PERAPP_W: f32 = 52.0;
 pub const UPDATE_SLOT_LEFT: f32 = theme::GAP_L;
 pub const SETTINGS_BOTTOM_BREATHING: f32 = theme::GAP_L;
 
+/// 单行设置项：行槽（可见控件最高外框）决定上下距离，文字行盒与右侧控件共用中心线。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SettingRow {
+    pub slot: Rect,
+    pub label: Rect,
+    pub center_y: f32,
+    pub separator: Option<Separator>,
+}
+
 /// 设置页完整行模型（绘制/命中/EDIT/滚动共用）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SettingsGeometry {
@@ -69,22 +79,22 @@ pub struct SettingsGeometry {
     pub panels: [Rect; 4],
 
     // 面板1：启动 / 窗口
-    pub startup_rows: [TextStack; 3],
+    pub startup_rows: [SettingRow; 3],
     pub startup_rules: [Separator; 2],
     pub autostart_switch: Rect,
     pub close_segments: [Rect; 2],
     pub z_segments: [Rect; 3],
 
     // 面板2：通知
-    pub notify_rows: [TextStack; 3],
+    pub notify_rows: [SettingRow; 3],
     pub notify_rules: [Separator; 2],
     pub notify_switch: Rect,
     pub notify_body_switch: Rect,
     pub perapp_segments: [Rect; 3],
 
-    // 面板3：天气城市 / 全局热键
+    // 面板3：天气城市（动态状态两行）/ 全局热键（单行）
     pub weather_row: TextStack,
-    pub hotkey_row: TextStack,
+    pub hotkey_row: SettingRow,
     pub weather_hotkey_rule: Separator,
     pub city_input: Rect,
     pub search_button: Rect,
@@ -97,16 +107,33 @@ pub struct SettingsGeometry {
     pub key_w: Rect,
     pub hotkey_reset: Rect,
 
-    // 面板4：软件更新
+    // 面板4：软件更新（动态状态两行）/ 自动检查（单行）
     pub update_row: TextStack,
     pub update_rule: Separator,
     pub update_button: Rect,
     pub update_progress: Rect,
-    pub auto_check_label: Rect,
+    pub auto_check_row: SettingRow,
     pub auto_check_switch: Rect,
 
     /// 最后面板外框底 + 底部呼吸 = 滚动内容底（窗口坐标）。
     pub content_bottom: f32,
+}
+
+fn setting_row(
+    x: f32,
+    slot_top: f32,
+    slot_h: f32,
+    label_w: f32,
+    slot_w: f32,
+    separator: bool,
+) -> SettingRow {
+    let slot = Rect::new(x, slot_top, slot_w, slot_h);
+    SettingRow {
+        slot,
+        label: rows::slot_line(TextRole::Label, x, slot_top, slot_h, label_w),
+        center_y: rows::center_of(slot_top, slot_h),
+        separator: separator.then(|| rows::separator(x, slot.bottom(), slot_w)),
+    }
 }
 
 fn push_button_hit(hits: &mut HitTable, id: u32, rect: Rect) {
@@ -118,7 +145,7 @@ fn next_panel_top(prev: Rect) -> f32 {
     prev.bottom() + theme::GAP_L
 }
 
-/// 由页头、堆栈、单行项和控件尺寸纯推导全部设置页几何。
+/// 由页头、行槽、两行动态堆栈和控件尺寸纯推导全部设置页几何。
 #[allow(clippy::too_many_lines)]
 pub fn geometry(l: &Layout) -> SettingsGeometry {
     let header = l.header();
@@ -129,12 +156,13 @@ pub fn geometry(l: &Layout) -> SettingsGeometry {
     let inner_w = l.inner_w();
     let switch_x = inner_right - SWITCH_W;
     let switch_text_w = (switch_x - theme::GAP_L - inner_x).max(120.0);
+    let row_pitch = |slot_h: f32| slot_h + theme::GAP_L;
 
-    // ── 面板 1：启动 / 窗口 / 层级 ───────────────────────────────────────────
+    // ── 面板 1：启动 / 窗口 / 层级（三条单行项，列表统一 32 行槽）──────────────
     let p1_top = header.body_top;
     let p1_first = p1_top + rows::PANEL_PAD_Y;
     let startup_rows = std::array::from_fn(|i| {
-        let top = p1_first + i as f32 * rows::TWO_LINE_PITCH;
+        let top = p1_first + i as f32 * row_pitch(rows::ROW_CTRL_H);
         let w = match i {
             0 => switch_text_w,
             1 => {
@@ -146,12 +174,12 @@ pub fn geometry(l: &Layout) -> SettingsGeometry {
                 seg_x - theme::GAP_L - inner_x
             }
         };
-        rows::stack(inner_x, top, w)
+        setting_row(inner_x, top, rows::ROW_CTRL_H, w, inner_w, i < 2)
     });
     let startup_rules = std::array::from_fn(|i| {
-        rows::separator(inner_x, startup_rows[i].bottom, inner_w)
+        startup_rows[i].separator.expect("面板1前三行应带分隔线")
     });
-    let p1_bottom = rows::panel_bottom(startup_rows[2].bottom);
+    let p1_bottom = rows::panel_bottom(startup_rows[2].slot.bottom());
     let panels0 = Rect::new(px, p1_top, pw, p1_bottom - p1_top);
     let autostart_switch = rows::centered(startup_rows[0].center_y, SWITCH_W, SWITCH_H, switch_x);
     let close_x = inner_right - (CLOSE_TRAY_W + CLOSE_QUIT_W);
@@ -166,11 +194,11 @@ pub fn geometry(l: &Layout) -> SettingsGeometry {
         rows::centered(startup_rows[2].center_y, Z_TOP_W, BUTTON_H, z_x + Z_DESKTOP_W + Z_NORMAL_W),
     ];
 
-    // ── 面板 2：通知 ─────────────────────────────────────────────────────────
+    // ── 面板 2：通知（三条单行项，列表统一 32 行槽）───────────────────────────
     let p2_top = next_panel_top(panels0);
     let p2_first = p2_top + rows::PANEL_PAD_Y;
     let notify_rows = std::array::from_fn(|i| {
-        let top = p2_first + i as f32 * rows::TWO_LINE_PITCH;
+        let top = p2_first + i as f32 * row_pitch(rows::ROW_CTRL_H);
         let w = match i {
             0 | 1 => switch_text_w,
             _ => {
@@ -178,12 +206,12 @@ pub fn geometry(l: &Layout) -> SettingsGeometry {
                 seg_x - theme::GAP_L - inner_x
             }
         };
-        rows::stack(inner_x, top, w)
+        setting_row(inner_x, top, rows::ROW_CTRL_H, w, inner_w, i < 2)
     });
     let notify_rules = std::array::from_fn(|i| {
-        rows::separator(inner_x, notify_rows[i].bottom, inner_w)
+        notify_rows[i].separator.expect("面板2前三行应带分隔线")
     });
-    let p2_bottom = rows::panel_bottom(notify_rows[2].bottom);
+    let p2_bottom = rows::panel_bottom(notify_rows[2].slot.bottom());
     let panels1 = Rect::new(px, p2_top, pw, p2_bottom - p2_top);
     let notify_switch = rows::centered(notify_rows[0].center_y, SWITCH_W, SWITCH_H, switch_x);
     let notify_body_switch = rows::centered(notify_rows[1].center_y, SWITCH_W, SWITCH_H, switch_x);
@@ -197,10 +225,9 @@ pub fn geometry(l: &Layout) -> SettingsGeometry {
         )
     });
 
-    // ── 面板 3：天气城市 / 全局热键 ──────────────────────────────────────────
+    // ── 面板 3：天气城市（动态状态两行堆栈 44）/ 全局热键（单行 32 行槽）──────
     let p3_top = next_panel_top(panels1);
     let p3_first = p3_top + rows::PANEL_PAD_Y;
-    let p3_second = p3_first + rows::TWO_LINE_PITCH;
     let cluster_w = CITY_INPUT_W + theme::GAP_S + SEARCH_W + theme::GAP_S + AUTO_W;
     let city_cluster_x = inner_right - cluster_w;
     let weather_row = rows::stack(
@@ -213,12 +240,16 @@ pub fn geometry(l: &Layout) -> SettingsGeometry {
     let hotkey_reset_x = inner_right - HOTKEY_RESET_W;
     let keys_x = hotkey_reset_x - theme::GAP_M - KEYS_TOTAL_W;
     let hotkey_switch_x = keys_x - theme::GAP_M - SWITCH_W;
-    let hotkey_row = rows::stack(
+    // 热键行：开关 23 / 键帽 24 / 重置按钮 32 → 行槽 32，控件全部居中。
+    let hotkey_row = setting_row(
         inner_x,
-        p3_second,
+        weather_hotkey_rule.next_top,
+        rows::ROW_CTRL_H,
         hotkey_switch_x - theme::GAP_L - inner_x,
+        inner_w,
+        false,
     );
-    let p3_bottom = rows::panel_bottom(hotkey_row.bottom);
+    let p3_bottom = rows::panel_bottom(hotkey_row.slot.bottom());
     let panels2 = Rect::new(px, p3_top, pw, p3_bottom - p3_top);
 
     let city_input = rows::centered(weather_row.center_y, CITY_INPUT_W, CITY_INPUT_H, city_cluster_x);
@@ -245,7 +276,7 @@ pub fn geometry(l: &Layout) -> SettingsGeometry {
     let key_w = Rect::new(key_plus2.right() + theme::GAP_XS, key_y, KEYCAP_W, KEYCAP_H);
     let hotkey_reset = rows::centered(hotkey_row.center_y, HOTKEY_RESET_W, BUTTON_H, hotkey_reset_x);
 
-    // ── 面板 4：软件更新 ─────────────────────────────────────────────────────
+    // ── 面板 4：软件更新（动态状态两行堆栈 44）/ 自动检查（开关行槽 24）──────
     let p4_top = next_panel_top(panels2);
     let p4_first = p4_top + rows::PANEL_PAD_Y;
     let update_slot_x = inner_right - UPDATE_CONTROL_W;
@@ -255,10 +286,15 @@ pub fn geometry(l: &Layout) -> SettingsGeometry {
         update_slot_x - theme::GAP_L - inner_x,
     );
     let update_rule = rows::separator(inner_x, update_row.bottom, inner_w);
-    let auto_check_label = rows::line(TextRole::Label, inner_x, update_rule.next_top, switch_text_w);
-    let auto_check_center = auto_check_label.y + theme::LH_LABEL * 0.5;
-    let auto_check_switch = rows::centered(auto_check_center, SWITCH_W, SWITCH_H, switch_x);
-    let p4_bottom = rows::panel_bottom(auto_check_label.bottom());
+    let auto_check_row = setting_row(
+        inner_x,
+        update_rule.next_top,
+        rows::ROW_SWITCH_H,
+        switch_text_w,
+        inner_w,
+        false,
+    );
+    let p4_bottom = rows::panel_bottom(auto_check_row.slot.bottom());
     let panels3 = Rect::new(px, p4_top, pw, p4_bottom - p4_top);
     let update_button = rows::button32(
         inner_right - UPDATE_BUTTON_W,
@@ -273,6 +309,7 @@ pub fn geometry(l: &Layout) -> SettingsGeometry {
         progress_w,
         progress_h,
     );
+    let auto_check_switch = rows::centered(auto_check_row.center_y, SWITCH_W, SWITCH_H, switch_x);
 
     SettingsGeometry {
         header,
@@ -304,7 +341,7 @@ pub fn geometry(l: &Layout) -> SettingsGeometry {
         update_rule,
         update_button,
         update_progress,
-        auto_check_label,
+        auto_check_row,
         auto_check_switch,
         content_bottom: p4_bottom + SETTINGS_BOTTOM_BREATHING,
     }
@@ -404,11 +441,9 @@ pub fn paint_content(
         draw_rule(g, sep)?;
     }
     let startup_titles = ["开机自动启动", "关闭主窗口时", "卡片层级"];
-    let startup_hints = ["登录 Windows 后自动运行", "最小化到托盘，卡片继续显示", "桌面卡片显示在哪一层"];
     for i in 0..3 {
         let s = geo.startup_rows[i];
         text(g, te, startup_titles[i], TextRole::Label, s.label.x, s.label.y, s.label.w, theme::FG)?;
-        text(g, te, startup_hints[i], TextRole::Hint, s.hint.x, s.hint.y, s.hint.w, theme::MUTED2)?;
     }
     switch(g, st, ID_AUTOSTART, geo.autostart_switch.x, geo.autostart_switch.y, st.autostart, accent)?;
     push_button_hit(hits, ID_AUTOSTART, geo.autostart_switch);
@@ -437,15 +472,10 @@ pub fn paint_content(
     for sep in geo.notify_rules {
         draw_rule(g, sep)?;
     }
-    let notify_copy = [
-        ("通知", "读取 Windows 通知中心；Dock 融合时用于铃铛角标与通知面板，关闭后面板显示未启用"),
-        ("显示正文", "关闭后每条只留标题"),
-        ("每个应用最多", "超出的用鼠标滚轮翻下一组"),
-    ];
-    for (i, (label, hint)) in notify_copy.iter().enumerate() {
+    let notify_copy = ["通知", "显示正文", "每个应用最多"];
+    for (i, label) in notify_copy.iter().enumerate() {
         let s = geo.notify_rows[i];
         text(g, te, label, TextRole::Label, s.label.x, s.label.y, s.label.w, theme::FG)?;
-        text(g, te, hint, TextRole::Hint, s.hint.x, s.hint.y, s.hint.w, theme::MUTED2)?;
     }
     switch(g, st, ID_NOTIFY, geo.notify_switch.x, geo.notify_switch.y, st.notify, accent)?;
     push_button_hit(hits, ID_NOTIFY, geo.notify_switch);
@@ -556,7 +586,6 @@ pub fn paint_content(
 
     let hr = geo.hotkey_row;
     text(g, te, "全局热键", TextRole::Label, hr.label.x, hr.label.y, hr.label.w, theme::FG)?;
-    text(g, te, "显示 / 隐藏全部卡片", TextRole::Hint, hr.hint.x, hr.hint.y, hr.hint.w, theme::MUTED2)?;
     switch(g, st, ID_HOTKEY, geo.hotkey_switch.x, geo.hotkey_switch.y, st.hotkey, accent)?;
     push_button_hit(hits, ID_HOTKEY, geo.hotkey_switch);
     for (rect, label) in [(geo.key_ctrl, "Ctrl"), (geo.key_alt, "Alt"), (geo.key_w, "W")] {
@@ -649,7 +678,7 @@ pub fn paint_content(
             push_button_hit(hits, ID_UPDATE_CHECK, geo.update_button);
         }
     }
-    let auto_label = geo.auto_check_label;
+    let auto_label = geo.auto_check_row.label;
     text(g, te, "自动检查", TextRole::Label, auto_label.x, auto_label.y, auto_label.w, theme::FG)?;
     switch(g, st, ID_UPDATE_AUTO, geo.auto_check_switch.x, geo.auto_check_switch.y, st.update_auto, accent)?;
     push_button_hit(hits, ID_UPDATE_AUTO, geo.auto_check_switch);
@@ -661,7 +690,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_geometry_follows_canonical_v4_on_992_and_wide() {
+    fn settings_geometry_follows_row_slot_model_on_992_and_wide() {
         for width in [992.0_f32, 1280.0, 1920.0] {
             let l = Layout::new(width, 672.0);
             let g = geometry(&l);
@@ -675,32 +704,38 @@ mod tests {
                     assert_eq!(panel.y - g.panels[i - 1].bottom(), 16.0, "panel {i} gap");
                 }
             }
-            assert_eq!(g.panels[3].bottom(), 754.0);
+            assert_eq!(g.panels[3].bottom(), 674.0);
             assert_eq!(g.content_bottom - g.panels[3].bottom(), 16.0);
 
-            // 面板1/2：三条两行项，含线节奏60；末行底+12=面板底。
+            // 面板1/2：三条单行项，列表统一 32 行槽；线从行槽 8/7，面板上下 12 从行槽算。
             for (rows, rules, panel) in [
                 (&g.startup_rows, &g.startup_rules, g.panels[0]),
                 (&g.notify_rows, &g.notify_rules, g.panels[1]),
             ] {
-                assert_eq!(rows[0].label.y - panel.y, 12.0);
-                assert_eq!(panel.bottom() - rows[2].bottom, 12.0);
-                assert_eq!(rows[0].label.x - panel.x, 16.0);
+                assert_eq!(rows[0].slot.y - panel.y, 12.0);
+                assert_eq!(panel.bottom() - rows[2].slot.bottom(), 12.0);
+                assert_eq!(rows[0].slot.x - panel.x, 16.0);
                 for i in 0..3 {
-                    assert_eq!(rows[i].hint.y - rows[i].label.y, 24.0);
-                    assert_eq!(rows[i].center_y - rows[i].label.y, 22.0);
-                    assert_eq!(rows[i].bottom - rows[i].label.y, 44.0);
+                    assert_eq!(rows[i].slot.h, 32.0);
+                    assert_eq!(rows[i].label.h, 20.0);
+                    assert_eq!(rows[i].label.y, rows[i].slot.y + 6.0);
+                    assert_eq!(rows[i].center_y, rows[i].slot.y + 16.0);
                     if i < 2 {
-                        assert_eq!(rules[i].prev_bottom, rows[i].bottom);
-                        assert_eq!(rules[i].gap_above, 8.0);
-                        assert_eq!(rules[i].gap_below, 7.0);
-                        assert_eq!(rows[i + 1].label.y - rows[i].label.y, 60.0);
-                        assert_eq!(rules[i].rule.x, panel.x + 16.0);
-                        assert_eq!(rules[i].rule.right(), panel.right() - 16.0);
+                        let sep = rules[i];
+                        assert_eq!(sep, rows[i].separator.unwrap());
+                        assert_eq!(sep.prev_bottom, rows[i].slot.bottom());
+                        assert_eq!(sep.gap_above, 8.0);
+                        assert_eq!(sep.gap_below, 7.0);
+                        assert_eq!(rows[i + 1].slot.y - rows[i].slot.y, 48.0);
+                        assert_eq!(rows[i + 1].slot.y, sep.next_top);
+                        assert_eq!(sep.rule.x, panel.x + 16.0);
+                        assert_eq!(sep.rule.right(), panel.right() - 16.0);
+                    } else {
+                        assert!(rows[i].separator.is_none());
                     }
                 }
             }
-            // 每个右侧控件/输入/按钮以所属堆栈中心线为垂直中心。
+            // 每个右侧控件/输入/按钮以所属行槽中心线为垂直中心。
             for (ctrl, row) in [
                 (g.autostart_switch, g.startup_rows[0]),
                 (g.close_segments[0], g.startup_rows[1]),
@@ -721,23 +756,28 @@ mod tests {
             assert_eq!(g.z_segments[2].right(), g.panels[0].right() - 16.0);
             assert_eq!(g.perapp_segments[2].right(), g.panels[1].right() - 16.0);
 
-            // 面板3：两条两行项 + 居中线；输入/按钮/开关/键帽/重置按钮全部中心同高。
-            assert_eq!(g.panels[2].y, 506.0);
+            // 面板3：天气城市保留动态状态两行堆栈 44；全局热键单行 32 槽；线从堆栈槽 8/7。
+            assert_eq!(g.panels[2].y, 434.0);
             assert_eq!(g.weather_row.label.y - g.panels[2].y, 12.0);
-            assert_eq!(g.hotkey_row.label.y - g.weather_row.label.y, 60.0);
+            assert_eq!(g.weather_row.hint.y - g.weather_row.label.y, 24.0);
+            assert_eq!(g.weather_row.bottom - g.weather_row.label.y, 44.0);
             assert_eq!(g.weather_hotkey_rule.prev_bottom, g.weather_row.bottom);
-            assert_eq!(g.panels[2].bottom() - g.hotkey_row.bottom, 12.0);
-            for (ctrl, row) in [
-                (g.city_input, g.weather_row),
-                (g.search_button, g.weather_row),
-                (g.auto_button, g.weather_row),
-                (g.hotkey_switch, g.hotkey_row),
-                (g.key_ctrl, g.hotkey_row),
-                (g.key_alt, g.hotkey_row),
-                (g.key_w, g.hotkey_row),
-                (g.hotkey_reset, g.hotkey_row),
+            assert_eq!(g.hotkey_row.slot.y, g.weather_hotkey_rule.next_top);
+            assert_eq!(g.hotkey_row.slot.h, 32.0);
+            assert_eq!(g.hotkey_row.label.y, g.hotkey_row.slot.y + 6.0);
+            assert_eq!(g.panels[2].bottom() - g.hotkey_row.slot.bottom(), 12.0);
+            assert_eq!(g.hotkey_row.separator, None);
+            for (ctrl, center) in [
+                (g.city_input, g.weather_row.center_y),
+                (g.search_button, g.weather_row.center_y),
+                (g.auto_button, g.weather_row.center_y),
+                (g.hotkey_switch, g.hotkey_row.center_y),
+                (g.key_ctrl, g.hotkey_row.center_y),
+                (g.key_alt, g.hotkey_row.center_y),
+                (g.key_w, g.hotkey_row.center_y),
+                (g.hotkey_reset, g.hotkey_row.center_y),
             ] {
-                assert_eq!(ctrl.y + ctrl.h * 0.5, row.center_y);
+                assert_eq!(ctrl.y + ctrl.h * 0.5, center);
             }
             assert_eq!(g.city_input.h, 32.0);
             assert_eq!(g.search_button.h, 32.0);
@@ -747,8 +787,8 @@ mod tests {
             assert_eq!(g.hotkey_reset.right(), g.panels[2].right() - 16.0);
             assert_eq!(g.search_button.x - g.city_input.right(), theme::GAP_S);
             assert_eq!(g.auto_button.x - g.search_button.right(), theme::GAP_S);
-            assert_eq!(g.city_input.x - (g.weather_row.label.x + g.weather_row.label.w), theme::GAP_L);
-            assert_eq!(g.hotkey_switch.x - (g.hotkey_row.label.x + g.hotkey_row.label.w), theme::GAP_L);
+            assert_eq!(g.city_input.x - g.weather_row.label.right(), theme::GAP_L);
+            assert_eq!(g.hotkey_switch.x - g.hotkey_row.label.right(), theme::GAP_L);
             assert_eq!(g.key_ctrl.x - g.hotkey_switch.right(), theme::GAP_M);
             assert_eq!(g.hotkey_reset.x - g.key_w.right(), theme::GAP_M);
             assert_eq!(g.key_alt.x - g.key_ctrl.right(), theme::GAP_XS + PLUS_W + theme::GAP_XS);
@@ -756,18 +796,25 @@ mod tests {
             assert_eq!(g.key_plus1.h, 18.0);
             assert_eq!(g.key_plus1.y + g.key_plus1.h * 0.5, g.hotkey_row.center_y);
 
-            // 面板4：更新状态两行项 + 居中线 + 自动检查单行项；单行节奏36。
-            assert_eq!(g.panels[3].y, 650.0);
-            assert_eq!(g.panels[3].h, 104.0);
+            // 面板4：更新动态状态两行堆栈 44 + 居中线 + 自动检查开关行 24 槽。
+            assert_eq!(g.panels[3].y, 566.0);
+            assert_eq!(g.panels[3].h, 108.0);
             assert_eq!(g.update_row.label.y - g.panels[3].y, 12.0);
             assert_eq!(g.update_row.hint.y - g.update_row.label.y, 24.0);
+            assert_eq!(g.update_row.bottom - g.update_row.label.y, 44.0);
             assert_eq!(g.update_rule.prev_bottom, g.update_row.bottom);
-            assert_eq!(g.auto_check_label.y - (g.update_rule.rule.y + 1.0), 7.0);
-            assert_eq!(g.auto_check_label.y - g.update_row.label.y, 60.0);
-            assert_eq!(g.panels[3].bottom() - g.auto_check_label.bottom(), 12.0);
+            assert_eq!(g.auto_check_row.slot.y, g.update_rule.next_top);
+            assert_eq!(g.auto_check_row.slot.h, 24.0);
+            assert_eq!(g.auto_check_row.label.y, g.auto_check_row.slot.y + 2.0);
+            assert_eq!(g.auto_check_row.slot.y - (g.update_rule.rule.y + 1.0), 7.0);
+            assert_eq!(g.auto_check_row.slot.y - g.update_row.label.y, 60.0);
+            assert_eq!(g.panels[3].bottom() - g.auto_check_row.slot.bottom(), 12.0);
             assert_eq!(g.update_button.h, 32.0);
             assert_eq!(g.update_button.y + 16.0, g.update_row.center_y);
-            assert_eq!(g.auto_check_switch.y + g.auto_check_switch.h * 0.5, g.auto_check_label.y + 10.0);
+            assert_eq!(
+                g.auto_check_switch.y + g.auto_check_switch.h * 0.5,
+                g.auto_check_row.center_y
+            );
             assert_eq!(g.update_button.x - g.update_row.hint.right(), theme::GAP_L);
             assert_eq!(g.update_button.right(), g.panels[3].right() - 16.0);
             // 按钮/分段内水平可用 padding：中文 14px/字，最小侧距 >=12，按钮高32→文字顶+6。
@@ -786,14 +833,15 @@ mod tests {
             }
         }
         let g = geometry(&Layout::new(992.0, 672.0));
-        assert_eq!(g.panels[0], Rect::new(80.0, 98.0, 896.0, 188.0));
-        assert_eq!(g.panels[1], Rect::new(80.0, 302.0, 896.0, 188.0));
-        assert_eq!(g.panels[2], Rect::new(80.0, 506.0, 896.0, 128.0));
-        assert_eq!(g.panels[3], Rect::new(80.0, 650.0, 896.0, 104.0));
-        assert_eq!(g.city_input, Rect::new(628.0, 524.0, 160.0, 32.0));
-        assert_eq!(g.search_button, Rect::new(796.0, 524.0, 68.0, 32.0));
-        assert_eq!(g.auto_button, Rect::new(872.0, 524.0, 88.0, 32.0));
-        assert_eq!(g.hotkey_reset, Rect::new(864.0, 584.0, 96.0, 32.0));
+        assert_eq!(g.panels[0], Rect::new(80.0, 98.0, 896.0, 152.0));
+        assert_eq!(g.panels[1], Rect::new(80.0, 266.0, 896.0, 152.0));
+        assert_eq!(g.panels[2], Rect::new(80.0, 434.0, 896.0, 116.0));
+        assert_eq!(g.panels[3], Rect::new(80.0, 566.0, 896.0, 108.0));
+        assert_eq!(g.city_input, Rect::new(628.0, 452.0, 160.0, 32.0));
+        assert_eq!(g.search_button, Rect::new(796.0, 452.0, 68.0, 32.0));
+        assert_eq!(g.auto_button, Rect::new(872.0, 452.0, 88.0, 32.0));
+        assert_eq!(g.hotkey_reset, Rect::new(864.0, 506.0, 96.0, 32.0));
+        assert_eq!(g.auto_check_row.slot, Rect::new(96.0, 638.0, 864.0, 24.0));
     }
 
     #[test]
@@ -804,10 +852,10 @@ mod tests {
             let g = geometry(&l);
             assert_eq!(s.viewport, Rect::new(64.0, 98.0, 928.0, h - 98.0));
             assert_eq!(s.content_top, 98.0);
-            assert_eq!(s.content_bottom, 770.0);
-            assert_eq!(s.max(), 770.0 - h);
+            assert_eq!(s.content_bottom, 690.0);
+            assert_eq!(s.max(), 690.0 - h);
             let dy = s.display_dy(s.clamp(st_bottom_probe()), 0.0);
-            let last = s.map_rect(g.auto_check_label, dy);
+            let last = s.map_rect(g.auto_check_row.label, dy);
             assert!(last.y >= s.viewport.y && last.bottom() <= s.viewport.bottom());
             let sw = s.map_rect(g.auto_check_switch, dy);
             assert!(sw.bottom() <= s.viewport.bottom() && sw.y >= s.viewport.y);

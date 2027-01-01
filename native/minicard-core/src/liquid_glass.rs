@@ -376,23 +376,23 @@ fn base_recipe(role: SurfaceRole, mode: MaterialMode) -> OpticsRecipe {
             meniscus_bend_dip: 8.0,
             meniscus_width_dip: 22.0,
             dispersion: 0.035,
-            clarity: 0.42,
+            clarity: 0.12,
             frost_sigma_dip: 9.5,
-            absorption: 0.16,
-            saturation: 1.22,
-            brightness: 0.012,
-            scatter: 0.10,
-            luma_guard: 0.122,
+            absorption: 0.06,
+            saturation: 1.36,
+            brightness: 0.022,
+            scatter: 0.025,
+            luma_guard: 0.155,
             guard_strength: 1.0,
-            sheen: 0.90,
-            sheen_width_dip: 1.15,
-            sheen_falloff: 1.6,
-            bevel_alpha: 0.22,
-            bevel_width_dip: 8.5,
+            sheen: 0.80,
+            sheen_width_dip: 1.65,
+            sheen_falloff: 1.45,
+            bevel_alpha: 0.26,
+            bevel_width_dip: 11.0,
             glow: 0.18,
             glow_falloff: 0.9,
             specular: 0.55,
-            highlight_max: 0.78,
+            highlight_max: 0.74,
         },
         (SurfaceRole::Card | SurfaceRole::Preview, MaterialMode::Deep) => OpticsRecipe {
             curvature: 0.22,
@@ -400,23 +400,23 @@ fn base_recipe(role: SurfaceRole, mode: MaterialMode) -> OpticsRecipe {
             meniscus_bend_dip: 8.0,
             meniscus_width_dip: 22.0,
             dispersion: 0.035,
-            clarity: 0.36,
+            clarity: 0.08,
             frost_sigma_dip: 10.5,
-            absorption: 0.34,
-            saturation: 1.26,
-            brightness: 0.0,
-            scatter: 0.05,
-            luma_guard: 0.095,
+            absorption: 0.22,
+            saturation: 1.32,
+            brightness: 0.012,
+            scatter: 0.02,
+            luma_guard: 0.115,
             guard_strength: 1.0,
-            sheen: 0.76,
-            sheen_width_dip: 1.05,
-            sheen_falloff: 1.7,
-            bevel_alpha: 0.18,
-            bevel_width_dip: 8.0,
+            sheen: 0.68,
+            sheen_width_dip: 1.45,
+            sheen_falloff: 1.5,
+            bevel_alpha: 0.22,
+            bevel_width_dip: 10.0,
             glow: 0.14,
             glow_falloff: 0.9,
             specular: 0.5,
-            highlight_max: 0.74,
+            highlight_max: 0.70,
         },
         (SurfaceRole::Dock, MaterialMode::Clear) => OpticsRecipe {
             curvature: 0.22,
@@ -437,9 +437,9 @@ fn base_recipe(role: SurfaceRole, mode: MaterialMode) -> OpticsRecipe {
             sheen_falloff: 1.5,
             bevel_alpha: 0.26,
             bevel_width_dip: 9.5,
-            glow: 0.22,
-            glow_falloff: 0.85,
-            specular: 0.70,
+            glow: 0.34,
+            glow_falloff: 0.72,
+            specular: 0.90,
             highlight_max: 0.82,
         },
         (SurfaceRole::Dock, MaterialMode::Deep) => OpticsRecipe {
@@ -461,9 +461,9 @@ fn base_recipe(role: SurfaceRole, mode: MaterialMode) -> OpticsRecipe {
             sheen_falloff: 1.6,
             bevel_alpha: 0.22,
             bevel_width_dip: 9.0,
-            glow: 0.17,
-            glow_falloff: 0.85,
-            specular: 0.62,
+            glow: 0.28,
+            glow_falloff: 0.72,
+            specular: 0.82,
             highlight_max: 0.78,
         },
         (SurfaceRole::Panel, MaterialMode::Clear) => OpticsRecipe {
@@ -1560,12 +1560,14 @@ mod tests {
                 }
             }
         }
-        // 角色排序：Dock 最清透（吸收最小、清晰最高），Panel 霜最重
+        // 角色排序：Dock 最清透（清晰样本最多、霜最轻），卡片走深霜 + 护栏守住文字可读性，Panel 霜最重。
         let dock = recipe(SurfaceRole::Dock, MaterialMode::Clear, SurfacePolicy::IconFirst, QualityTier::Balanced);
         let card = recipe(SurfaceRole::Card, MaterialMode::Clear, SurfacePolicy::TextFirst, QualityTier::Balanced);
         let panel = recipe(SurfaceRole::Panel, MaterialMode::Clear, SurfacePolicy::TextFirst, QualityTier::Balanced);
-        assert!(dock.absorption < card.absorption && dock.clarity > card.clarity);
-        assert!(panel.frost_sigma_dip > dock.frost_sigma_dip);
+        assert!(dock.clarity > card.clarity && dock.clarity > panel.clarity);
+        assert!(card.clarity < panel.clarity);
+        assert!(card.absorption < panel.absorption);
+        assert!(panel.frost_sigma_dip > dock.frost_sigma_dip && card.frost_sigma_dip > dock.frost_sigma_dip);
         // 质量档：Low 只降光泽与霜化，不把 bend/curvature 归零
         let high = recipe(SurfaceRole::Card, MaterialMode::Clear, SurfacePolicy::TextFirst, QualityTier::High);
         let low = recipe(SurfaceRole::Card, MaterialMode::Clear, SurfacePolicy::TextFirst, QualityTier::Low);
